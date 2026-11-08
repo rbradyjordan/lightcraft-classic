@@ -10,7 +10,7 @@ use crate::widgets::{icon_button, register};
 
 /// The bar doubles as the window's title bar: dragging its empty space moves the window and a
 /// double-click acts as the system setting says. Made before the bar's widgets so they win the click.
-fn window_handle(ui: &mut egui::Ui, bar: Rect) {
+pub(crate) fn window_handle(ui: &mut egui::Ui, bar: Rect) {
     register(ui, "region:titlebar", bar);
     let resp = craft_window::title_bar::empty_area(ui, bar);
     crate::widgets::announce(&resp, crate::i18n::tr("Title bar"));
@@ -169,7 +169,7 @@ fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, sr: Rec
 }
 
 /// The right-side action icons; returns the x where the next icon would go.
-fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect) -> f32 {
+pub(crate) fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect) -> f32 {
     // right icons
     let mut x = full.right() - 18.0;
     // saving is failing: a warning shows until a save succeeds (nothing is shown otherwise)
@@ -227,7 +227,7 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
 }
 
 /// The appearance icon at `x`, with its theme-favourites menu.
-fn appearance_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect, x: f32) {
+pub(crate) fn appearance_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect, x: f32) {
     // Appearance Mode: a click steps Auto → Light → Dark → Auto; the icon shows the mode
     let (icon, mode) = appearance_icon(app.ui.settings.appearance_mode);
     let r = Rect::from_center_size(pos2(x, full.center().y), vec2(28.0, 28.0));

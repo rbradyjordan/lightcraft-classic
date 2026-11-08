@@ -763,6 +763,10 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.histogram = !app.ui.histogram;
             Ok(Value::Null)
         }
+        "view.classicLayout" => {
+            app.ui.settings.classic_layout = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.settings.classic_layout);
+            Ok(json!({"classicLayout": app.ui.settings.classic_layout}))
+        }
         "view.maskOverlay" => {
             app.ui.mask_overlay = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.mask_overlay);
             Ok(json!({"maskOverlay": app.ui.mask_overlay}))

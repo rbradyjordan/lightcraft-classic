@@ -67,6 +67,7 @@ impl AppearanceMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DarkTheme {
+    Classic,
     #[default]
     Charcoal,
     Midnight,
@@ -82,9 +83,10 @@ pub enum LightTheme {
 }
 
 impl DarkTheme {
-    pub const ALL: [DarkTheme; 2] = [DarkTheme::Charcoal, DarkTheme::Midnight];
+    pub const ALL: [DarkTheme; 3] = [DarkTheme::Classic, DarkTheme::Charcoal, DarkTheme::Midnight];
     pub fn kind(self) -> crate::theme::ThemeKind {
         match self {
+            DarkTheme::Classic => crate::theme::ThemeKind::Classic,
             DarkTheme::Charcoal => crate::theme::ThemeKind::Charcoal,
             DarkTheme::Midnight => crate::theme::ThemeKind::Midnight,
         }
@@ -176,6 +178,8 @@ pub struct AppSettings {
     pub background_prep: lightcraft_engine::prep::PrepSettings,
     /// Shortcuts the user changed (Help ▸ Keyboard Shortcuts): command id → shortcut, `""` = none.
     pub keymap: crate::shortcuts::Keymap,
+    /// LightCraft Classic's window (`crate::classic::layout`): Module Picker and panel tabs.
+    pub classic_layout: bool,
     /// Auto (follow the system), Dark or Light.
     pub appearance_mode: AppearanceMode,
     /// The theme of the dark appearance.
@@ -249,6 +253,7 @@ impl Default for AppSettings {
             loupe_messages: true,
             background_prep: Default::default(),
             keymap: Default::default(),
+            classic_layout: false,
             appearance_mode: AppearanceMode::Dark,
             dark_theme: DarkTheme::Charcoal,
             light_theme: LightTheme::Silver,
@@ -361,6 +366,7 @@ impl AppSettings {
     pub fn select_theme(&mut self, kind: crate::theme::ThemeKind) {
         use crate::theme::ThemeKind;
         match kind {
+            ThemeKind::Classic => self.dark_theme = DarkTheme::Classic,
             ThemeKind::Charcoal => self.dark_theme = DarkTheme::Charcoal,
             ThemeKind::Midnight => self.dark_theme = DarkTheme::Midnight,
             ThemeKind::Silver => self.light_theme = LightTheme::Silver,

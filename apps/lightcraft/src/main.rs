@@ -317,7 +317,7 @@ fn main() -> eframe::Result {
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lightcraft_ui_egui::window_place::WindowPlace::checked);
     let options = eframe::NativeOptions {
         renderer,
-        viewport: as_remembered(egui::ViewportBuilder::default().with_title("LightCraft"), opens_as)
+        viewport: as_remembered(egui::ViewportBuilder::default().with_title("LightCraft Classic"), opens_as)
             .with_min_inner_size(lightcraft_ui_egui::window_place::MIN_SIZE)
             .with_drag_and_drop(true)
             .with_transparent(window_gpu::composes_window(compose_window, window_renderer))
@@ -361,9 +361,14 @@ fn main() -> eframe::Result {
                 hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
                 app.set_startup_update_check(true);
+                let fresh_settings = prefs.is_none();
                 if let Some(ui) = prefs {
                     app.ui = ui;
                 }
+                // LightCraft Classic: a first run starts with the Classic theme, and a keymap with no
+                // keys of the user's own with Lightroom Classic's keys (before the snapshot below,
+                // so a first run writes them)
+                lightcraft_ui_egui::classic::seed(&mut app.ui.settings, fresh_settings);
                 // the recent libraries to choose from (issue #1290), checked on a worker once shown
                 if launch == Launch::Ask {
                     problem = Some(LibraryProblem::choose_later(&app.ui.settings));

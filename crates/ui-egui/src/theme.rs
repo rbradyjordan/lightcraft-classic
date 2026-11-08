@@ -94,6 +94,8 @@ pub struct Tokens {
 /// An interface theme. Each belongs to the dark or the light family.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeKind {
+    /// LightCraft Classic's own look (`crate::classic`).
+    Classic,
     #[default]
     Charcoal,
     Midnight,
@@ -102,15 +104,16 @@ pub enum ThemeKind {
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 4] = [ThemeKind::Charcoal, ThemeKind::Midnight, ThemeKind::Silver, ThemeKind::Paper];
+    pub const ALL: [ThemeKind; 5] = [ThemeKind::Classic, ThemeKind::Charcoal, ThemeKind::Midnight, ThemeKind::Silver, ThemeKind::Paper];
 
     pub fn is_dark(self) -> bool {
-        matches!(self, ThemeKind::Charcoal | ThemeKind::Midnight)
+        matches!(self, ThemeKind::Classic | ThemeKind::Charcoal | ThemeKind::Midnight)
     }
 
     /// The theme's id (settings value and command suffix).
     pub fn id(self) -> &'static str {
         match self {
+            ThemeKind::Classic => "classic",
             ThemeKind::Charcoal => "charcoal",
             ThemeKind::Midnight => "midnight",
             ThemeKind::Silver => "silver",
@@ -121,6 +124,7 @@ impl ThemeKind {
     /// The English display name.
     pub fn label(self) -> &'static str {
         match self {
+            ThemeKind::Classic => "Classic",
             ThemeKind::Charcoal => "Charcoal",
             ThemeKind::Midnight => "Midnight",
             ThemeKind::Silver => "Silver",
@@ -181,6 +185,7 @@ impl Tokens {
         let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let base = Tokens::default();
         match kind {
+            ThemeKind::Classic => crate::classic::tokens(base),
             ThemeKind::Charcoal => base,
             ThemeKind::Midnight => Tokens {
                 chrome: rgb(0x1e1e1e),
@@ -574,7 +579,7 @@ mod tests {
     /// (`exp(40 / 200)`) instead of growing with the longer scroll.
     #[test]
     fn a_wheel_notch_scrolls_further_but_zooms_as_before_in_every_theme() {
-        for kind in [ThemeKind::Charcoal, ThemeKind::Midnight, ThemeKind::Silver, ThemeKind::Paper] {
+        for kind in ThemeKind::ALL {
             let ctx = egui::Context::default();
             apply_kind(&ctx, kind);
             let (line, zoom) = ctx.options(|o| (o.input_options.line_scroll_speed, o.input_options.scroll_zoom_speed));
