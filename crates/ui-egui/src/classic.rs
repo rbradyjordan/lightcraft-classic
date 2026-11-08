@@ -12,6 +12,7 @@
 use egui::Color32;
 
 pub mod layout;
+pub mod shell;
 
 use crate::shortcuts::Keymap;
 use crate::theme::Tokens;
@@ -20,23 +21,92 @@ fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
+/// Whether sliders draw as Lightroom Classic's one-line rows: on while the Classic shell draws
+/// a frame (`shell::show` sets it), off everywhere else.
+pub fn compact_sliders(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(compact_id())).unwrap_or(false)
+}
+
+pub(crate) fn set_compact_sliders(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(compact_id(), on));
+}
+
+fn compact_id() -> egui::Id {
+    egui::Id::unique("classic-compact-sliders")
+}
+
+/// Lightroom Classic's slider: a pill-shaped groove (dark, with a light rim along its top), a
+/// gradient groove for the colour tracks, and a teardrop thumb outlined in black.
+pub(crate) fn paint_slider(ui: &egui::Ui, track: egui::Rect, kind: &lightcraft_develop::Track, t: &Tokens, thumb_x: f32, thumb: Color32) {
+    use egui::{Stroke, StrokeKind, pos2, vec2};
+    let p = ui.painter();
+    let y = track.center().y + 1.0;
+    let groove = egui::Rect::from_min_max(pos2(track.left(), y - 2.5), pos2(track.right(), y + 2.5));
+    if let Some(stops) = crate::widgets::track_stops(kind) {
+        let n = stops.len().max(2) - 1;
+        let steps = 48;
+        let inner = groove.shrink(1.0);
+        for i in 0..steps {
+            let (a, b) = (i as f32 / steps as f32, (i + 1) as f32 / steps as f32);
+            let seg = (a * n as f32).floor() as usize;
+            let local = a * n as f32 - seg as f32;
+            let c = stops[seg.min(n)].lerp_to_gamma(stops[(seg + 1).min(n)], local);
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    pos2(inner.left() + inner.width() * a, inner.top()),
+                    pos2(inner.left() + inner.width() * b + 0.5, inner.bottom()),
+                ),
+                0.0,
+                c,
+            );
+        }
+        p.rect_stroke(groove, 2.5, Stroke::new(1.0, rgb(0x1c1c1c)), StrokeKind::Inside);
+    } else {
+        p.rect(groove, 2.5, rgb(0x262626), Stroke::new(1.0, rgb(0x171717)), StrokeKind::Inside);
+        // the light rim along the top of the groove
+        p.line_segment(
+            [pos2(groove.left() + 2.0, groove.top() + 1.5), pos2(groove.right() - 2.0, groove.top() + 1.5)],
+            Stroke::new(1.0, rgb(0x6a6a6a)),
+        );
+    }
+    // the thumb: a teardrop, point up, its round end on the groove
+    let r = 4.5;
+    let cy = y + 0.5;
+    let apex = pos2(thumb_x, cy - 9.5);
+    let mut pts = vec![apex];
+    let steps = 14;
+    for i in 0..=steps {
+        // the round end, from the right tangent round the bottom to the left tangent
+        let a = -0.6 + (std::f32::consts::PI + 1.2) * (i as f32 / steps as f32);
+        pts.push(pos2(thumb_x + r * a.cos(), cy + r * a.sin()));
+    }
+    let fill = if thumb == t.thumb_hover { rgb(0xb8b8b8) } else { rgb(0x8a8a8a) };
+    p.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::new(1.4, rgb(0x0a0a0a))));
+    // a lighter upper half gives it its sheen
+    let hi: Vec<_> = pts.iter().filter(|q| q.y <= cy).copied().collect();
+    if hi.len() >= 3 {
+        p.add(egui::Shape::convex_polygon(hi, Color32::from_white_alpha(22), Stroke::NONE));
+    }
+    let _ = vec2(0.0, 0.0);
+}
+
 /// The Classic theme's tokens over `base` (the shared metrics).
 pub fn tokens(base: Tokens) -> Tokens {
     Tokens {
-        chrome: rgb(0x1c1c1c),         // module picker, top and bottom bars
-        canvas: rgb(0x4a4a4a),         // Lightroom Classic's default "Medium Gray" surround
-        grid_bg: rgb(0x262626),        // the grid behind the cells, lighter than desktop's black
+        chrome: rgb(0x1c1c1c),  // module picker, top and bottom bars
+        canvas: rgb(0x929292),  // Lightroom Classic's default surround, as it measures on this Mac
+        grid_bg: rgb(0x262626), // the grid behind the cells, lighter than desktop's black
         cell: rgb(0x2e2e2e),
         cell_selected: rgb(0x4e4e4e),
         skeleton: rgb(0x3c3c3c),
         ring_active: rgb(0xffffff),
         ring_inner: rgb(0x000000),
         ring_selected: rgb(0xdcdcdc),
-        divider: rgb(0x111111),        // the hairline between panels
-        inset: rgb(0x292929),          // panel bodies: flat, Classic has no wells
+        divider: rgb(0x111111), // the hairline between panels
+        inset: rgb(0x292929),   // panel bodies: flat, Classic has no wells
         field: rgb(0x1f1f1f),
         field_border: rgb(0x3a3a3a),
-        button: rgb(0x383838),         // raised buttons, a step above the panel
+        button: rgb(0x383838), // raised buttons, a step above the panel
         button_border: rgb(0x151515),
         hover: rgb(0x404040),
         pressed: rgb(0x444444),
@@ -49,7 +119,7 @@ pub fn tokens(base: Tokens) -> Tokens {
         track: rgb(0x5e5e5e),
         thumb: rgb(0xb8b8b8),
         thumb_hover: rgb(0xf0f0f0),
-        accent: rgb(0xf0f0f0),         // white is the highlight; no blue in Classic's chrome
+        accent: rgb(0xf0f0f0), // white is the highlight; no blue in Classic's chrome
         star: rgb(0xd8d8d8),
         pick: rgb(0xf0f0f0),
         reject: rgb(0xe04a4a),
@@ -90,16 +160,18 @@ pub fn keymap() -> Keymap {
     KEYS.iter().map(|(id, key)| ((*id).to_string(), (*key).to_string())).collect()
 }
 
-/// What a first run of LightCraft Classic starts with: the Classic theme when there was no
-/// settings file (`fresh`), and the Classic keys when the keymap holds none of the user's own.
-/// Upstream's defaults are left as they are, so its tests and a merged upstream keep passing.
-pub fn seed(settings: &mut crate::state::AppSettings, fresh: bool) {
+/// What a first run of LightCraft Classic starts with: the Classic theme and layout, with the
+/// left panel group showing, when there was no settings file (`fresh`), and the Classic keys
+/// when the keymap holds none of the user's own. Upstream's defaults are left as they are, so
+/// its tests and a merged upstream keep passing.
+pub fn seed(ui: &mut crate::state::UiState, fresh: bool) {
     if fresh {
-        settings.dark_theme = crate::state::DarkTheme::Classic;
-        settings.classic_layout = true;
+        ui.settings.dark_theme = crate::state::DarkTheme::Classic;
+        ui.settings.classic_layout = true;
+        ui.left_panel = true;
     }
-    if settings.keymap.is_empty() {
-        settings.keymap = keymap();
+    if ui.settings.keymap.is_empty() {
+        ui.settings.keymap = keymap();
     }
 }
 
@@ -140,15 +212,16 @@ mod tests {
     /// Seeding leaves a keymap the user has touched alone.
     #[test]
     fn seeding_respects_a_users_keymap() {
-        let mut s = crate::state::AppSettings::default();
-        s.keymap.insert("panel.crop".into(), "Shift+R".into());
+        let mut s = crate::state::UiState::default();
+        s.settings.keymap.insert("panel.crop".into(), "Shift+R".into());
         seed(&mut s, false);
-        assert_eq!(s.keymap.len(), 1);
-        assert_eq!(s.dark_theme, crate::state::DarkTheme::default(), "an existing settings file keeps its theme");
-        let mut fresh = crate::state::AppSettings::default();
+        assert_eq!(s.settings.keymap.len(), 1);
+        assert_eq!(s.settings.dark_theme, crate::state::DarkTheme::default(), "an existing settings file keeps its theme");
+        let mut fresh = crate::state::UiState::default();
         seed(&mut fresh, true);
-        assert_eq!(fresh.keymap, keymap());
-        assert_eq!(fresh.dark_theme, crate::state::DarkTheme::Classic);
-        assert!(fresh.classic_layout);
+        assert_eq!(fresh.settings.keymap, keymap());
+        assert_eq!(fresh.settings.dark_theme, crate::state::DarkTheme::Classic);
+        assert!(fresh.settings.classic_layout);
+        assert!(fresh.left_panel);
     }
 }

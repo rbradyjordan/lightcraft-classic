@@ -16,9 +16,9 @@ use egui::{Align2, Rect, Sense, pos2, vec2};
 use serde_json::json;
 
 use crate::LightcraftApp;
-use crate::state::{RightPanel, ViewMode};
+use crate::state::ViewMode;
 use crate::theme::Tokens;
-use crate::widgets::{register, text_button};
+use crate::widgets::register;
 
 /// Whether the Classic layout is on.
 pub fn on(app: &LightcraftApp) -> bool {
@@ -132,10 +132,20 @@ pub fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         let _ = app.run("view.leftPanel", json!({}));
                     }
                     ui.add_space(8.0);
-                    if crate::widgets::icon_button(ui, "back", crate::icons::Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back")).clicked() {
+                    if crate::widgets::icon_button(ui, "back", crate::icons::Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back"))
+                        .clicked()
+                    {
                         let _ = app.run("view.back", json!({}));
                     }
-                    crate::widgets::icon_button(ui, "forward", crate::icons::Icon::Forward, vec2(30.0, 30.0), false, false, crate::i18n::tr("Forward"));
+                    crate::widgets::icon_button(
+                        ui,
+                        "forward",
+                        crate::icons::Icon::Forward,
+                        vec2(30.0, 30.0),
+                        false,
+                        false,
+                        crate::i18n::tr("Forward"),
+                    );
                     if !app.native_menu {
                         ui.add_space(10.0);
                         let room = (full.width() * 0.4 - ui.cursor().left()).max(120.0);
@@ -173,7 +183,8 @@ fn identity_plate(ui: &mut egui::Ui, t: &Tokens) {
 fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect, left: f32, right: f32) {
     let font = t.semibold(14.0);
     let gap = 14.0;
-    let widths: Vec<f32> = Module::ALL.iter().map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m.label()).into(), font.clone(), t.text).size().x).collect();
+    let widths: Vec<f32> =
+        Module::ALL.iter().map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m.label()).into(), font.clone(), t.text).size().x).collect();
     let total: f32 = widths.iter().sum::<f32>() + gap * (Module::ALL.len() as f32 - 1.0);
     // a narrow window shows the modules that fit, from the left
     let mut x = (right - total).max(left);
@@ -205,47 +216,6 @@ fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: R
     }
 }
 
-/// The row of tabs at the top of the right panel, in place of the vertical tool strip.
-pub fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
-    let has_photo = app.session.active().is_some();
-    let develop: &[(&str, &str, RightPanel)] = &[
-        ("edit", "Edit", RightPanel::Edit),
-        ("crop", "Crop", RightPanel::Crop),
-        ("remove", "Remove", RightPanel::Remove),
-        ("masking", "Masking", RightPanel::Masking),
-        ("redeye", "Red Eye", RightPanel::RedEye),
-    ];
-    let library: &[(&str, &str, RightPanel)] = &[
-        ("info", "Metadata", RightPanel::Info),
-        ("keywords", "Keywords", RightPanel::Keywords),
-        ("versions", "Versions", RightPanel::Versions),
-        ("activity", "History", RightPanel::Activity),
-    ];
-    let row = if current(app) == Module::Develop { develop } else { library };
-    let (bg, _) = ui.allocate_exact_size(vec2(ui.available_width(), 0.0), Sense::hover());
-    ui.painter().rect_filled(Rect::from_min_size(bg.min, vec2(bg.width(), 38.0)), 0.0, t.chrome);
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 7, bottom: 7 }).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (id, label, panel) in row {
-                let on = app.ui.right == *panel || (*panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
-                let resp = text_button(ui, &format!("tab-{id}"), label, on);
-                if resp.clicked() && (has_photo || *panel == RightPanel::Keywords || *panel == RightPanel::Activity) {
-                    let _ = app.run(&format!("panel.{id}"), json!({}));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if text_button(ui, "tab-presets", "Presets", app.ui.presets).clicked() {
-                    let _ = app.run("panel.presets", json!({}));
-                }
-            });
-        });
-    });
-    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(line, 0.0, t.divider);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +225,7 @@ mod tests {
     fn develop_is_the_loupe_with_a_tool_and_library_everything_else() {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
         app.ui.settings.classic_layout = true;
+        switch(&mut app, Module::Library);
         assert_eq!(current(&app), Module::Library);
         switch(&mut app, Module::Develop);
         assert_eq!(app.ui.view, ViewMode::Detail);

@@ -470,14 +470,17 @@ impl LightcraftApp {
         }
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
-        if classic::layout::on(self) { classic::layout::topbar(self, ui) } else { panels::topbar::show(self, ui) }
-        panels::library_problem::banner(self, ui);
-        if !classic::layout::on(self) {
+        if classic::layout::on(self) {
+            // LightCraft Classic: Lightroom Classic's window, composed from the same panels
+            classic::shell::show(self, ui);
+        } else {
+            panels::topbar::show(self, ui);
+            panels::library_problem::banner(self, ui);
             panels::strip::show(self, ui);
+            // filled: the gaps the dock leaves between its panes show chrome, not the dark clear colour
+            let chrome = theme::Tokens::get(&ctx).chrome;
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| docking::show(self, ui));
         }
-        // filled: the gaps the dock leaves between its panes show chrome, not the dark clear colour
-        let chrome = theme::Tokens::get(&ctx).chrome;
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| docking::show(self, ui));
         self.lights_out(&ctx);
         panels::second::show(self, &ctx);
         if notice_blocks {

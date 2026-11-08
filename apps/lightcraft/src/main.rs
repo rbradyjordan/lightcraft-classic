@@ -368,7 +368,7 @@ fn main() -> eframe::Result {
                 // LightCraft Classic: a first run starts with the Classic theme, and a keymap with no
                 // keys of the user's own with Lightroom Classic's keys (before the snapshot below,
                 // so a first run writes them)
-                lightcraft_ui_egui::classic::seed(&mut app.ui.settings, fresh_settings);
+                lightcraft_ui_egui::classic::seed(&mut app.ui, fresh_settings);
                 // the recent libraries to choose from (issue #1290), checked on a worker once shown
                 if launch == Launch::Ask {
                     problem = Some(LibraryProblem::choose_later(&app.ui.settings));

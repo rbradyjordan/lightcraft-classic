@@ -283,7 +283,7 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Band colours for the 8 colour-mixer bands (swatches and tracks).
 pub const BAND_COLORS: [&str; 8] = ["#aa0000", "#bb6600", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#7722aa", "#aa0077"];
 
-fn track_stops(track: &Track) -> Option<Vec<Color32>> {
+pub(crate) fn track_stops(track: &Track) -> Option<Vec<Color32>> {
     Some(match track {
         Track::Plain | Track::Centered => return None,
         Track::Temp => ["#193961", "#47566a", "#60666d", "#70705b", "#737339", "#75742a"].iter().map(|h| hex(h)).collect(),
@@ -421,12 +421,25 @@ const THUMB_RING: f32 = 7.0;
 pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_override: Option<&str>) -> SliderOut {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(vec2(w, t.slider_row_h), Sense::hover());
+    // LightCraft Classic draws Lightroom Classic's one-line slider: the name right-aligned on the
+    // left, the track beside it, the value on the right (`crate::classic`).
+    let compact = crate::classic::compact_sliders(ui.ctx());
+    let (row, _) = ui.allocate_exact_size(vec2(w, if compact { 18.0 } else { t.slider_row_h }), Sense::hover());
     let pad_l = 24.0;
     let pad_r = 22.0;
-    let label_rect = Rect::from_min_size(pos2(row.left() + pad_l, row.top() + 4.0), vec2(w - pad_l - pad_r, 18.0));
-    let track_rect = Rect::from_min_max(pos2(row.left() + pad_l, row.top() + 22.0), pos2(row.right() - pad_r, row.top() + 40.0));
-    let value_rect = Rect::from_min_max(pos2(label_rect.right() - 64.0, label_rect.top()), label_rect.max);
+    let (label_rect, track_rect, value_rect) = if compact {
+        let name_w = (w * 0.24).clamp(56.0, 90.0);
+        let value_w = (w * 0.19).clamp(40.0, 60.0);
+        let label_rect = Rect::from_min_max(pos2(row.left() + 6.0, row.top() + 1.0), pos2(row.left() + 6.0 + name_w, row.bottom() - 1.0));
+        let value_rect = Rect::from_min_max(pos2(row.right() - 10.0 - value_w, row.top() + 1.0), pos2(row.right() - 10.0, row.bottom() - 1.0));
+        let track_rect = Rect::from_min_max(pos2(label_rect.right() + 8.0, row.top() + 1.0), pos2(value_rect.left() - 8.0, row.bottom() - 1.0));
+        (label_rect, track_rect, value_rect)
+    } else {
+        let label_rect = Rect::from_min_size(pos2(row.left() + pad_l, row.top() + 4.0), vec2(w - pad_l - pad_r, 18.0));
+        let track_rect = Rect::from_min_max(pos2(row.left() + pad_l, row.top() + 22.0), pos2(row.right() - pad_r, row.top() + 40.0));
+        let value_rect = Rect::from_min_max(pos2(label_rect.right() - 64.0, label_rect.top()), label_rect.max);
+        (label_rect, track_rect, value_rect)
+    };
     let id = ui.scope_id().with(spec.id);
     let g = SliderLayout { spec, value, enabled, id, track_rect, value_rect };
     let resp = ui.interact(track_rect.expand2(vec2(8.0, 2.0)), id, if enabled { Sense::click_and_drag() } else { Sense::hover() });
@@ -485,9 +498,15 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
     let hovered = resp.hovered() || resp.dragged();
     let text_c = if enabled { t.text_label } else { t.text_disabled };
     let p = ui.painter();
-    p.text(label_rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(label_override.unwrap_or(spec.label)), t.font(12.5), text_c);
+    if compact {
+        let c = if enabled { Color32::from_gray(0x9e) } else { t.text_disabled };
+        p.text(label_rect.right_center(), Align2::RIGHT_CENTER, crate::i18n::tr(label_override.unwrap_or(spec.label)), t.font(10.0), c);
+    } else {
+        p.text(label_rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(label_override.unwrap_or(spec.label)), t.font(12.5), text_c);
+    }
     if typing.is_none() {
-        p.text(label_rect.right_center(), Align2::RIGHT_CENTER, shown_value(spec, v), t.font(12.5), text_c);
+        let vc = if compact && enabled { Color32::from_gray(0xb4) } else { text_c };
+        p.text(value_rect.right_center(), Align2::RIGHT_CENTER, shown_value(spec, v), t.font(if compact { 10.0 } else { 12.5 }), vc);
         // the scrub pointer, as over Lightroom's values: a drag here changes the value
         if enabled && (value_resp.hovered() || scrub.is_some()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -495,8 +514,6 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
     }
     let ring = THUMB_RING;
     let tx = g.to_x(v);
-    paint_track(ui, track_rect, &spec.track, &t, tx, ring);
-    let p = ui.painter();
     let ring_c = if !enabled {
         t.text_disabled
     } else if hovered {
@@ -504,8 +521,14 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
     } else {
         t.thumb
     };
-    p.circle_filled(pos2(tx, track_rect.center().y), ring, t.chrome);
-    p.circle_stroke(pos2(tx, track_rect.center().y), ring, Stroke::new(2.0, ring_c));
+    if compact {
+        crate::classic::paint_slider(ui, track_rect, &spec.track, &t, tx, ring_c);
+    } else {
+        paint_track(ui, track_rect, &spec.track, &t, tx, ring);
+        let p = ui.painter();
+        p.circle_filled(pos2(tx, track_rect.center().y), ring, t.chrome);
+        p.circle_stroke(pos2(tx, track_rect.center().y), ring, Stroke::new(2.0, ring_c));
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }

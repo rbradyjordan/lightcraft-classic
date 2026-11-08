@@ -32,9 +32,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider));
     frame.show(ui, |ui| {
-        if crate::classic::layout::on(app) {
-            crate::classic::layout::tabs(app, ui);
-        }
         // (taken on every pass the panel is drawn; one from earlier than the pass before is forgotten)
         let held = held_offset(ui.ctx());
         let Some(id) = app.session.active() else {
@@ -98,6 +95,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         });
         ui.data_mut(|d| d.insert_temp(egui::Id::unique(AREA), scrolled.id));
     });
+}
+
+/// One panel's body by name (the Classic shell stacks them in Lightroom Classic's order).
+pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: RightPanel) {
+    match panel {
+        RightPanel::Edit => super::edit::show(app, ui, id),
+        RightPanel::Profiles => super::profiles::show(app, ui, id),
+        RightPanel::Crop => crop(app, ui, id),
+        RightPanel::Remove => remove(app, ui, id),
+        RightPanel::Masking => super::masking::show(app, ui, id),
+        RightPanel::RedEye => red_eye(app, ui, id),
+        RightPanel::Info => info(app, ui, id),
+        RightPanel::Keywords => keywords(app, ui, id),
+        RightPanel::Versions => versions(app, ui, id),
+        RightPanel::Activity => activity(app, ui, id),
+        RightPanel::None => {}
+    }
 }
 
 /// The panel's scroll area, its offset as the last pass started, and how far
