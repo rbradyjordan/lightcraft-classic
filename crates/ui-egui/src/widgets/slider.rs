@@ -207,6 +207,12 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
     if let Some(record) = record {
         (track, value_id) = publish(ui, row, id, spoken.unwrap_or(&name), &events, &record);
     }
+    if crate::classic::compact_sliders(ui.ctx())
+        && real(ui)
+        && let Some(geo) = ui.data(|data| data.get_temp::<crate::classic::RowGeometry>(id.with("classic-geo")))
+    {
+        crate::classic::paint_row(ui, geo, &spec.track, row.enabled && ui.is_enabled(), &super::shown_value(spec, row.value));
+    }
     if real(ui)
         && let Some(value_id) = value_id
     {
@@ -266,7 +272,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
             // LightCraft Classic: Lightroom Classic's one-line row, the name right-aligned on the left, the track
             // beside it and the value on the right (`crate::classic`)
             let classic = crate::classic::compact_sliders(ui.ctx());
-            let margin = if classic { egui::Margin { left: 6, right: 6, top: 0, bottom: 0 } } else { egui::Margin { left: 24, right: 22, top: 0, bottom: 0 } };
+            let margin = if classic { egui::Margin { left: 2, right: 2, top: 0, bottom: 0 } } else { egui::Margin { left: 24, right: 22, top: 0, bottom: 0 } };
             egui::Frame::NONE
                 .inner_margin(margin)
                 .show(ui, |ui| {
@@ -294,25 +300,28 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                         field = field.track_face(face);
                     }
                     if classic {
-                        field = field.layout(craft::ui::form::SliderFieldLayout::Inline);
+                        field = field.layout(craft::ui::form::SliderFieldLayout::Inline).explicit_plus();
                     }
                     // The row takes the room it measures at the panel's width and is shown there. Measured in the
                     // flow of the run it is in, so the body's measuring run and its real run record and check the same
                     // leaf (a measure wrapped in a measuring run of its own was a leaf the real run never asked).
                     let width = ui.available_width().max(1.0);
-                    let name_w = if classic { (width * 0.27).clamp(58.0, 96.0) } else { 0.0 };
+                    let name_w = if classic { (width * 0.245).clamp(56.0, 92.0) } else { 0.0 };
                     let size = field.measure_in(ui, Proposal::Width((width - name_w).max(1.0)));
                     let (_, room) = ui.allocate_space(egui::vec2(width, size.y));
                     if classic {
                         let t = crate::theme::Tokens::get(ui.ctx());
                         let color = if enabled && ui.is_enabled() { t.text_label } else { t.text_disabled };
-                        ui.painter().text(
-                            egui::pos2(room.left() + name_w - 8.0, room.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            &name,
-                            t.font(11.0),
-                            color,
-                        );
+                        // a long name gets smaller type, then is cut at the row's left edge: it never spills
+                        let room_w = name_w - 10.0;
+                        let mut size = 11.0;
+                        let mut galley = ui.painter().layout_no_wrap(name.clone(), t.font(size), color);
+                        while galley.size().x > room_w && size > 9.0 {
+                            size -= 0.5;
+                            galley = ui.painter().layout_no_wrap(name.clone(), t.font(size), color);
+                        }
+                        let at = egui::pos2((room.left() + name_w - 8.0 - galley.size().x).max(room.left()), room.center().y - galley.size().y * 0.5);
+                        ui.painter().with_clip_rect(Rect::from_min_max(room.min, egui::pos2(room.left() + name_w - 4.0, room.bottom()))).galley(at, galley, color);
                     }
                     let room = Rect::from_min_max(egui::pos2(room.left() + name_w, room.top()), room.max);
                     field.show_at(ui, room)
@@ -411,6 +420,8 @@ fn publish(
     let mut track = None;
     let mut value = None;
     let mut number_focus = None;
+    let mut classic_geo: Option<crate::classic::RowGeometry> = None;
+    let mut classic_value: Option<(Rect, bool)> = None;
     let mut engaged = Engaged { rect: Rect::NOTHING, held: false };
     let ended = events.iter().any(|event| matches!(event, EditEvent::Set { .. } | EditEvent::Commit { .. } | EditEvent::Cancel { .. }));
     // Return or Escape gives the keyboard back too, as LightCraft's fields did (and the dialogs' number fields do):
@@ -472,6 +483,8 @@ fn publish(
                     // The thumb stays wholly inside the track: its values run between the centres of the two end
                     // thumbs. Naming that span keeps a fraction along `slider:` the same fraction of the scale.
                     target = rect.shrink2(egui::vec2((thumb.bounds.width() * 0.5).min(rect.width() * 0.5), 0.0));
+                    // LightCraft Classic draws its own face over these parts (`classic::paint_row`)
+                    classic_geo = Some(crate::classic::RowGeometry { slider: rect, thumb: thumb.bounds, value: None, typing: false });
                     ctx.data_mut(|data| data.insert_temp(id.with("span"), target.width()));
                     super::register_geometry(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds);
                     hint(ui, element.id, thumb.bounds, row.enabled.then_some(reset_hint.as_str()));
@@ -486,6 +499,7 @@ fn publish(
             "sliderValue" => {
                 if value.is_none() {
                     value = Some(element.id);
+                    classic_value = Some((rect, focus.is_some_and(|focus| focus.stop.text) && !giving_back));
                 }
                 if let Some(focus) = focus {
                     number_focus = Some(focus.stop.root);
@@ -518,6 +532,12 @@ fn publish(
         ctx.data_mut(|data| data.insert_temp(pending_key, true));
     }
     ctx.data_mut(|data| data.insert_temp(id.with("engaged"), engaged));
+    if let Some(mut geo) = classic_geo {
+        if let Some((rect, typing)) = classic_value {
+            (geo.value, geo.typing) = (Some(rect), typing);
+        }
+        ctx.data_mut(|data| data.insert_temp(id.with("classic-geo"), geo));
+    }
     (track, value)
 }
 

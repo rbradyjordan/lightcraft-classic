@@ -805,9 +805,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hh = pf(F_HL) + lt[4];
     let ss = pf(F_SH) + lt[5];
     if (hh != 0.0 || ss != 0.0) {
-        let ws = 1.0 - sstep(-4.8, 0.3, base);
-        let wh = sstep(-1.0, 2.8, base);
-        delta += ss * 1.7 * ws * sqrt(ws) + hh * 1.7 * wh;
+        // LightCraft Classic: fitted to Camera Raw (`HS_FIT` in pipeline/src/finish.rs)
+        let ws = 1.0 - sstep(-7.76, 3.65, base);
+        let wh = sstep(-7.11, 8.56, base);
+        delta += ss * select(2.758, 3.686, ss >= 0.0) * pow(ws, 1.864) + hh * select(0.669, 0.695, hh >= 0.0) * wh;
     }
     if (lt[6] != 0.0) {
         delta += lt[6] * 0.8 * sstep(0.5, 3.0, l1);

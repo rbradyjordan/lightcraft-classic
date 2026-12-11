@@ -920,14 +920,22 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
+/// LightCraft Classic: the Highlights / Shadows response fitted to Camera Raw renders of four Canon R5 II raws
+/// (`hl−100/−60/+50`, `sh+100/+30/−50`; mean absolute effect error 7.6 → 4.9 and 6.9 → 5.8 codes). Highlights reach
+/// well down into the midtones, as Lightroom's do; Shadows lift the deepest tones more. `finish.wgsl` has the same.
+/// [hl from, hl to, hl −, hl +, sh from, sh to, sh +, sh −, sh power]
+const HS_FIT: [f32; 9] = [-7.11, 8.56, 0.669, 0.695, -7.76, 3.65, 3.686, 2.758, 1.864];
+
 fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
-        let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
-        let highlight_weight = smooth(-1.0, 2.8, base);
-        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt() + highlights * 1.7 * highlight_weight;
+        let k = HS_FIT;
+        let shadow_weight = 1.0 - smooth(k[4], k[5], base);
+        let highlight_weight = smooth(k[0], k[1], base);
+        delta += shadows * (if shadows >= 0.0 { k[6] } else { k[7] }) * shadow_weight.powf(k[8])
+            + highlights * (if highlights >= 0.0 { k[3] } else { k[2] }) * highlight_weight;
     }
     if l_wh != 0.0 {
         delta += l_wh * 0.8 * smooth(0.5, 3.0, l1);

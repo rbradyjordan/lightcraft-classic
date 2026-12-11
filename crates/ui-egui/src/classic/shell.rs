@@ -72,7 +72,7 @@ fn chrome(t: &Tokens) -> Chrome {
         window: rgb(0x000000),
         // (panel fields a good two stops darker than Lightroom's #505050, as Brady asked)
         group: rgb(0x1c1c1c),
-        box_fill: rgb(0x2b2b2b),
+        box_fill: rgb(0x222222),
         box_edge: rgb(0x1e1e1e),
         rule: rgb(0x141414),
         toolbar: rgb(0x2e2e2e),
@@ -579,7 +579,10 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
     ui.allocate_ui(vec2(ui.available_width(), avail), |ui| {
         ui.set_min_height(avail);
         ui.spacing_mut().item_spacing.y = 0.0;
-        if header(app, ui, t, c, "navigator", "Navigator", true) {
+        let nav_top = ui.cursor().min;
+        let nav_open = header(app, ui, t, c, "navigator", "Navigator", true);
+        navigator_zoom(app, ui, t, Rect::from_min_size(nav_top, vec2(ui.available_width(), HEADER_H)));
+        if nav_open {
             navigator(app, ui, t, c);
         }
         match module {
@@ -658,7 +661,7 @@ fn navigator_zoom(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, hr: Re
         ("FIT", "view.zoomFit", app.ui.zoom == crate::state::Zoom::Fit),
     ] {
         let resp = row.add(
-            egui::Label::new(egui::RichText::new(label).font(t.semibold(10.0)).color(if on { rgb(0xe8e8e8) } else { rgb(0x8a8a8a) }))
+            egui::Label::new(egui::RichText::new(label).font(t.font(9.5)).color(if on { rgb(0xe8e8e8) } else { rgb(0x8a8a8a) }))
                 .sense(Sense::click()),
         );
         if resp.clicked() {
@@ -1111,8 +1114,13 @@ fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
             let cr = Rect::from_center_size(pos2(r.left() + cell * (i as f32 + 0.5), r.center().y), vec2(36.0, 30.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
             let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
-            if icon_button(&mut child, id, icon, cr.size(), on, has_photo, tip).clicked() && !on {
+            // Lightroom marks the open tool with a dot under its icon, not a box
+            if icon_button(&mut child, id, icon, cr.size(), false, has_photo, tip).clicked() && !on {
                 let _ = app.run(&format!("panel.{id}"), json!({}));
+            }
+            if on {
+                paint(ui.painter(), Rect::from_center_size(cr.center(), vec2(18.0, 18.0)), icon, rgb(0xf0f0f0));
+                ui.painter().circle_filled(pos2(cr.center().x, r.bottom() - 4.0), 1.6, rgb(0xd0d0d0));
             }
         }
     });

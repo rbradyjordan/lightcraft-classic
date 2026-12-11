@@ -680,6 +680,10 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));
         s.text_styles.insert(egui::TextStyle::Heading, FontId::new(16.0, FontFamily::Name(FONT_SEMIBOLD.into())));
+        if kind == ThemeKind::Classic {
+            // LightCraft Classic: Lightroom Classic's small panel text
+            crate::classic::text_scale(s);
+        }
         s.animation_time = animation_time;
         // Captions and headings are not text to select (#1885); text meant for copying opts in
         // with `Label::selectable(true)`.
