@@ -579,6 +579,10 @@ fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
         pins.colors.insert(token, Rgba::from(color));
     }
     pins.colors.insert(C::SurfaceScrim, Rgba::BLACK.with_alpha(SCRIM_ALPHA));
+    if kind == ThemeKind::Classic {
+        // LightCraft Classic: Lightroom Classic's upright slider knob and squarer controls
+        crate::classic::shape(&mut theme);
+    }
     Some(theme)
 }
 

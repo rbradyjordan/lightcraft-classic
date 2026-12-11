@@ -630,6 +630,11 @@ fn main() -> eframe::Result {
     let notice_shown_in_callback = notice_shown.clone();
     // how the window was when the app was last used (checked: the settings file is a file)
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lightcraft_ui_egui::window_place::WindowPlace::checked);
+    // LightCraft Classic: a first run fills the screen, as Lightroom Classic's window does
+    let opens_as = opens_as.or(prefs.is_none().then_some(lightcraft_ui_egui::window_place::WindowPlace {
+        size: lightcraft_ui_egui::window_place::DEFAULT_SIZE,
+        zoomed: true,
+    }));
     let options = eframe::NativeOptions {
         renderer,
         viewport: as_remembered(egui::ViewportBuilder::default().with_title("LightCraft Classic"), opens_as, MAXIMIZE_LATER)

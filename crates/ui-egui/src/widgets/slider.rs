@@ -263,8 +263,12 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
             set.size = Some(craft::theme::ControlSize::Sm);
         },
         |ui| {
+            // LightCraft Classic: Lightroom Classic's one-line row, the name right-aligned on the left, the track
+            // beside it and the value on the right (`crate::classic`)
+            let classic = crate::classic::compact_sliders(ui.ctx());
+            let margin = if classic { egui::Margin { left: 6, right: 6, top: 0, bottom: 0 } } else { egui::Margin { left: 24, right: 22, top: 0, bottom: 0 } };
             egui::Frame::NONE
-                .inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 0 })
+                .inner_margin(margin)
                 .show(ui, |ui| {
                     let face = (enabled && ui.is_enabled()).then(|| track_face(&spec.track)).flatten();
                     let mut field = SliderField::new(name.clone(), Bind::given(value).reset(spec.default), spec.min..=spec.max)
@@ -289,12 +293,28 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                     if let Some(face) = face {
                         field = field.track_face(face);
                     }
+                    if classic {
+                        field = field.layout(craft::ui::form::SliderFieldLayout::Inline);
+                    }
                     // The row takes the room it measures at the panel's width and is shown there. Measured in the
                     // flow of the run it is in, so the body's measuring run and its real run record and check the same
                     // leaf (a measure wrapped in a measuring run of its own was a leaf the real run never asked).
                     let width = ui.available_width().max(1.0);
-                    let size = field.measure_in(ui, Proposal::Width(width));
+                    let name_w = if classic { (width * 0.27).clamp(58.0, 96.0) } else { 0.0 };
+                    let size = field.measure_in(ui, Proposal::Width((width - name_w).max(1.0)));
                     let (_, room) = ui.allocate_space(egui::vec2(width, size.y));
+                    if classic {
+                        let t = crate::theme::Tokens::get(ui.ctx());
+                        let color = if enabled && ui.is_enabled() { t.text_label } else { t.text_disabled };
+                        ui.painter().text(
+                            egui::pos2(room.left() + name_w - 8.0, room.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            &name,
+                            t.font(11.0),
+                            color,
+                        );
+                    }
+                    let room = Rect::from_min_max(egui::pos2(room.left() + name_w, room.top()), room.max);
                     field.show_at(ui, room)
                 })
                 .inner

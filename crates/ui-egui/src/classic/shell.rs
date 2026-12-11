@@ -70,12 +70,13 @@ fn chrome(t: &Tokens) -> Chrome {
     // boxes a hair lighter; the toolbar #525252; the filmstrip #2e2e2e.
     Chrome {
         window: rgb(0x000000),
-        group: rgb(0x323232),
-        box_fill: rgb(0x505050),
-        box_edge: rgb(0x3a3a3a),
-        rule: rgb(0x262626),
-        toolbar: rgb(0x525252),
-        film: rgb(0x2e2e2e),
+        // (panel fields a good two stops darker than Lightroom's #505050, as Brady asked)
+        group: rgb(0x1c1c1c),
+        box_fill: rgb(0x2b2b2b),
+        box_edge: rgb(0x1e1e1e),
+        rule: rgb(0x141414),
+        toolbar: rgb(0x2e2e2e),
+        film: rgb(0x1a1a1a),
     }
 }
 
@@ -444,7 +445,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
     crate::widgets::announce_disclosure(&resp, true, open, title);
     register(ui, format!("section:{key}"), r);
     let p = ui.painter();
-    let (top, bottom) = if resp.hovered() { (rgb(0x3e3e3e), rgb(0x343434)) } else { (rgb(0x383838), rgb(0x2e2e2e)) };
+    let (top, bottom) = if resp.hovered() { (rgb(0x262626), rgb(0x1e1e1e)) } else { (rgb(0x202020), rgb(0x181818)) };
     let _ = c;
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(r.left_top(), top);
@@ -489,23 +490,23 @@ fn panel_box(ui: &mut egui::Ui, c: &Chrome, add: impl FnOnce(&mut egui::Ui)) {
         inset: c.box_fill,
         grid_bg: c.box_fill,
         canvas: c.box_fill,
-        cell: rgb(0x5a5a5a),
-        cell_selected: rgb(0x6e6e6e),
-        skeleton: rgb(0x5e5e5e),
-        divider: rgb(0x3e3e3e),
-        field: rgb(0x5c5c5c),
-        field_border: rgb(0x454545),
-        button: rgb(0x4b4b4b),
-        button_border: rgb(0x2a2a2a),
-        hover: rgb(0x5e5e5e),
-        pressed: rgb(0x424242),
-        tool_active: rgb(0x666666),
+        cell: rgb(0x343434),
+        cell_selected: rgb(0x4a4a4a),
+        skeleton: rgb(0x383838),
+        divider: rgb(0x1c1c1c),
+        field: rgb(0x1f1f1f),
+        field_border: rgb(0x3a3a3a),
+        button: rgb(0x3a3a3a),
+        button_border: rgb(0x161616),
+        hover: rgb(0x3c3c3c),
+        pressed: rgb(0x262626),
+        tool_active: rgb(0x4a4a4a),
         text: rgb(0xe0e0e0),
-        text_label: rgb(0xbdbdbd),
-        text_dim: rgb(0x9a9a9a),
-        text_disabled: rgb(0x6e6e6e),
-        icon: rgb(0xb4b4b4),
-        track: rgb(0x3a3a3a),
+        text_label: rgb(0xb8b8b8),
+        text_dim: rgb(0x8e8e8e),
+        text_disabled: rgb(0x5c5c5c),
+        icon: rgb(0xb0b0b0),
+        track: rgb(0x151515),
         ..t
     };
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, body));
@@ -521,8 +522,8 @@ fn panel_box(ui: &mut egui::Ui, c: &Chrome, add: impl FnOnce(&mut egui::Ui)) {
 fn group_box(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
     let y = line.center().y;
-    ui.painter().line_segment([pos2(line.left(), y - 1.5), pos2(line.right(), y - 1.5)], Stroke::new(1.0, rgb(0x1e1e1e)));
-    ui.painter().line_segment([pos2(line.left(), y + 0.5), pos2(line.right(), y + 0.5)], Stroke::new(1.0, rgb(0x5e5e5e)));
+    ui.painter().line_segment([pos2(line.left(), y - 1.5), pos2(line.right(), y - 1.5)], Stroke::new(1.0, rgb(0x101010)));
+    ui.painter().line_segment([pos2(line.left(), y + 0.5), pos2(line.right(), y + 0.5)], Stroke::new(1.0, rgb(0x383838)));
     egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 2, top: 2, bottom: 4 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
@@ -552,13 +553,13 @@ fn foot_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
         let b = Rect::from_min_size(pos2(r.left() + 4.0 + i as f32 * (w + gap), r.top() + 6.0), vec2(w, 24.0));
         let resp = ui.interact(b, egui::Id::unique(("classic-foot", cmd)), Sense::click());
         let fill = if resp.is_pointer_button_down_on() {
-            rgb(0x3a3a3a)
+            rgb(0x242424)
         } else if resp.hovered() {
-            rgb(0x575757)
+            rgb(0x424242)
         } else {
-            rgb(0x4b4b4b)
+            rgb(0x363636)
         };
-        ui.painter().rect(b, CornerRadius::same(4), fill, Stroke::new(1.0, rgb(0x2a2a2a)), StrokeKind::Inside);
+        ui.painter().rect(b, CornerRadius::same(3), fill, Stroke::new(1.0, rgb(0x0e0e0e)), StrokeKind::Inside);
         ui.painter().text(b.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(13.0), rgb(0xc8c8c8));
         let _ = c;
         register(ui, format!("button:classic-{cmd}"), b);
@@ -758,14 +759,14 @@ fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool) -
     let fill = if on {
         rgb(0x9a9a9a)
     } else if resp.is_pointer_button_down_on() {
-        rgb(0x3c3c3c)
+        rgb(0x262626)
     } else if resp.hovered() {
-        rgb(0x565656)
+        rgb(0x444444)
     } else {
-        rgb(0x484848)
+        rgb(0x383838)
     };
     let p = ui.painter();
-    p.rect(r, CornerRadius::same(10), fill, Stroke::new(1.0, if on { rgb(0x6e6e6e) } else { rgb(0x414141) }), StrokeKind::Inside);
+    p.rect(r, CornerRadius::same(10), fill, Stroke::new(1.0, if on { rgb(0x6e6e6e) } else { rgb(0x202020) }), StrokeKind::Inside);
     p.text(r.center(), Align2::CENTER_CENTER, text, font, if on { rgb(0x141414) } else { rgb(0xd4d4d4) });
     resp
 }
@@ -1012,7 +1013,7 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
 fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 4 }).show(ui, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-        ui.painter().rect(r, CornerRadius::same(4), rgb(0x404040), Stroke::new(1.0, rgb(0x2c2c2c)), StrokeKind::Inside);
+        ui.painter().rect(r, CornerRadius::same(4), rgb(0x242424), Stroke::new(1.0, rgb(0x121212)), StrokeKind::Inside);
         let has_photo = app.session.active().is_some();
         let tools: [(&str, Icon, RightPanel, &str); 5] = [
             ("edit", Icon::Sliders, RightPanel::Edit, "Edit (D)"),

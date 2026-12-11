@@ -90,23 +90,45 @@ pub(crate) fn paint_slider(ui: &egui::Ui, track: egui::Rect, kind: &lightcraft_d
     let _ = vec2(0.0, 0.0);
 }
 
+/// The Classic theme's shape in the framework: an upright slider knob, as Lightroom Classic's.
+pub(crate) fn shape(theme: &mut craft::theme::ThemeDef) {
+    let mut shape = theme.shape.unwrap_or(craft::theme::ShapeSeed {
+        radius: None,
+        radius_offset: None,
+        button_radius: None,
+        edge: None,
+        knob: None,
+        wells: None,
+        grip: None,
+        locator: None,
+    });
+    shape.knob = Some(craft::theme::KnobShape::Tab);
+    shape.button_radius = Some(3.0);
+    theme.shape = Some(shape);
+    // Lightroom Classic's slider values are plain numbers on the panel: the value fields sit flat on the panel
+    // body, with only a faint edge
+    use craft::theme::{ColorToken as C, Rgba};
+    theme.pins.dark.colors.insert(C::SurfaceSunken, Rgba::from(egui::Color32::from_rgb(0x2b, 0x2b, 0x2b)));
+    theme.pins.dark.colors.insert(C::LineBorder, Rgba::from(egui::Color32::from_rgb(0x30, 0x30, 0x30)));
+}
+
 /// The Classic theme's tokens over `base` (the shared metrics).
 pub fn tokens(base: Tokens) -> Tokens {
     Tokens {
-        chrome: rgb(0x1c1c1c),  // module picker, top and bottom bars
+        chrome: rgb(0x161616),  // module picker, top and bottom bars
         canvas: rgb(0x929292),  // Lightroom Classic's default surround, as it measures on this Mac
-        grid_bg: rgb(0x262626), // the grid behind the cells, lighter than desktop's black
-        cell: rgb(0x2e2e2e),
+        grid_bg: rgb(0x1e1e1e), // the grid behind the cells, lighter than desktop's black
+        cell: rgb(0x262626),
         cell_selected: rgb(0x4e4e4e),
         skeleton: rgb(0x3c3c3c),
         ring_active: rgb(0xffffff),
         ring_inner: rgb(0x000000),
         ring_selected: rgb(0xdcdcdc),
         divider: rgb(0x111111), // the hairline between panels
-        inset: rgb(0x292929),   // panel bodies: flat, Classic has no wells
-        field: rgb(0x1f1f1f),
+        inset: rgb(0x1c1c1c),   // panel bodies: flat, Classic has no wells
+        field: rgb(0x161616),
         field_border: rgb(0x3a3a3a),
-        button: rgb(0x383838), // raised buttons, a step above the panel
+        button: rgb(0x303030), // raised buttons, a step above the panel
         button_border: rgb(0x151515),
         hover: rgb(0x404040),
         pressed: rgb(0x444444),
@@ -116,7 +138,7 @@ pub fn tokens(base: Tokens) -> Tokens {
         text_dim: rgb(0x929292),
         text_disabled: rgb(0x5a5a5a),
         icon: rgb(0xa8a8a8),
-        track: rgb(0x5e5e5e),
+        track: rgb(0x151515),
         thumb: rgb(0xb8b8b8),
         thumb_hover: rgb(0xf0f0f0),
         accent: rgb(0xf0f0f0), // white is the highlight; no blue in Classic's chrome
