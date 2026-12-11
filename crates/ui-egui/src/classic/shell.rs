@@ -80,11 +80,11 @@ fn chrome(t: &Tokens) -> Chrome {
 }
 
 fn hidden(ctx: &egui::Context, what: &str) -> bool {
-    ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::new(("classic-hidden", what)))).unwrap_or(false)
+    ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(("classic-hidden", what)))).unwrap_or(false)
 }
 
 fn set_hidden(ctx: &egui::Context, what: &str, on: bool) {
-    ctx.data_mut(|d| d.insert_persisted(egui::Id::new(("classic-hidden", what)), on));
+    ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(("classic-hidden", what)), on));
 }
 
 /// The whole window below the system title bar.
@@ -163,7 +163,7 @@ fn edge(ui: &mut egui::Ui, side: &str, c: &Chrome) {
     };
     panel.frame(egui::Frame::NONE.fill(c.window)).show(ui, |ui| {
         let r = ui.max_rect();
-        let resp = ui.interact(r, egui::Id::new(("classic-edge", side)), Sense::click());
+        let resp = ui.interact(r, egui::Id::unique(("classic-edge", side)), Sense::click());
         crate::widgets::announce(&resp, crate::i18n::tr_format!("Show or hide the {side} panels", side = side));
         let shown = !hidden(ui.ctx(), side);
         let col = if resp.hovered() { Color32::from_gray(0xd0) } else { Color32::from_gray(0x6e) };
@@ -241,7 +241,7 @@ fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: R
             break;
         }
         let r = Rect::from_min_max(pos2(x - 4.0, full.top() + 8.0), pos2(x + w + 4.0, full.bottom() - 8.0));
-        let resp = ui.interact(r, egui::Id::new(("module", m.label())), if m.available() { Sense::click() } else { Sense::hover() });
+        let resp = ui.interact(r, egui::Id::unique(("module", m.label())), if m.available() { Sense::click() } else { Sense::hover() });
         register(ui, format!("module:{}", m.label()), r);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, m.available(), *m == now, names[i].clone()));
         let color = if *m == now {
@@ -290,6 +290,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, mo
         ViewMode::Survey => crate::panels::compare::show_survey(app, ui),
         ViewMode::Reference => crate::panels::compare::show_reference(app, ui),
         ViewMode::People => crate::panels::people::show(app, ui),
+        ViewMode::Map => crate::panels::map::show(app, ui),
     });
     app.ui.filmstrip = film;
 }
@@ -549,7 +550,7 @@ fn foot_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
     let w = (r.width() - gap - 8.0) / 2.0;
     for (i, (label, cmd)) in [left, right].into_iter().enumerate() {
         let b = Rect::from_min_size(pos2(r.left() + 4.0 + i as f32 * (w + gap), r.top() + 6.0), vec2(w, 24.0));
-        let resp = ui.interact(b, egui::Id::new(("classic-foot", cmd)), Sense::click());
+        let resp = ui.interact(b, egui::Id::unique(("classic-foot", cmd)), Sense::click());
         let fill = if resp.is_pointer_button_down_on() {
             rgb(0x3a3a3a)
         } else if resp.hovered() {
@@ -811,8 +812,14 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                             t.text_label,
                             max,
                         );
-                        let below = r.rect.bottom();
-                        egui::Popup::menu(&r).show(|ui| edit::profile_menu(app, ui, d, below));
+                        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                            use craft::ui::contract::overlay::Trigger;
+                            use craft::ui::contract::{Props as _, ShowContainer as _};
+                            craft::ui::menu::Menu::new(crate::i18n::tr("Profile").to_owned())
+                                .id_salt(("classic-profile-menu", app.session.active()))
+                                .opened_by(&r, Trigger::Click)
+                                .show(ui, |ui, _| edit::profile_menu(app, ui, d));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
@@ -906,10 +913,6 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
     if header(app, ui, t, c, "hsl", if crate::is_bw(d) { "B&W" } else { "HSL / Color" }, false) {
         panel_box(ui, c, |ui| {
             edit::mixer(app, ui, d);
-            if !crate::is_bw(d) {
-                group_title(ui, t, "Point Color");
-                edit::point_color(app, ui, d);
-            }
         });
     }
     if header(app, ui, t, c, "grading", "Color Grading", false) {
