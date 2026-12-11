@@ -476,8 +476,17 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let selected = app.session.active_spot.filter(|index| d.spots.get(*index).is_some());
     // The common text_button and crop_checkbox already use SDK components. Keep
     // those adapters, including text_button's native route, rather than duplicate them.
-    header(ui, "Remove");
+    // LightCraft Classic: Lightroom Classic's Healing panel (mode buttons, no None mode) stands in for the header
+    let classic = crate::classic::compact_sliders(ui.ctx());
+    if classic {
+        crate::classic::shell::heal_header(app, ui, interactive, d.spots.len());
+    } else {
+        header(ui, "Remove");
+    }
     padded(ui, |ui| {
+        if classic {
+            return;
+        }
         ui.push_id(("remove-header", id), |ui| {
             // None, the first item, is what shows while no brush is chosen: the photo then takes no new
             // spots (`retouch.rs`), and existing ones can still be selected and moved
@@ -619,6 +628,11 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         && let Some(v) = out.value
     {
         app.ui.spots_threshold = v as f32;
+    }
+    if classic {
+        padded(ui, |ui| tool_overlay_options(app, ui));
+        crate::classic::shell::heal_footer(app, ui, interactive, d.spots.len());
+        return;
     }
     padded(ui, |ui| {
         tool_overlay_options(app, ui);

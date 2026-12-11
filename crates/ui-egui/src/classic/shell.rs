@@ -206,10 +206,11 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
             // plate: the badge, the product name small, the library large
             let p = ui.painter();
             let badge = Rect::from_min_size(pos2(full.left() + 6.0, full.center().y - 13.0), vec2(26.0, 26.0));
-            p.rect(badge, CornerRadius::same(4), rgb(0x3a3a3a), Stroke::new(1.0, rgb(0x161616)), StrokeKind::Inside);
-            p.text(badge.center(), Align2::CENTER_CENTER, "Lc", t.semibold(12.0), rgb(0xd8d8d8));
-            let x = badge.right() + 10.0;
-            p.text(pos2(x, full.center().y - 9.0), Align2::LEFT_CENTER, "LightCraft Classic", t.font(10.0), rgb(0x8c8c8c));
+            // Lightroom's badge: a dark rounded square with a light rim and light letters
+            p.rect(badge, CornerRadius::same(5), rgb(0x1f1f1f), Stroke::new(1.5, rgb(0xa8a8a8)), StrokeKind::Inside);
+            p.text(badge.center(), Align2::CENTER_CENTER, "LcC", t.semibold(10.5), rgb(0xd0d0d0));
+            let x = badge.right() + 11.0;
+            p.text(pos2(x, full.center().y - 9.0), Align2::LEFT_CENTER, "LightCraft Classic", t.font(10.0), rgb(0xb4b4b4));
             let library = crate::panels::settings::open_library_name(app).unwrap_or_else(|| crate::i18n::tr("Library").to_string());
             p.text(pos2(x, full.center().y + 7.0), Align2::LEFT_CENTER, library, t.font(16.0), rgb(0xc6c6c6));
             register(ui, "label:identityPlate", Rect::from_min_max(badge.min, pos2(x + 220.0, full.bottom())));
@@ -776,6 +777,16 @@ fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool) -
 fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: PhotoId) {
     tool_row(app, ui, c);
     let tool = app.ui.right;
+    // Lightroom Classic's Healing tool is ready to paint the moment it opens: there is no "None" mode. The
+    // mode last used comes back, Heal the first time.
+    let last_mode = egui::Id::unique("classic-heal-mode");
+    if tool == RightPanel::Remove {
+        if app.ui.tool.is_empty() {
+            app.ui.tool = ui.data(|d| d.get_temp::<String>(last_mode)).unwrap_or_else(|| "heal".to_owned());
+        } else if matches!(app.ui.tool.as_str(), "remove" | "fill" | "heal" | "clone") {
+            ui.data_mut(|d| d.insert_temp(last_mode, app.ui.tool.clone()));
+        }
+    }
     if matches!(tool, RightPanel::Crop | RightPanel::Remove | RightPanel::RedEye | RightPanel::Masking | RightPanel::Profiles) {
         panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, tool));
     }
@@ -1009,6 +1020,78 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
     }
 }
 
+/// The top of Lightroom Classic's Healing panel: its name, then `Mode :` with one button per mode, the one in
+/// use lit. A mode is always chosen, so a click or a stroke on the photo always makes a spot.
+pub(crate) fn heal_header(app: &mut LightcraftApp, ui: &mut egui::Ui, interactive: bool, spots: usize) {
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 4 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Healing")).font(t.semibold(12.0)).color(rgb(0xd8d8d8)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let n = if spots == 1 { crate::i18n::tr("1 spot").to_string() } else { crate::i18n::tr_format!("{} spots", spots) };
+                ui.label(egui::RichText::new(n).font(t.font(10.5)).color(t.text_dim));
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            ui.label(egui::RichText::new(crate::i18n::tr("Mode :")).font(t.font(11.0)).color(t.text_label));
+            ui.add_space(4.0);
+            for (tool, label, tip) in [
+                ("fill", "Content-Aware", "Content-Aware Remove: fills the area from its surroundings"),
+                ("heal", "Heal", "Heal: matches the texture, light and shading of a sampled area"),
+                ("clone", "Clone", "Clone: copies the sampled area exactly"),
+                ("remove", "Remove", "Remove: paints the distraction out"),
+            ] {
+                let on = app.ui.tool == tool;
+                let resp = pill_button(ui, &t, &format!("healMode:{tool}"), &crate::i18n::tr(label), on).on_hover_text(crate::i18n::tr(tip));
+                if resp.clicked() && interactive {
+                    app.ui.tool = tool.to_owned();
+                }
+            }
+        });
+        ui.add_space(4.0);
+    });
+}
+
+/// The foot of the Healing panel: Find Dust on the left, Lightroom's Reset and Close on the right.
+pub(crate) fn heal_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, interactive: bool, spots: usize) {
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 8 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if pill_button(ui, &t, "healFindDust", &crate::i18n::tr("Find Dust"), false)
+                .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
+                .clicked()
+                && interactive
+            {
+                match app.run("spot.findDust", json!({})) {
+                    Ok(r) => {
+                        let n = r["added"].as_u64().unwrap_or(0);
+                        let msg = if n == 0 { crate::i18n::tr("No dust spots found").to_string() } else { crate::i18n::tr_format!("Healed {} dust spots", n) };
+                        app.toast(ui.ctx(), msg);
+                    }
+                    Err(e) => app.toast(ui.ctx(), e),
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_button(ui, &t, "healClose", &crate::i18n::tr("Close"), false).clicked() {
+                    app.ui.tool.clear();
+                    let _ = app.run("panel.edit", json!({}));
+                }
+                if pill_button(ui, &t, "healReset", &crate::i18n::tr("Reset"), false)
+                    .on_hover_text(crate::i18n::tr("Delete every spot on this photo"))
+                    .clicked()
+                    && interactive
+                {
+                    for i in (0..spots).rev() {
+                        let _ = app.run("spot.delete", json!({"index": i}));
+                    }
+                }
+            });
+        });
+    });
+}
+
 /// The row of tool icons under the histogram: Edit (the sliders), Crop, Remove, Red Eye, Masking.
 fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 4 }).show(ui, |ui| {
@@ -1018,7 +1101,7 @@ fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
         let tools: [(&str, Icon, RightPanel, &str); 5] = [
             ("edit", Icon::Sliders, RightPanel::Edit, "Edit (D)"),
             ("crop", Icon::Crop, RightPanel::Crop, "Crop & Straighten (R)"),
-            ("remove", Icon::Eraser, RightPanel::Remove, "Remove (Q)"),
+            ("remove", Icon::Eraser, RightPanel::Remove, "Healing (Q)"),
             ("redeye", Icon::Eye, RightPanel::RedEye, "Red Eye"),
             ("masking", Icon::Mask, RightPanel::Masking, "Masking (Shift+W)"),
         ];
