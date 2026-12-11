@@ -535,6 +535,14 @@ pub fn group_from_dir(dir: &str) -> Option<String> {
 
 pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: String, group: Option<String>, from_photo: bool) -> Option<Imported> {
     let (mut settings, mut unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
+    // LightCraft Classic: Lightroom's own defaults carry no look, so they are not "unmapped"
+    let get = |k: &str| props.get(k).and_then(|v| v.first()).map(|v| v.trim().to_string());
+    if get("ToneMapStrength").is_none_or(|v| v.parse::<f64>().is_ok_and(|x| (x - 1.0).abs() < 1e-6)) {
+        unmapped.retain(|u| u != "ToneMapStrength");
+    }
+    if get("CameraProfile").is_none_or(|v| matches!(v.as_str(), "Default Color" | "Adobe Standard" | "Adobe Color" | "Default Monochrome" | "Adobe Monochrome" | "Embedded")) {
+        unmapped.retain(|u| u != "CameraProfile");
+    }
     if from_photo && let Some(o) = settings.as_object_mut() {
         // a photo's own framing and absolute white balance don't belong in a look
         o.remove("crop");

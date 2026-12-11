@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.22.0"
@@ -217,6 +218,10 @@ png = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 
 # Keep the complete egui family and native event bridge on reviewed fork commits.
+# LightCraft Classic: the develop crate's colour tools are refitted to Camera Raw in a local copy
+[patch."https://github.com/storytold/craft-libs"]
+craft-develop = { path = "vendor/craft-develop" }
+
 [patch.crates-io]
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }

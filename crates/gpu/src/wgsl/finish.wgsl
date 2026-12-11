@@ -415,7 +415,7 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
             ds += w[i] * pf(F_MIX_SAT + i);
             dl += w[i] * pf(F_MIX_LUM + i);
         }
-        let chroma_w = min(c / 0.12, 1.0);
+        let chroma_w = min(c / 0.161, 1.0);
         h += dh * chroma_w;
         c *= max(1.0 + ds, 0.0);
         l += dl * chroma_w * sqrt(max(l, 0.05));
@@ -428,13 +428,13 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     }
     let vib = pf(F_VIBRANCE);
     if (vib != 0.0) {
-        let low = 1.0 - clamp(c / 0.22, 0.0, 1.0);
+        let low = 1.0 - clamp(c / 0.806, 0.0, 1.0);
         var skin = 1.0;
         if (vib > 0.0) {
             let q = wrap_angle(h - pf(F_SKIN)) / 0.35;
             skin = 1.0 - 0.6 * exp(-(q * q));
         }
-        c *= max(1.0 + vib * low * low * skin * 1.2, 0.0);
+        c *= max(1.0 + vib * low * low * skin * select(1.236, 0.4715, vib > 0.0), 0.0);
     }
     let sat = pf(F_SATURATION);
     if (sat != 0.0 || local_sat != 0.0) {
@@ -778,8 +778,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let t = max(1.0 - 0.95 * min(dz, 1.0) * d, 0.12);
             c = max((c - air * (1.0 - t)) / t, vec3<f32>(0.0));
         } else {
-            let k = min(-dz, 1.0) * 0.7 * (0.35 + 0.65 * d);
-            c = c + (air * 0.9 - c) * k;
+            let k = min(min(-dz, 1.0) * 1.295 * d, 0.9);
+            c = c + (air * 1.823 - c) * k;
         }
     }
 

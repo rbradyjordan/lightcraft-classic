@@ -107,14 +107,21 @@ fn term(a: f32, p: f32) -> f32 {
     if p == 2.0 { a * a } else { a.powf(p) }
 }
 
+/// LightCraft Classic, fitted to Camera Raw (vignette −40, midpoint 50, feather 50; Dehaze −40):
+/// the vignette darkens as 1 − (1 − amount)^VIG_FIT[0], starts at VIG_FIT[1] and is VIG_FIT[2] wide at 0.
+const VIG_FIT: [f32; 3] = [3.15, -0.002, 0.222];
+/// Negative Dehaze: [strength, floor of the veil mix, airlight share].
+const DEHAZE_NEG_FIT: [f32; 3] = [1.295, 0.0, 1.823];
+
 fn vignette(s: &DevelopSettings) -> Option<Vig> {
     let v = &s.vignette;
     (v.amount != 0.0).then(|| {
         let r = (v.roundness / 100.0) as f32;
+        let amount = (v.amount / 100.0) as f32;
         Vig {
-            amount: (v.amount / 100.0) as f32,
-            start: 0.15 + (v.midpoint / 100.0) as f32 * 0.95,
-            width: 0.05 + (v.feather / 100.0) as f32 * 1.1,
+            amount: if amount < 0.0 { -(1.0 - (1.0 + amount).max(0.0).powf(VIG_FIT[0])) } else { amount },
+            start: VIG_FIT[1] + (v.midpoint / 100.0) as f32 * 0.95,
+            width: VIG_FIT[2] + (v.feather / 100.0) as f32 * 1.1,
             aspect_mix: ((r + 1.0) / 2.0).clamp(0.0, 1.0),
             power: if r >= 0.0 { 2.0 } else { 2.0 + (-r) * 6.0 },
             highlights: (v.highlights / 100.0) as f32,
@@ -860,8 +867,9 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
             let transmission = (1.0 - 0.95 * dehaze.min(1.0) * veil).max(0.12);
             color = color.map(|value| ((value - fp.air * (1.0 - transmission)) / transmission).max(0.0));
         } else {
-            let amount = (-dehaze).min(1.0) * 0.7 * (0.35 + 0.65 * veil);
-            color = color.map(|value| value + (fp.air * 0.9 - value) * amount);
+            let k = DEHAZE_NEG_FIT;
+            let amount = ((-dehaze).min(1.0) * k[0] * (k[1] + (1.0 - k[1]) * veil)).min(0.9);
+            color = color.map(|value| value + (fp.air * k[2] - value) * amount);
         }
     }
 
