@@ -2495,7 +2495,12 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
         .iter()
         .filter(|p| {
             let l = p.to_ascii_lowercase();
-            l.ends_with(".cube") || l.ends_with(".dcp") || l.ends_with(".zip") || std::path::Path::new(p.as_str()).is_dir()
+            l.ends_with(".cube")
+                || l.ends_with(".dcp")
+                || l.ends_with(".zip")
+                || std::path::Path::new(p.as_str()).is_dir()
+                // LightCraft Classic: a Lightroom Look profile carries its colour table in the XMP
+                || (l.ends_with(".xmp") && std::fs::read_to_string(p.as_str()).is_ok_and(|t| t.contains("crs:RGBTable=")))
         })
         .collect();
     let mut news = ImportNews::default();

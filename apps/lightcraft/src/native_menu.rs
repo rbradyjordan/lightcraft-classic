@@ -124,6 +124,8 @@ impl SyncRow for Item {
     }
 
     fn show_label(&mut self, label: String) {
+        // LightCraft Classic: rows that name the app name the fork
+        let label = if label.contains("LightCraft") && !label.contains("LightCraft Classic") { label.replace("LightCraft", "LightCraft Classic") } else { label };
         match &self.handle {
             Handle::Plain(h) => h.set_text(label.replace('&', "&&")),
             Handle::Check(h) => h.set_text(label.replace('&', "&&")),
@@ -456,10 +458,12 @@ impl NativeMenu {
         self.app_items.clear();
 
         // the application menu
-        let app_menu = Submenu::new("LightCraft", true);
-        let about = MenuItem::with_id("app.about", lightcraft_ui_egui::i18n::tr("About LightCraft"), true, None);
+        // LightCraft Classic: the application menu carries the fork's name
+        let classic = |text: &str| text.replace("LightCraft", "LightCraft Classic");
+        let app_menu = Submenu::new("LightCraft Classic", true);
+        let about = MenuItem::with_id("app.about", classic(&lightcraft_ui_egui::i18n::tr("About LightCraft")), true, None);
         let settings = MenuItem::with_id(SETTINGS, lightcraft_ui_egui::i18n::tr("Settings…"), true, accelerator(SETTINGS_KEY));
-        let quit = MenuItem::with_id(QUIT, lightcraft_ui_egui::i18n::tr("Quit LightCraft"), true, accelerator("Cmd+Q"));
+        let quit = MenuItem::with_id(QUIT, classic(&lightcraft_ui_egui::i18n::tr("Quit LightCraft")), true, accelerator("Cmd+Q"));
         let _ = app_menu.append_items(&[
             &about,
             &PredefinedMenuItem::separator(),
@@ -467,7 +471,7 @@ impl NativeMenu {
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::services(Some(lightcraft_ui_egui::i18n::tr("Services"))),
             &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::hide(Some(lightcraft_ui_egui::i18n::tr("Hide LightCraft"))),
+            &PredefinedMenuItem::hide(Some(&classic(&lightcraft_ui_egui::i18n::tr("Hide LightCraft")))),
             &PredefinedMenuItem::hide_others(Some(lightcraft_ui_egui::i18n::tr("Hide Others"))),
             &PredefinedMenuItem::show_all(Some(lightcraft_ui_egui::i18n::tr("Show All"))),
             &PredefinedMenuItem::separator(),

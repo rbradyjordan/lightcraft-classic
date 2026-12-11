@@ -63,11 +63,18 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            let cube = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("cube"));
+            let cube = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("cube") || x.eq_ignore_ascii_case("xmp"));
             for ep in crate::walk::files_in(path, None, crate::walk::Limits::default(), cube).files {
                 match std::fs::read_to_string(&ep) {
                     Ok(t) => {
                         let group = ep.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string());
+                        if ep.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) {
+                            // LightCraft Classic: a Lightroom Look profile's colour table (a preset has none and is skipped)
+                            if let Some((name, own_group, cube)) = crate::adobe_table::cube_from_xmp(&t) {
+                                out.push((name.unwrap_or_else(|| stem(&ep)), cube, own_group.or(group)));
+                            }
+                            continue;
+                        }
                         out.push((stem(&ep), t, group));
                     }
                     Err(e) => failed.push(json!([stem(&ep), e.to_string()])),
@@ -99,6 +106,13 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("cube")) {
             match std::fs::read_to_string(path) {
                 Ok(t) => out.push((stem(path), t, None)),
+                Err(e) => failed.push(json!([stem(path), e.to_string()])),
+            }
+        } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) {
+            // LightCraft Classic: a Lightroom Look profile
+            match std::fs::read_to_string(path).map(|t| crate::adobe_table::cube_from_xmp(&t)) {
+                Ok(Some((name, group, cube))) => out.push((name.unwrap_or_else(|| stem(path)), cube, group)),
+                Ok(None) => failed.push(json!([stem(path), "this XMP has no profile colour table (import it as a preset)"])),
                 Err(e) => failed.push(json!([stem(path), e.to_string()])),
             }
         } else if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp")) {

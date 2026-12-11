@@ -553,6 +553,24 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
     {
         o.insert("profile".into(), serde_json::json!({"look": look}));
     }
+    // LightCraft Classic: a Look profile file is its own profile. Its table is imported by `profile.import`
+    // (`adobe_table`); the preset made from the same file names it, so applying the preset gives the table
+    // and the profile's own tone settings together.
+    let own_table = props.get("crs:PresetType").and_then(|v| v.first()).is_some_and(|t| t.trim() == "Look") && props.contains_key("crs:RGBTable");
+    if own_table {
+        unmapped.retain(|u| u != "RGBTable" && !u.starts_with("Table_"));
+        let look_group = props.get("crs:Group").and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let mut look = serde_json::json!({"name": name, "amount": 100.0});
+        if let Some(g) = look_group {
+            look["group"] = serde_json::json!(g);
+        }
+        match settings.as_object_mut() {
+            Some(o) => {
+                o.insert("profile".into(), serde_json::json!({"look": look}));
+            }
+            None => settings = serde_json::json!({"profile": {"look": look}}),
+        }
+    }
     if settings.as_object().is_none_or(Map::is_empty) {
         return None;
     }
