@@ -34,6 +34,16 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         "sky" => MaskShape::Sky,
         "subject" => MaskShape::Subject,
         "background" => MaskShape::Background,
+        // LightCraft Classic: Select People (macOS Vision)
+        "people" => MaskShape::Prompt { text: "people".into(), seg: seg_param(p), detail: vec![], edge: 0.0 },
+        // … and the People parts: {kind: "part", part: "teeth" | "face skin" | "eye sclera" | "iris and pupil" | "eyes" | "lips" | "eyebrows" | "hair"}
+        "part" => {
+            let part = str_param(p, "part").unwrap_or_default().trim().to_ascii_lowercase();
+            if !matches!(crate::classic_vision::VisionKind::parse(&part), Some(crate::classic_vision::VisionKind::Part(_))) {
+                return Err(bad(c, format!("unknown part `{part}`")));
+            }
+            MaskShape::Prompt { text: part, seg: seg_param(p), detail: vec![], edge: 0.0 }
+        }
         "luminanceRange" => MaskShape::LuminanceRange {
             lo: f64_or(p, "lo", 0.6),
             hi: f64_or(p, "hi", 1.0),
@@ -95,6 +105,25 @@ enum Later {
 fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let background = s.segmenter.background;
+    // LightCraft Classic: Subject, People and Background come from macOS Vision when its helper is there
+    if crate::classic_vision::available() {
+        use crate::classic_vision::VisionKind;
+        let kind = match shape {
+            MaskShape::Subject => Some(VisionKind::Subject),
+            MaskShape::Background => Some(VisionKind::Background),
+            MaskShape::Prompt { text, seg: None, .. } => VisionKind::parse(text),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            match s.vision_shape(id, kind).map_err(ai_err)? {
+                Some(found) => {
+                    *shape = found;
+                    return Ok(Later::Nothing);
+                }
+                None => return Err(ai_err(format!("No {} found in this photo", kind.label().to_lowercase()))),
+            }
+        }
+    }
     match shape {
         MaskShape::Object { seg: Some(_), .. } | MaskShape::Prompt { seg: Some(_), .. } => {}
         MaskShape::Object { hint, exclude, .. } if !hint.is_empty() && background => {

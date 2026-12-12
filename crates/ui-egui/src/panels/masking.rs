@@ -112,7 +112,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("luminanceRange", "Luminance", Icon::Sliders),
             ("colorRange", "Color", Icon::Picker),
         ];
-        let tiles = if lightcraft_engine::segment::Segmenter::AVAILABLE { &tiles[..] } else { &tiles[2..] };
+        let mut tiles: Vec<(&str, &str, Icon)> = if lightcraft_engine::segment::Segmenter::AVAILABLE { tiles.to_vec() } else { tiles[2..].to_vec() };
+        // LightCraft Classic: People and the People parts (macOS Vision)
+        if lightcraft_engine::classic_vision::available() {
+            tiles.extend([
+                ("people", "People", Icon::FaceBox),
+                ("part:face skin", "Face Skin", Icon::FaceBox),
+                ("part:teeth", "Teeth", Icon::FaceBox),
+                ("part:iris and pupil", "Iris", Icon::FaceBox),
+                ("part:eye sclera", "Eye Sclera", Icon::FaceBox),
+                ("part:lips", "Lips", Icon::FaceBox),
+                ("part:eyebrows", "Eyebrows", Icon::FaceBox),
+                ("part:hair", "Hair", Icon::FaceBox),
+            ]);
+        }
+        let tiles = &tiles[..];
         // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
         let widest = |size: f32| {
             let font = t.font(size);
@@ -153,7 +167,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                             let _ = app.run("mask.add", json!({"kind": kind}));
                         }
                         k => {
-                            let _ = app.run("mask.add", json!({"kind": k}));
+                            let params = match k.strip_prefix("part:") {
+                                Some(part) => json!({"kind": "part", "part": part, "name": label}),
+                                None if matches!(k, "people" | "subject" | "background" | "sky") => json!({"kind": k, "name": label}),
+                                None => json!({"kind": k}),
+                            };
+                            if let Err(e) = app.run("mask.add", params) {
+                                app.toast(ui.ctx(), e.to_string());
+                            }
                         }
                     }
                 }
@@ -1743,6 +1764,8 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         ("radial", "Radial Gradient"),
         ("sky", "Sky"),
         ("subject", "Subject"),
+        ("background", "Background"),
+        ("people", "People"),
         ("luminanceRange", "Luminance Range"),
     ] {
         // painting only adds or erases

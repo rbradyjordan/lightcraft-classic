@@ -69,6 +69,16 @@ pub fn classic() -> &'static [f32; 16] {
     &[-10.33, -7.47, -0.71, 2.63, -16.23, -28.46, 37.92, 0.76, 0.559, 0.45, 0.948, 0.335, 0.161, 0.4715, 1.236, 0.806]
 }
 
+/// Base colour-mixer offsets of a raw, in slider units: 8 hue, 8 saturation, 8 luminance.
+pub fn base_mix() -> &'static [f64; 24] {
+    // fitted against Camera Raw's Adobe Color on six Canon raws (mean base error 4.38 -> 3.94 codes)
+    &[
+        -12.25, 13.77, 1.36, -1.88, -0.61, 8.22, -0.16, -0.5, // hue
+        6.37, 13.06, 2.63, 0.59, -1.94, -8.55, -0.48, 1.24, // saturation
+        17.0, -2.73, -4.8, 2.18, -3.23, 1.58, -1.97, -1.41, // luminance
+    ]
+}
+
 /// OkLCh hue (radians) of each colour-mixer band centre.
 pub fn band_hues() -> &'static [f32; 8] {
     static H: OnceLock<[f32; 8]> = OnceLock::new();
@@ -215,14 +225,20 @@ fn wheel(w: &Wheel) -> WheelK {
 impl ColorOps {
     pub fn new(s: &DevelopSettings) -> ColorOps {
         let bands = s.mixer.bands();
+        // LightCraft Classic: a raw's base colour is brought towards Adobe Color's with fixed band offsets
+        let raw = s.wb.scale == craft_develop_model::WbScale::Kelvin && !is_bw(s);
+        let base = if raw { *base_mix() } else { [0.0; 24] };
         let g = &s.grading;
         ColorOps {
             vibrance: (s.color.vibrance / 100.0) as f32,
             saturation: (s.color.saturation / 100.0) as f32,
-            hue: bands.map(|b| (b.hue / 100.0) as f32 * classic()[8]),
-            sat: bands.map(|b| (b.sat / 100.0) as f32 * if b.sat >= 0.0 { classic()[9] } else { classic()[10] }),
-            lum: bands.map(|b| (b.lum / 100.0) as f32 * classic()[11]),
-            mixer: !s.mixer.is_neutral(),
+            hue: std::array::from_fn(|i| ((bands[i].hue + base[i]) / 100.0) as f32 * classic()[8]),
+            sat: std::array::from_fn(|i| {
+                let v = bands[i].sat + base[8 + i];
+                (v / 100.0) as f32 * if v >= 0.0 { classic()[9] } else { classic()[10] }
+            }),
+            lum: std::array::from_fn(|i| ((bands[i].lum + base[16 + i]) / 100.0) as f32 * classic()[11]),
+            mixer: !s.mixer.is_neutral() || raw,
             points: if is_bw(s) {
                 Vec::new()
             } else {

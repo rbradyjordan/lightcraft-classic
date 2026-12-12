@@ -264,6 +264,49 @@ fn p(group: &str, id: &str, name: &str, settings: serde_json::Value) -> Preset {
     Preset { id: format!("lc.{id}"), name: name.into(), group: group.into(), settings, favorite: false, builtin: true }
 }
 
+/// LightCraft Classic: Lightroom Classic's adaptive preset groups. Each adds one mask whose selection
+/// (Subject, People, Background: macOS Vision, see `crate::classic_vision`; Sky: the sky selection) is
+/// computed for the photo the preset is applied to.
+fn adaptive() -> Vec<Preset> {
+    use lightcraft_develop::{LocalAdjustments as A, Mask, MaskComponent, MaskOp, MaskShape};
+    let sel = |text: &str| MaskShape::Prompt { text: text.into(), seg: None, detail: vec![], edge: 0.0 };
+    let one = |group: &str, id: &str, name: &str, mask: &str, shape: MaskShape, adjust: A| {
+        let m = Mask { id: 1, name: mask.into(), components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() };
+        p(group, id, name, json!({"masks": [serde_json::to_value(m).unwrap_or_default()]}))
+    };
+    let d = A::default;
+    const PORTRAIT: &str = "Adaptive: Portrait";
+    const SUBJECT: &str = "Adaptive: Subject";
+    const SKY: &str = "Adaptive: Sky";
+    const BLUR: &str = "Adaptive: Blur Background";
+    vec![
+        one(PORTRAIT, "ad-portrait-enhance", "Enhance Portrait", "Enhance Portrait", sel("people"), A { exposure: 0.2, shadows: 12.0, texture: -15.0, clarity: 6.0, saturation: 4.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-glamour", "Glamour Portrait", "Glamour Portrait", sel("people"), A { exposure: 0.25, contrast: 8.0, highlights: -10.0, texture: -35.0, clarity: -8.0, saturation: 6.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-polished", "Polished Portrait", "Polished Portrait", sel("people"), A { exposure: 0.15, contrast: 6.0, shadows: 8.0, texture: -22.0, sharpness: 15.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-gritty", "Gritty Portrait", "Gritty Portrait", sel("people"), A { contrast: 18.0, texture: 30.0, clarity: 28.0, saturation: -12.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-teeth", "Whiten Teeth", "Whiten Teeth", sel("teeth"), A { exposure: 0.35, saturation: -45.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-eyes", "Enhance Eyes", "Enhance Eyes", sel("iris and pupil"), A { exposure: 0.3, contrast: 10.0, clarity: 20.0, saturation: 18.0, sharpness: 25.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-sclera", "Whiten Eyes", "Whiten Eyes", sel("eye sclera"), A { exposure: 0.25, saturation: -30.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-brows", "Darken Eyebrows", "Darken Eyebrows", sel("eyebrows"), A { exposure: -0.3, contrast: 10.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-lips", "Enhance Lips", "Enhance Lips", sel("lips"), A { contrast: 6.0, saturation: 20.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-skin", "Smooth Skin", "Smooth Skin", sel("face skin"), A { texture: -45.0, clarity: -12.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-hair-smooth", "Smooth Hair", "Smooth Hair", sel("hair"), A { texture: -30.0, clarity: -10.0, ..d() }),
+        one(PORTRAIT, "ad-portrait-hair-texture", "Texture Hair", "Texture Hair", sel("hair"), A { texture: 40.0, clarity: 15.0, sharpness: 20.0, ..d() }),
+        one(SUBJECT, "ad-subject-pop", "Pop", "Subject Pop", sel("subject"), A { exposure: 0.25, contrast: 12.0, texture: 10.0, clarity: 14.0, saturation: 8.0, ..d() }),
+        one(SUBJECT, "ad-subject-warm-pop", "Warm Pop", "Subject Warm Pop", sel("subject"), A { temp: 12.0, exposure: 0.25, contrast: 12.0, clarity: 12.0, saturation: 8.0, ..d() }),
+        one(SUBJECT, "ad-subject-soft", "Soft", "Subject Soft", sel("subject"), A { exposure: 0.15, contrast: -10.0, texture: -18.0, clarity: -16.0, ..d() }),
+        one(SUBJECT, "ad-subject-cool-soft", "Cool Soft", "Subject Cool Soft", sel("subject"), A { temp: -10.0, exposure: 0.15, contrast: -10.0, clarity: -16.0, ..d() }),
+        one(SUBJECT, "ad-subject-vibrant", "Vibrant", "Subject Vibrant", sel("subject"), A { contrast: 8.0, saturation: 22.0, ..d() }),
+        one(SUBJECT, "ad-subject-glow", "Glow", "Subject Glow", sel("subject"), A { exposure: 0.35, highlights: 15.0, clarity: -22.0, dehaze: -8.0, ..d() }),
+        one(SKY, "ad-sky-blue-drama", "Blue Drama", "Sky Blue Drama", MaskShape::Sky, A { temp: -14.0, exposure: -0.35, contrast: 20.0, highlights: -25.0, dehaze: 18.0, saturation: 18.0, ..d() }),
+        one(SKY, "ad-sky-dark-drama", "Dark Drama", "Sky Dark Drama", MaskShape::Sky, A { exposure: -0.8, contrast: 30.0, highlights: -35.0, clarity: 20.0, dehaze: 25.0, saturation: -10.0, ..d() }),
+        one(SKY, "ad-sky-sunset", "Sunset", "Sky Sunset", MaskShape::Sky, A { temp: 28.0, tint: 12.0, exposure: -0.2, contrast: 12.0, saturation: 22.0, ..d() }),
+        one(SKY, "ad-sky-storm", "Storm Clouds", "Sky Storm Clouds", MaskShape::Sky, A { exposure: -0.5, contrast: 25.0, texture: 20.0, clarity: 35.0, dehaze: 20.0, saturation: -25.0, ..d() }),
+        one(BLUR, "ad-blur-subtle", "Subtle", "Blur Background", sel("background"), A { lens_blur: 30.0, ..d() }),
+        one(BLUR, "ad-blur-strong", "Strong", "Blur Background", sel("background"), A { lens_blur: 70.0, ..d() }),
+    ]
+}
+
 pub fn builtin() -> Vec<Preset> {
     vec![
         p(
@@ -515,6 +558,9 @@ pub fn builtin() -> Vec<Preset> {
             json!({"treatment": "bw", "grading": {"shadows": {"hue": 32.0, "sat": 22.0, "lum": 0.0}, "highlights": {"hue": 42.0, "sat": 18.0, "lum": 0.0}}, "curve": {"shadows": 10.0}}),
         ),
     ]
+    .into_iter()
+    .chain(adaptive())
+    .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]

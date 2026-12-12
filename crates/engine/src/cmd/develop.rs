@@ -1487,13 +1487,26 @@ pub fn specs() -> Vec<CommandSpec> {
             let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-            let ops = ids
-                .iter()
-                .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                .filter_map(|(id, _)| {
+            let with: Vec<_> = ids.iter().filter(|id| s.develop_of(**id).is_some()).copied().collect();
+            let ops = with
+                .into_iter()
+                .filter_map(|id| {
                     // the same composition, white balance preparation and final scale as previews and import
                     // (`Session::preset_applied`, issues #2159 and #2910)
-                    let next = s.preset_applied(id, &preset, amount)?;
+                    let mut next = s.preset_applied(id, &preset, amount)?;
+                    // LightCraft Classic: an adaptive preset's Subject / People / Background masks are
+                    // computed for this photo; one the photo already has (applied before) is not added again
+                    let had: Vec<String> = s.develop_of(id).map(|d| d.masks.iter().map(|m| m.name.clone()).collect()).unwrap_or_default();
+                    let pending = |m: &lightcraft_develop::Mask| {
+                        m.components.iter().any(|c| {
+                            matches!(&c.shape, lightcraft_develop::MaskShape::Prompt { text, seg: None, .. }
+                                if crate::classic_vision::VisionKind::parse(text).is_some())
+                        })
+                    };
+                    if next.masks.iter().any(pending) {
+                        next.masks.retain(|m| !(pending(m) && had.contains(&m.name)));
+                        s.vision_resolve(id, &mut next.masks);
+                    }
                     s.develop_op(id, next, &format!("Preset: {}", preset.name))
                 })
                 .collect::<Vec<_>>();

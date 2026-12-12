@@ -72,6 +72,7 @@ pub mod open_path;
 pub mod originals;
 mod pdf;
 pub mod prep;
+pub mod classic_vision;
 pub mod preset_import;
 pub mod preset_luminar;
 pub mod presets;
