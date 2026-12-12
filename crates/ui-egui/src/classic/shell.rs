@@ -1469,6 +1469,81 @@ pub(crate) fn heal_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, interactiv
     });
 }
 
+/// One of Lightroom Classic's tool-strip glyphs, about 20 points across, centred on `c`.
+fn tool_glyph(p: &egui::Painter, id: &str, c: egui::Pos2, ink: Color32) {
+    // the user's own glyph images where this Mac has them (`tool_<id>` in the Lightroom Icons folder: white, tinted
+    // here), else the ones drawn below
+    if lrc::paint_tinted(p, &format!("tool_{id}"), c, 1.0, ink) {
+        return;
+    }
+    let line = Stroke::new(1.5, ink);
+    let at = |x: f32, y: f32| pos2(c.x + x, c.y + y);
+    match id {
+        // Edit: three sliders, each with its knob
+        "edit" => {
+            for (y, knob) in [(-6.0, 3.5), (0.0, -3.5), (6.0, 1.0)] {
+                p.line_segment([at(-9.5, y), at(9.5, y)], line);
+                p.circle(at(knob, y), 2.6, rgb(0x404040), line);
+            }
+        }
+        // Crop: the two crossed corners of a crop mark
+        "crop" => {
+            p.line_segment([at(-5.5, -10.0), at(-5.5, 5.5)], line);
+            p.line_segment([at(-6.2, 5.5), at(10.0, 5.5)], line);
+            p.line_segment([at(-10.0, -5.5), at(5.5, -5.5)], line);
+            p.line_segment([at(5.5, -6.2), at(5.5, 10.0)], line);
+        }
+        // Healing: a sticking plaster on the slant, its pad marked off and dotted
+        "remove" => {
+            let (long, short, round) = (10.5_f32, 4.6_f32, 3.2_f32);
+            let turn = |x: f32, y: f32| {
+                let (s, k) = (-std::f32::consts::FRAC_PI_4).sin_cos();
+                at(x * k - y * s, x * s + y * k)
+            };
+            let mut pts = Vec::new();
+            for (cx, cy, from) in [(long - round, short - round, 0.0_f32), (-(long - round), short - round, 90.0), (-(long - round), -(short - round), 180.0), (long - round, -(short - round), 270.0)] {
+                for k in 0..=6 {
+                    let a = (from + 15.0 * k as f32).to_radians();
+                    pts.push(turn(cx + round * a.cos(), cy + round * a.sin()));
+                }
+            }
+            p.add(egui::Shape::closed_line(pts, line));
+            for x in [-3.6, 3.6] {
+                p.line_segment([turn(x, -short), turn(x, short)], Stroke::new(1.2, ink));
+            }
+            for (x, y) in [(-1.3, -1.3), (1.3, -1.3), (-1.3, 1.3), (1.3, 1.3)] {
+                p.circle_filled(turn(x, y), 0.75, ink);
+            }
+        }
+        // Red Eye: an eye with its pupil, and the plus beside it
+        "redeye" => {
+            let lid = |up: f32| (0..=16).map(|k| {
+                let t = k as f32 / 16.0;
+                let x = -9.5 + 17.0 * t;
+                at(x - 1.0, 1.0 + up * 6.4 * (std::f32::consts::PI * t).sin())
+            }).collect::<Vec<_>>();
+            p.add(egui::Shape::line(lid(-1.0), line));
+            p.add(egui::Shape::line(lid(1.0), line));
+            p.circle(at(-2.0, 1.0), 2.9, ink, Stroke::NONE);
+            p.line_segment([at(5.5, -7.5), at(10.5, -7.5)], line);
+            p.line_segment([at(8.0, -10.0), at(8.0, -5.0)], line);
+        }
+        // Masking: a disc inside a dashed ring
+        _ => {
+            let n = 14;
+            for k in 0..n {
+                let (a, b) = ((k as f32 / n as f32) * std::f32::consts::TAU, ((k as f32 + 0.55) / n as f32) * std::f32::consts::TAU);
+                let arc: Vec<egui::Pos2> = (0..=3).map(|i| {
+                    let t = a + (b - a) * i as f32 / 3.0;
+                    at(9.5 * t.cos(), 9.5 * t.sin())
+                }).collect();
+                p.add(egui::Shape::line(arc, line));
+            }
+            p.circle_filled(c, 5.2, ink);
+        }
+    }
+}
+
 /// The row of tool icons under the histogram: Edit (the sliders), Crop, Remove, Red Eye, Masking.
 fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 4 }).show(ui, |ui| {
@@ -1488,13 +1563,26 @@ fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
             let cr = Rect::from_center_size(pos2(r.left() + cell * (i as f32 + 0.5), r.center().y), vec2(36.0, 30.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
             let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
-            // Lightroom marks the open tool with a dot under its icon, not a box
-            if icon_button(&mut child, id, icon, cr.size(), false, has_photo, tip).clicked() && !on {
+            // Lightroom's own tool glyphs (drawn here: its image set holds none of them), the open tool lit with a
+            // dot under it
+            let out = icon_button(&mut child, id, icon, cr.size(), false, has_photo, tip);
+            if out.clicked() && !on {
                 let _ = app.run(&format!("panel.{id}"), json!({}));
             }
+            let hot = has_photo && ui.rect_contains_pointer(cr);
+            ui.painter().rect_filled(cr, 0.0, rgb(0x404040));
+            let ink = if !has_photo {
+                rgb(0x6a6a6a)
+            } else if on {
+                rgb(0xf4f4f4)
+            } else if hot {
+                rgb(0xdadada)
+            } else {
+                rgb(0xb0b0b0)
+            };
+            tool_glyph(ui.painter(), id, pos2(cr.center().x.round(), cr.center().y.round() - 1.0), ink);
             if on {
-                paint(ui.painter(), Rect::from_center_size(cr.center(), vec2(18.0, 18.0)), icon, rgb(0xf0f0f0));
-                ui.painter().circle_filled(pos2(cr.center().x, r.bottom() - 4.0), 1.6, rgb(0xd0d0d0));
+                ui.painter().circle_filled(pos2(cr.center().x.round(), r.bottom() - 4.0), 1.6, rgb(0xd0d0d0));
             }
         }
     });

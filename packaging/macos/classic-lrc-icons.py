@@ -8,6 +8,10 @@ RGBA file (`<name>.lrci`: "LRCI", width, height, scale as little-endian u32, the
 ~/Library/Application Support/LightCraft Classic/Lightroom Icons, where the Classic shell looks for them
 (`crates/ui-egui/src/classic/lrc.rs`). The images are Adobe's: they stay on this Mac and are never part of the
 repository or of a packaged app. Without the folder the shell draws its own shapes.
+
+The Develop tool strip (Edit, Crop, Remove, Red Eye, Masking) is not among Lightroom's PNG resources: for those the
+shell reads `tool_edit.lrci`, `tool_crop.lrci`, `tool_remove.lrci`, `tool_redeye.lrci` and `tool_masking.lrci` from
+the same folder (white glyphs, 96 px for a 24-point square, scale 4), made from images the user supplies.
 """
 import os, struct, sys
 from PIL import Image
