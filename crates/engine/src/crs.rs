@@ -561,12 +561,27 @@ pub fn to_partial_report(props: &Props, values: Option<&crate::crs_masks::Values
     // Point Color slots that are all empty (-1)
     let value_is = |k: &str, f: &dyn Fn(&[String]) -> bool| props.get(&format!("crs:{k}")).is_some_and(|v| f(v));
     let empty_points = |v: &[String]| v.iter().all(|s| s.split(',').all(|n| n.trim().parse::<f64>().is_ok_and(|x| x == -1.0) || n.trim().is_empty()));
+    let still_points = |v: &[String]| {
+        v.iter().all(|s| {
+            let n: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            n.len() < 6 || n[3..6].iter().all(|x| *x == 0.0) || n.iter().all(|x| *x == -1.0)
+        })
+    };
     let quiet = |k: &str| {
         k.starts_with("Enable")
             || k.starts_with("ToneCurveName")
             || k == "AutoTone"
             || k == "AutoGrayscaleMix"
             || (k == "PointColors" && value_is(k, &empty_points))
+            // (LightCraft Classic) settings Lightroom writes with every preset that change nothing as written:
+            // Point Color samples whose three shifts are zero, their variance without a sample that moves, a
+            // Lens Blur that is off, and the preset's own bookkeeping
+            || (k == "PointColors" && value_is(k, &still_points))
+            || (k == "ColorVariance" && props.get("crs:PointColors").is_none_or(|v| empty_points(v) || still_points(v)))
+            || (k == "LensBlur" && props.get("crs:LensBlur/crs:Active").is_none_or(|v| v.iter().all(|s| s.trim().eq_ignore_ascii_case("false"))))
+            || matches!(k, "AllowFilters" | "FilterList" | "ShowInPresets" | "ShowInQuickActions")
+            || (k == "Look" && props.get("crs:Look/crs:Name").is_none_or(|v| v.iter().all(|s| s.trim().is_empty())))
+            || (k.starts_with("Table_") && props.get("crs:RGBTable").is_none() && props.get("crs:LookTable").is_none())
             // the lens profile's strength, written at its default (100 %) next to every profile
             || (matches!(k, "LensProfileDistortionScale" | "LensProfileVignettingScale") && value_is(k, &|v| v.iter().all(|s| s.trim() == "100")))
     };

@@ -308,6 +308,84 @@ pub(crate) struct WbScaleOf {
     camera: Option<&'static lightcraft_raw::spectral::Camera>,
 }
 
+/// (LightCraft Classic) Where Camera Raw keeps its Adobe Standard camera profiles (`LIGHTCRAFT_ADOBE_PROFILES`
+/// names another folder; empty turns this off).
+fn adobe_standard_dirs() -> Vec<std::path::PathBuf> {
+    if let Some(d) = std::env::var_os("LIGHTCRAFT_ADOBE_PROFILES") {
+        return if d.is_empty() { Vec::new() } else { vec![d.into()] };
+    }
+    if cfg!(test) || !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let rel = "Library/Application Support/Adobe/CameraRaw/CameraProfiles/Adobe Standard";
+    let mut v = vec![std::path::Path::new("/").join(rel)];
+    if let Some(home) = std::env::var_os("HOME") {
+        v.push(std::path::Path::new(&home).join(rel));
+    }
+    v
+}
+
+/// (LightCraft Classic) The file names an Adobe Standard profile of this camera may have, lower case.
+fn adobe_standard_names(make: Option<&str>, model: &str) -> Vec<String> {
+    let model = model.trim();
+    let brand = make.and_then(|m| m.split_whitespace().next()).unwrap_or("");
+    let mut models = vec![model.to_string()];
+    // Canon writes "EOS R5m2" where Adobe names the "EOS R5 Mark II"
+    for (n, roman) in [("m2", "II"), ("m3", "III"), ("m4", "IV"), ("m5", "V")] {
+        if let Some(head) = model.strip_suffix(n).filter(|h| h.ends_with(|c: char| c.is_ascii_digit())) {
+            models.push(format!("{head} Mark {roman}"));
+        }
+    }
+    let mut out = Vec::new();
+    for m in models {
+        if !brand.is_empty() && !m.to_ascii_lowercase().starts_with(&brand.to_ascii_lowercase()) {
+            out.push(format!("{brand} {m} adobe standard.dcp").to_ascii_lowercase());
+        }
+        out.push(format!("{m} adobe standard.dcp").to_ascii_lowercase());
+    }
+    out
+}
+
+/// (LightCraft Classic) The as-shot white of a raw through the matrices of Camera Raw's installed Adobe Standard
+/// profile of its camera: only the white-balance scale is taken from it, never the colour.
+fn adobe_standard_white(make: Option<&str>, model: &str, color: &lightcraft_raw::ColorData, wb_multipliers: Option<[f32; 3]>) -> Option<lightcraft_color::Xy> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Matrices = Option<Arc<lightcraft_raw::ColorData>>;
+    static LISTING: OnceLock<HashMap<String, std::path::PathBuf>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, Matrices>>> = OnceLock::new();
+    if color.as_shot_white_xy.is_none() && color.as_shot_neutral.is_none() && wb_multipliers.is_none_or(|m| m.iter().any(|v| !(*v > 0.0 && v.is_finite()))) {
+        return None;
+    }
+    let listing = LISTING.get_or_init(|| {
+        let mut map = HashMap::new();
+        for dir in adobe_standard_dirs() {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if let Some(name) = e.file_name().to_str() {
+                    map.entry(name.to_ascii_lowercase()).or_insert_with(|| e.path());
+                }
+            }
+        }
+        map
+    });
+    if listing.is_empty() {
+        return None;
+    }
+    let key = format!("{}|{model}", make.unwrap_or(""));
+    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+    let found = cache
+        .entry(key)
+        .or_insert_with(|| {
+            let path = adobe_standard_names(make, model).into_iter().find_map(|n| listing.get(&n))?;
+            let profile = lightcraft_raw::dcp::parse_dcp(&std::fs::read(path).ok()?).ok()?;
+            let c = lightcraft_raw::ColorData { illuminant: profile.color.illuminant, color_matrix: profile.color.color_matrix, ..Default::default() };
+            lightcraft_raw::color::has_matrix(&c).then(|| Arc::new(c))
+        })
+        .clone()?;
+    let c = lightcraft_raw::ColorData { illuminant: found.illuminant, color_matrix: found.color_matrix, as_shot_neutral: color.as_shot_neutral, as_shot_white_xy: color.as_shot_white_xy, ..Default::default() };
+    Some(lightcraft_raw::color::as_shot_white_of(&c, wb_multipliers))
+}
+
 /// The white balance a DNG of a raw's camera RGB (Photo Merge) declares so that it shows as its source does
 /// ([`WbScaleOf::dng_white`]).
 pub(crate) enum DngWhite {
@@ -329,12 +407,18 @@ impl WbScaleOf {
         let model = meta.model.as_deref().filter(|_| fitted);
         let camera = model.and_then(|model| lightcraft_raw::spectral::find(meta.make.as_deref(), model));
         let presets = camera.is_none() && model.is_some_and(|model| lightcraft_raw::kelvin_presets::covers(meta.make.as_deref(), model));
+        // (LightCraft Classic) Lightroom's own Kelvin scale when its Adobe Standard profile of this camera is
+        // installed: the as-shot white through Adobe's matrices, so a Temperature means what it means there
+        // (only for a camera that already reads in Kelvin: which photos are edited in Kelvin stays as the catalog has it)
+        let adobe = model.filter(|_| camera.is_some() || presets).and_then(|model| adobe_standard_white(meta.make.as_deref(), model, color, wb_multipliers));
+        let camera = if adobe.is_some() { None } else { camera };
         let scale_white = match camera {
+            _ if adobe.is_some() => adobe,
             Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, wb_multipliers),
             None if presets => lightcraft_raw::kelvin_presets::as_shot_white(color, wb_multipliers),
             None => None,
         };
-        let covered = camera.is_some() || presets;
+        let covered = camera.is_some() || presets || adobe.is_some();
         WbScaleOf { own_matrix, relative: fitted && !covered, legacy_relative: fitted && covered, scale_white, camera }
     }
 

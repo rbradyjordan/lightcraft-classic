@@ -363,3 +363,37 @@ fn spots_render() {
         |d: &DevelopSettings| lightcraft_pipeline::render(&img, &Default::default(), d, &lightcraft_pipeline::RenderRequest::fit(96, 64)).image.data;
     assert_ne!(render(&DevelopSettings { light: s.light, ..Default::default() }), render(&s), "the spots change the picture");
 }
+
+#[test]
+fn people_parts_and_grouped_brushes_are_carried() {
+    // written for this test: a Teeth selection with a grouped brush subtracted from it, and a whole person
+    let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+ <crs:MaskGroupBasedCorrections><rdf:Seq>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionName="Teeth" crs:LocalExposure2012="0.1">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/Image" crs:MaskName="Teeth" crs:MaskBlendMode="0" crs:MaskSubType="3" crs:MaskSubCategoryID="12"/>
+    <rdf:li><rdf:Description crs:What="Mask/Aggregate" crs:MaskName="Brush 1" crs:MaskBlendMode="1" crs:MaskInverted="false">
+     <crs:Masks><rdf:Seq>
+      <rdf:li><rdf:Description crs:What="Mask/Paint" crs:MaskBlendMode="0" crs:Radius="0.1" crs:Flow="1">
+       <crs:Dabs><rdf:Seq><rdf:li>d 0.1 0.2</rdf:li><rdf:li>d 0.3 0.4</rdf:li></rdf:Seq></crs:Dabs>
+      </rdf:Description></rdf:li>
+     </rdf:Seq></crs:Masks>
+    </rdf:Description></rdf:li>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionName="People" crs:LocalExposure2012="0.1">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/Image" crs:MaskName="People" crs:MaskSubType="3" crs:MaskSubCategoryID="13"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:MaskGroupBasedCorrections>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let d = lightcraft_meta::parse_xmp(x).unwrap();
+    let (partial, skipped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), crate::crs::Target::Any, 1.5);
+    assert!(skipped.iter().all(|s| !s.starts_with("Mask")), "{skipped:?}");
+    let teeth = &partial["masks"][0]["components"];
+    assert_eq!(teeth[0]["shape"], json!({"kind": "prompt", "text": "teeth"}));
+    assert_eq!((teeth[1]["op"].as_str(), teeth[1]["shape"]["kind"].as_str()), (Some("subtract"), Some("brush")));
+    assert_eq!(partial["masks"][1]["components"][0]["shape"]["text"], "people");
+}

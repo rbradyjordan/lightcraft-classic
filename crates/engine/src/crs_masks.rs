@@ -224,6 +224,32 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
         "Mask/Image" => match text(m, "crs:MaskSubType") {
             Some("1") => json!({"kind": "subject"}),
             Some("2") => json!({"kind": "sky"}),
+            // (LightCraft Classic) People and their parts: the Vision selections, named as Lightroom
+            // names them (`MaskSubCategoryID` as its presets write it; the mask's name otherwise)
+            Some("3") => {
+                let name = text(m, "crs:MaskName").unwrap_or("").to_ascii_lowercase();
+                let part = match text(m, "crs:MaskSubCategoryID") {
+                    None | Some("") | Some("0") | Some("1") if !name.contains("skin") && !["teeth", "lips", "hair", "eye", "iris", "cloth"].iter().any(|k| name.contains(k)) => Some("people"),
+                    Some("2") => Some("face skin"),
+                    Some("3") => Some("iris and pupil"),
+                    Some("8") => Some("eye sclera"),
+                    Some("12") => Some("teeth"),
+                    _ if name.contains("facial skin") || name.contains("face skin") => Some("face skin"),
+                    _ if name.contains("iris") => Some("iris and pupil"),
+                    _ if name.contains("sclera") => Some("eye sclera"),
+                    _ if name.contains("teeth") => Some("teeth"),
+                    _ if name.contains("lips") => Some("lips"),
+                    _ if name.contains("eyebrow") => Some("eyebrows"),
+                    _ if name.contains("hair") => Some("hair"),
+                    // (the whole person under another id, as "People" / "Person 1")
+                    _ if name.starts_with("people") || name.starts_with("person") => Some("people"),
+                    _ => None,
+                };
+                match part {
+                    Some(text) => json!({"kind": "prompt", "text": text}),
+                    None => return Err(format!("AI mask (person part: {})", text(m, "crs:MaskName").unwrap_or("?"))),
+                }
+            }
             other => return Err(format!("AI mask ({})", other.unwrap_or("?"))),
         },
         "Mask/RangeMask" => {
@@ -276,6 +302,34 @@ pub fn masks(values: &Values, aspect: f64) -> (Vec<Value>, Vec<String>) {
             let comps = c.field("crs:CorrectionMasks").map(XmpValue::items).unwrap_or_default();
             let mut parts = Vec::new();
             for m in comps {
+                // (LightCraft Classic) a group of components — the strokes of one brush, say — is
+                // taken apart: each member joins the mask with the group's own add / subtract
+                if text(m, "crs:What") == Some("Mask/Aggregate") && flag(m, "crs:MaskInverted") != Some(true) {
+                    let group_op = match num(m, "crs:MaskBlendMode").unwrap_or(0.0) as i64 {
+                        1 => "subtract",
+                        2 => "intersect",
+                        _ => "add",
+                    };
+                    for inner in m.field("crs:Masks").map(XmpValue::items).unwrap_or_default() {
+                        match component(inner, container, aspect) {
+                            Ok(mut v) => {
+                                let own = v["op"].as_str().unwrap_or("add").to_string();
+                                match (group_op, own.as_str()) {
+                                    (_, "add") => v["op"] = json!(group_op),
+                                    ("add", _) => {}
+                                    // (a subtraction inside a subtracted group would add back: not carried)
+                                    _ => {
+                                        skipped.push("Aggregate".into());
+                                        continue;
+                                    }
+                                }
+                                parts.push(v);
+                            }
+                            Err(kind) => skipped.push(kind),
+                        }
+                    }
+                    continue;
+                }
                 match component(m, container, aspect) {
                     Ok(v) => parts.push(v),
                     Err(kind) => skipped.push(kind),
