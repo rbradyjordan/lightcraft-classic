@@ -24,6 +24,7 @@ pub mod apple_photos;
 pub mod availability;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
+pub mod classic_glow;
 pub mod cloud_files;
 pub mod cmd;
 pub mod config;
@@ -803,6 +804,10 @@ impl Session {
             if let Some(left) = was_active {
                 self.auto_version(left);
             }
+        }
+        // LightCraft Classic: Look profiles' own settings follow the preset and profile lists
+        if self.depth == 0 {
+            self.sync_look_params();
         }
         // LightCraft Classic: the photo that just became active gets the AI masks it still waits for
         if self.depth == 0

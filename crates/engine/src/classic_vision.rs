@@ -213,6 +213,82 @@ impl Session {
     }
 }
 
+/// How long one Vision request may take before it is given up (a large photo on a busy machine takes a second or two).
+const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The last helper failure, for the log (once per message).
+pub(crate) fn note_failure(e: &str) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last != e {
+        eprintln!("lightcraft classic: AI mask not computed, will be tried again: {e}");
+        *last = e.to_string();
+    }
+}
+
+/// One run of the helper over `rgb`: the coverage (`SIDE` x `SIDE`), `None` when Vision found nothing. The helper is
+/// killed when it takes longer than [`HELPER_TIMEOUT`], so a stuck request can't hold the app.
+fn run_helper(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, height: usize, id: PhotoId, attempt: usize) -> Result<Option<Vec<u8>>, String> {
+    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir();
+    let tag = format!("lcc-vision-{}-{}-{n}-{attempt}", std::process::id(), id.0);
+    let (src, dst) = (dir.join(format!("{tag}.rgb")), dir.join(format!("{tag}.gray")));
+    let clean = || {
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    };
+    std::fs::write(&src, rgb).map_err(|e| format!("couldn't write the photo for Select Subject: {e}"))?;
+    let child = std::process::Command::new(helper)
+        .arg(mode)
+        .arg(&src)
+        .arg(width.to_string())
+        .arg(height.to_string())
+        .arg(&dst)
+        .arg(SIDE.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            clean();
+            return Err(format!("couldn't run lcc-vision: {e}"));
+        }
+    };
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) if started.elapsed() > HELPER_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("Select Subject took too long and was stopped".to_string());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(e) => break Err(format!("couldn't run lcc-vision: {e}")),
+        }
+    };
+    let found = std::fs::read(&dst).ok();
+    let said = child.stderr.take().map(|mut e| {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut e, &mut s);
+        s.trim().to_string()
+    });
+    clean();
+    let status = status?;
+    match status.code() {
+        Some(0) => {}
+        Some(2) => return Ok(None),
+        code => {
+            let said = said.unwrap_or_default();
+            return Err(if said.is_empty() { format!("lcc-vision stopped ({})", code.map_or("by a signal".to_string(), |c| format!("exit {c}"))) } else { said });
+        }
+    }
+    found.filter(|c| c.len() == SIDE * SIDE).map(Some).ok_or_else(|| "lcc-vision wrote no selection".to_string())
+}
+
 impl Session {
     /// The Vision selection `kind` of photo `id`: `Ok(None)` when nothing was found.
     pub fn vision_seg(&mut self, id: PhotoId, kind: VisionKind) -> Result<Option<SegMask>, String> {
@@ -221,33 +297,29 @@ impl Session {
         let job = self.preview_job(id, INPUT_EDGE, INPUT_EDGE, false, &d).ok_or("no such photo")?;
         let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select Subject: {e}"))?.image;
         let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        let dir = std::env::temp_dir();
-        let tag = format!("lcc-vision-{}-{}", std::process::id(), id.0);
-        let (src, dst) = (dir.join(format!("{tag}.rgb")), dir.join(format!("{tag}.gray")));
-        std::fs::write(&src, &rgb).map_err(|e| e.to_string())?;
+        if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
+            return Err("couldn't render the photo for Select Subject".into());
+        }
         let mode = match kind {
             VisionKind::People => "person",
             VisionKind::Part(p) => p.mode(),
             VisionKind::Subject | VisionKind::Background => "subject",
         };
-        let out = std::process::Command::new(&helper)
-            .arg(mode)
-            .arg(&src)
-            .arg(img.width.to_string())
-            .arg(img.height.to_string())
-            .arg(&dst)
-            .arg(SIDE.to_string())
-            .output();
-        let _ = std::fs::remove_file(&src);
-        let out = out.map_err(|e| format!("couldn't run lcc-vision: {e}"))?;
-        let found = std::fs::read(&dst).ok();
-        let _ = std::fs::remove_file(&dst);
-        match out.status.code() {
-            Some(0) => {}
-            Some(2) => return Ok(None),
-            _ => return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        // Vision now and then fails a first request (its model is still loading, the machine is busy): a failed
+        // run is tried once more before the error is the answer. "Nothing found" is an answer, not a failure.
+        let mut last = String::new();
+        let mut cov = None;
+        for attempt in 0..2 {
+            match run_helper(&helper, mode, &rgb, img.width, img.height, id, attempt) {
+                Ok(Some(c)) => {
+                    cov = Some(c);
+                    break;
+                }
+                Ok(None) => return Ok(None),
+                Err(e) => last = e,
+            }
         }
-        let cov = found.filter(|c| c.len() == SIDE * SIDE).ok_or("lcc-vision wrote no selection")?;
+        let Some(cov) = cov else { return Err(if last.is_empty() { "Select Subject failed".into() } else { last }) };
         let sign = if kind == VisionKind::Background { -1.0 } else { 1.0 };
         let logits: Vec<f32> = cov
             .iter()
@@ -271,7 +343,7 @@ impl Session {
         if !available() {
             return 0;
         }
-        let mut cache: Vec<(VisionKind, Option<SegMask>)> = Vec::new();
+        let mut cache: Vec<(VisionKind, Result<Option<SegMask>, String>)> = Vec::new();
         let mut filled = 0;
         let mut drop = Vec::new();
         for (mi, m) in masks.iter_mut().enumerate() {
@@ -284,17 +356,25 @@ impl Session {
                 let found = match cache.iter().find(|(k, _)| *k == kind) {
                     Some((_, s)) => s.clone(),
                     None => {
-                        let s = self.vision_seg(id, kind).ok().flatten();
+                        let s = self.vision_seg(id, kind);
                         cache.push((kind, s.clone()));
                         s
                     }
                 };
                 match found {
-                    Some(s) => {
+                    Ok(Some(s)) => {
                         *seg = Some(s);
                         filled += 1;
                     }
-                    None => drop.push(mi),
+                    // Vision looked and found none: the mask has nothing to select on this photo
+                    Ok(None) => {
+                        if !drop.contains(&mi) {
+                            drop.push(mi);
+                        }
+                    }
+                    // the helper failed: the mask stays, still to be computed, and is tried again when the photo
+                    // is next opened or exported (never thrown away for a failure)
+                    Err(e) => crate::classic_vision::note_failure(&e),
                 }
             }
         }
@@ -307,6 +387,33 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Register the settings each imported Look profile carries inside its file with the renderer
+    /// ([`lightcraft_develop::look`]), whenever the preset or profile list changed. Returns whether it did.
+    pub fn sync_look_params(&mut self) -> bool {
+        static SEEN: std::sync::Mutex<(u64, usize)> = std::sync::Mutex::new((0, usize::MAX));
+        let now = (self.presets.generation(), self.lut_profiles.len());
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *seen == now {
+                return false;
+            }
+            *seen = now;
+        }
+        let mut looks = std::collections::HashMap::new();
+        for p in self.presets.iter().filter(|p| p.is_look_profile()) {
+            let mut settings = p.settings.clone();
+            // the profile the look names, as `preset.apply` resolves it
+            crate::profile_refs::apply(&mut settings, &self.lut_profiles);
+            if let Some(id) = settings["profile"]["id"].as_str() {
+                looks.insert(id.to_string(), p.look_params());
+            }
+        }
+        lightcraft_develop::look::set_all(looks);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +421,36 @@ mod tests {
 
     fn mask(name: &str, shape: MaskShape) -> Mask {
         Mask { id: 1, name: name.into(), components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
+    }
+
+    #[cfg(unix)]
+    fn script(name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("lcc-vision-test-{}-{name}.sh", std::process::id()));
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_helper_s_answers_are_told_apart() {
+        let rgb = vec![0u8; 4 * 4 * 3];
+        // nothing found is an answer
+        let none = script("none", "exit 2");
+        assert_eq!(run_helper(&none, "subject", &rgb, 4, 4, PhotoId(1), 0), Ok(None));
+        // a failure carries what the helper said
+        let bad = script("bad", "echo 'vision is busy' >&2; exit 70");
+        assert_eq!(run_helper(&bad, "subject", &rgb, 4, 4, PhotoId(1), 0), Err("vision is busy".to_string()));
+        // a helper that ends well without a selection is a failure, not an empty mask
+        let empty = script("empty", "exit 0");
+        assert!(run_helper(&empty, "subject", &rgb, 4, 4, PhotoId(1), 0).is_err());
+        // a selection of the right size comes back whole
+        let good = script("good", &format!("head -c {} /dev/zero > \"$5\"", SIDE * SIDE));
+        assert_eq!(run_helper(&good, "subject", &rgb, 4, 4, PhotoId(1), 0).map(|c| c.map(|c| c.len())), Ok(Some(SIDE * SIDE)));
+        for p in [none, bad, empty, good] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

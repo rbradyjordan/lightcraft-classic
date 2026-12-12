@@ -35,14 +35,17 @@ use crate::widgets::{icon_button, register};
 // Measured on Lightroom Classic 15 (macOS, 1× points): a 286-pt left group and 280-pt right
 // group with 18-pt edge strips, a 55-pt top bar, 27-pt panel headers, 18-pt slider rows, a 36-pt
 // toolbar, a 25-pt status strip and a 98-pt filmstrip.
-const LEFT_W: f32 = 272.0;
-const RIGHT_W: f32 = 266.0;
-const TOP_H: f32 = 55.0;
+// (Dec 12 2026, from Brady's full-screen capture on a 14-inch MacBook Pro, 1512 x 982 pt: left group 291, right
+// group 301, plate and picker 47 under a 10-pt edge, status strip 30, toolbar 41, filmstrip 105, side edges 15)
+const LEFT_W: f32 = 291.0;
+const RIGHT_W: f32 = 301.0;
+const TOP_H: f32 = 47.0;
 const HEADER_H: f32 = 27.0;
-const STATUS_H: f32 = 25.0;
-const TOOLBAR_H: f32 = 36.0;
-const EDGE: f32 = 18.0;
-const FILM_H: f32 = 98.0;
+const STATUS_H: f32 = 30.0;
+const TOOLBAR_H: f32 = 41.0;
+const EDGE: f32 = 15.0;
+const EDGE_TOP: f32 = 10.0;
+const FILM_H: f32 = 105.0;
 
 fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -70,13 +73,13 @@ fn chrome(t: &Tokens) -> Chrome {
     // boxes a hair lighter; the toolbar #525252; the filmstrip #2e2e2e.
     Chrome {
         window: rgb(0x000000),
-        // (panel fields a good two stops darker than Lightroom's #505050, as Brady asked)
-        group: rgb(0x1c1c1c),
-        box_fill: rgb(0x222222),
-        box_edge: rgb(0x1e1e1e),
-        rule: rgb(0x141414),
-        toolbar: rgb(0x2e2e2e),
-        film: rgb(0x1a1a1a),
+        // (Dec 12 2026: Brady asked for Lightroom's own values again, measured on his capture)
+        group: rgb(0x2e2e2e),
+        box_fill: rgb(0x505050),
+        box_edge: rgb(0x000000),
+        rule: rgb(0x000000),
+        toolbar: rgb(0x525252),
+        film: rgb(0x000000),
     }
 }
 
@@ -107,12 +110,27 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !full {
         edge(ui, "bottom", &c);
         if app.ui.filmstrip {
-            egui::Panel::bottom("classic_film").exact_size(FILM_H).frame(egui::Frame::NONE.fill(c.film)).show(ui, |ui| {
-                // the filmstrip paints the canvas colour; here it is Lightroom's dark strip
-                let film_tokens = Tokens { canvas: c.film, cell_selected: rgb(0xc3c8cb), ..t };
+            // Lightroom's filmstrip: drag its top edge to make the thumbnails larger or smaller
+            egui::Panel::bottom("classic_film_v2").default_size(FILM_H).size_range(72.0..=260.0).resizable(true).frame(egui::Frame::NONE.fill(c.film)).show(ui, |ui| {
+                // the filmstrip paints its cells in the canvas colour: Lightroom's mid-grey cells, the selected lighter
+                // (claim the whole strip: a resizable panel otherwise shrinks to what its content asks for)
+                ui.set_min_height(ui.available_height());
+                let film_tokens = Tokens { canvas: rgb(0x929292), cell_selected: rgb(0xcacaca), text_dim: rgb(0x6c6c6c), ..t };
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, film_tokens));
-                crate::panels::detail::filmstrip(app, ui, ui.max_rect());
+                // the strip sits inside the window's side edges, in its own frame, as the panel groups do
+                let r = ui.max_rect();
+                let strip = Rect::from_min_max(pos2(r.left() + EDGE, r.top() + 1.0), pos2(r.right() - EDGE, r.bottom() - 1.0));
+                ui.painter().rect_filled(strip, 0.0, rgb(0x929292));
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(strip));
+                inner.set_clip_rect(strip.intersect(ui.clip_rect()));
+                crate::panels::detail::filmstrip(app, &mut inner, strip);
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, t));
+                region_frame(ui.painter(), strip.expand(1.0));
+                // the little arrows at the strip's ends
+                for (x, dir) in [(r.left() + EDGE * 0.5, -1.0f32), (r.right() - EDGE * 0.5, 1.0)] {
+                    let cy = r.center().y;
+                    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(x - dir * 2.5, cy - 4.0), pos2(x - dir * 2.5, cy + 4.0), pos2(x + dir * 2.5, cy)], rgb(0x6e6e6e), Stroke::NONE));
+                }
             });
         }
         egui::Panel::bottom("classic_status").exact_size(STATUS_H).frame(egui::Frame::NONE.fill(c.window)).show(ui, |ui| {
@@ -123,32 +141,139 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !full {
         edge(ui, "left", &c);
         if app.ui.left_panel && !hidden(ui.ctx(), "left") {
-            egui::Panel::left("classic_left")
+            egui::Panel::left("classic_left_v2")
                 .default_size(LEFT_W)
-                .size_range(200.0..=480.0)
-                .frame(egui::Frame::NONE.fill(c.group).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 }))
+                .size_range(220.0..=520.0)
+                .frame(egui::Frame::NONE.fill(c.group).inner_margin(egui::Margin { left: 4 + RAIL as i8 + 3, right: 5, top: 4, bottom: 4 }))
                 .show(ui, |ui| {
                     crate::widgets::announce_region(ui, egui::accesskit::Role::Navigation, crate::i18n::tr("Left panels"));
                     register(ui, "panel:left_panel", ui.max_rect());
+                    let inner = ui.max_rect();
+                    let outer = Rect::from_min_max(pos2(inner.left() - 7.0 - RAIL, inner.top() - 4.0), pos2(inner.right() + 5.0, inner.bottom() + 4.0));
                     left_group(app, ui, &t, &c, module);
+                    region_frame(ui.painter(), outer);
+                    rail(ui, "left", Rect::from_min_max(pos2(outer.left() + 3.0, outer.top() + 3.0), pos2(outer.left() + 3.0 + RAIL, outer.bottom() - 3.0)));
                 });
         }
         edge(ui, "right", &c);
         if !hidden(ui.ctx(), "right") {
-            egui::Panel::right("classic_right")
+            egui::Panel::right("classic_right_v2")
                 .default_size(RIGHT_W)
-                .size_range(260.0..=520.0)
-                .frame(egui::Frame::NONE.fill(c.group).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 }))
+                .size_range(260.0..=560.0)
+                .frame(egui::Frame::NONE.fill(c.group).inner_margin(egui::Margin { left: 5, right: 4 + RAIL as i8 + 3, top: 4, bottom: 4 }))
                 .show(ui, |ui| {
                     crate::widgets::announce_region(ui, egui::accesskit::Role::Complementary, crate::i18n::tr("Right panels"));
                     register(ui, "panel:right_panel", ui.max_rect());
+                    let inner = ui.max_rect();
+                    let outer = Rect::from_min_max(pos2(inner.left() - 5.0, inner.top() - 4.0), pos2(inner.right() + 7.0 + RAIL, inner.bottom() + 4.0));
                     right_group(app, ui, &t, &c, module);
+                    region_frame(ui.painter(), outer);
+                    rail(ui, "right", Rect::from_min_max(pos2(outer.right() - 3.0 - RAIL, outer.top() + 3.0), pos2(outer.right() - 3.0, outer.bottom() - 3.0)));
                 });
         }
     }
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.window)).show(ui, |ui| centre(app, ui, &t, &c, module));
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.window).inner_margin(egui::Margin { left: 3, right: 3, top: 0, bottom: 0 })).show(ui, |ui| {
+        let r = ui.max_rect();
+        centre(app, ui, &t, &c, module);
+        if !full {
+            region_frame(ui.painter(), r);
+        }
+    });
     super::set_compact_sliders(ui.ctx(), false);
 }
+
+// ------------------------------------------------------------------------------ fine detail
+
+/// Lightroom's type: light on a one-pixel dark shadow, which is what makes it read as set into the panel.
+fn text_shadowed(p: &egui::Painter, pos: egui::Pos2, align: Align2, text: impl ToString, font: egui::FontId, col: Color32) {
+    let text = text.to_string();
+    p.text(pos + vec2(0.0, 1.0), align, &text, font.clone(), Color32::from_black_alpha(150));
+    p.text(pos, align, text, font, col);
+}
+
+/// The thin light line Lightroom draws round each region of the window (the panel groups, the photo, the
+/// filmstrip), with black inside it.
+fn region_frame(p: &egui::Painter, r: Rect) {
+    p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, rgb(0x4a4a4a)), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), CornerRadius::ZERO, Stroke::new(1.0, rgb(0x000000)), StrokeKind::Inside);
+}
+
+/// Fine vertical ridges: the texture of a panel group's outer rail.
+fn ridges(p: &egui::Painter, r: Rect) {
+    p.rect_filled(r, 0.0, rgb(0x262626));
+    let ppp = p.ctx().pixels_per_point();
+    let px = 1.0 / ppp;
+    let mut x = r.left() + px;
+    while x < r.right() - px {
+        p.rect_filled(Rect::from_min_max(pos2(x, r.top() + 1.0), pos2(x + px, r.bottom() - 1.0)), 0.0, rgb(0x505050));
+        p.rect_filled(Rect::from_min_max(pos2(x + px, r.top() + 1.0), pos2(x + 2.0 * px, r.bottom() - 1.0)), 0.0, rgb(0x121212));
+        x += 2.0;
+    }
+    p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, rgb(0x000000)), StrokeKind::Inside);
+}
+
+/// What a group's scrolling part reports to its rail: where it is, how tall its content is, how far it is scrolled.
+#[derive(Clone, Copy)]
+struct Scrolled {
+    view: Rect,
+    content: f32,
+    offset: f32,
+}
+
+/// A group's scrolling part, without egui's own bar: the rail draws Lightroom's.
+fn rail_scroll(ui: &egui::Ui, side: &str, salt: &str) -> egui::ScrollArea {
+    let area = egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    let goto_id = egui::Id::unique(("classic-rail-goto", side));
+    match ui.ctx().data_mut(|d| d.remove_temp::<f32>(goto_id)) {
+        Some(y) => area.vertical_scroll_offset(y),
+        None => area,
+    }
+}
+
+fn note_scroll<R>(ui: &egui::Ui, side: &str, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let s = Scrolled { view: out.inner_rect, content: out.content_size.y, offset: out.state.offset().y };
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(("classic-rail", side)), s));
+}
+
+/// A panel group's outer rail, as Lightroom's: ridged beside the fixed parts, and beside the scrolling part a black
+/// track with the scroll thumb.
+fn rail(ui: &mut egui::Ui, side: &str, r: Rect) {
+    let p = ui.painter().clone();
+    let scrolled = ui.ctx().data(|d| d.get_temp::<Scrolled>(egui::Id::unique(("classic-rail", side))));
+    let Some(s) = scrolled.filter(|s| s.view.height() > 8.0) else {
+        ridges(&p, r);
+        return;
+    };
+    let (top, bottom) = (s.view.top().max(r.top()), s.view.bottom().min(r.bottom()));
+    if top > r.top() + 2.0 {
+        ridges(&p, Rect::from_min_max(r.left_top(), pos2(r.right(), top)));
+    }
+    if bottom < r.bottom() - 2.0 {
+        ridges(&p, Rect::from_min_max(pos2(r.left(), bottom), r.right_bottom()));
+    }
+    let track = Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), bottom));
+    p.rect_filled(track, 0.0, rgb(0x000000));
+    if s.content > s.view.height() + 1.0 {
+        let room = track.height() - 4.0;
+        let len = (room * s.view.height() / s.content).clamp(24.0, room);
+        let max = s.content - s.view.height();
+        let y = track.top() + 2.0 + (room - len) * (s.offset / max).clamp(0.0, 1.0);
+        let thumb = Rect::from_min_max(pos2(track.center().x - 2.5, y), pos2(track.center().x + 2.5, y + len));
+        let resp = ui.interact(track, egui::Id::unique(("classic-rail-drag", side)), Sense::click_and_drag());
+        let hot = resp.hovered() || resp.dragged();
+        p.rect(thumb, CornerRadius::same(3), if hot { rgb(0xb4b4b4) } else { rgb(0x8c8c8c) }, Stroke::new(1.0, rgb(0x2a2a2a)), StrokeKind::Outside);
+        if (resp.dragged() || resp.clicked())
+            && let Some(at) = resp.interact_pointer_pos()
+        {
+            // (the scrolling part takes it up on its next frame)
+            let to = (max * ((at.y - track.top() - 2.0 - len * 0.5) / (room - len).max(1.0))).clamp(0.0, max);
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(("classic-rail-goto", side)), to));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+const RAIL: f32 = 8.0;
 
 // ------------------------------------------------------------------------------ edges
 
@@ -157,8 +282,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 fn edge(ui: &mut egui::Ui, side: &str, c: &Chrome) {
     let id = format!("classic_edge_{side}");
     let panel = match side {
-        "top" => egui::Panel::top(id).exact_size(EDGE),
-        "bottom" => egui::Panel::bottom(id).exact_size(EDGE),
+        "top" => egui::Panel::top(id).exact_size(EDGE_TOP),
+        "bottom" => egui::Panel::bottom(id).exact_size(EDGE_TOP + 2.0),
         "left" => egui::Panel::left(id).exact_size(EDGE).resizable(false),
         _ => egui::Panel::right(id).exact_size(EDGE).resizable(false),
     };
@@ -169,7 +294,7 @@ fn edge(ui: &mut egui::Ui, side: &str, c: &Chrome) {
         let shown = !hidden(ui.ctx(), side);
         let col = if resp.hovered() { Color32::from_gray(0xd0) } else { Color32::from_gray(0x6e) };
         let cx = r.center();
-        let s = 4.0;
+        let s = if matches!(side, "top" | "bottom") { 3.5 } else { 4.5 };
         let tri: Vec<egui::Pos2> = match (side, shown) {
             ("top", true) | ("bottom", false) => vec![pos2(cx.x - s, cx.y + s * 0.6), pos2(cx.x + s, cx.y + s * 0.6), pos2(cx.x, cx.y - s * 0.6)],
             ("top", false) | ("bottom", true) => vec![pos2(cx.x - s, cx.y - s * 0.6), pos2(cx.x + s, cx.y - s * 0.6), pos2(cx.x, cx.y + s * 0.6)],
@@ -205,7 +330,7 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
             }
             // plate: the badge, the product name small, the library large
             let p = ui.painter();
-            let badge = Rect::from_min_size(pos2(full.left() + 6.0, full.center().y - 13.0), vec2(26.0, 26.0));
+            let badge = Rect::from_min_size(pos2(full.left() + 6.0, full.center().y - 14.0), vec2(28.0, 28.0));
             // Lightroom's badge: a dark rounded square with a light rim and light letters
             p.rect(badge, CornerRadius::same(5), rgb(0x1f1f1f), Stroke::new(1.5, rgb(0xa8a8a8)), StrokeKind::Inside);
             p.text(badge.center(), Align2::CENTER_CENTER, "LcC", t.semibold(10.5), rgb(0xd0d0d0));
@@ -230,7 +355,7 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
 /// Library | Develop | Map | Book | Slideshow | Print | Web, right-aligned, light type, the
 /// active module bright, the ones this fork lacks faint.
 fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect, left: f32) {
-    let font = egui::FontId::proportional(19.0);
+    let font = egui::FontId::proportional(21.0);
     let gap = 11.0;
     let names: Vec<String> = Module::ALL.iter().map(|m| crate::i18n::tr(m.label()).to_string()).collect();
     let widths: Vec<f32> = names.iter().map(|n| ui.painter().layout_no_wrap(n.clone(), font.clone(), t.text).size().x).collect();
@@ -295,6 +420,17 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, mo
         ViewMode::Map => crate::panels::map::show(app, ui),
     });
     app.ui.filmstrip = film;
+    // the well is sunk: a soft shadow falls into it from its top and left edges
+    if !app.ui.fullscreen {
+        let well = ui.max_rect().shrink(2.0);
+        let well = Rect::from_min_max(well.min, pos2(well.right(), well.bottom() - if module == Module::Develop { TOOLBAR_H } else { 0.0 }));
+        for (i, a) in [70u8, 38, 18, 8].into_iter().enumerate() {
+            let d = i as f32;
+            let col = Color32::from_black_alpha(a);
+            ui.painter().rect_filled(Rect::from_min_size(pos2(well.left(), well.top() + d), vec2(well.width(), 1.0)), 0.0, col);
+            ui.painter().rect_filled(Rect::from_min_size(pos2(well.left() + d, well.top()), vec2(1.0, well.height())), 0.0, col);
+        }
+    }
 }
 
 /// Develop's toolbar: Loupe · Before/After (Y, Y|Y) · Soft Proofing, and the view popup.
@@ -305,39 +441,134 @@ fn develop_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &C
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Toolbar"));
             let ba = app.ui.before_after;
+            // the black rule between the photo and the toolbar, and the light bevel under it
+            let bar = ui.max_rect().expand2(vec2(12.0, 0.0));
+            ui.painter().line_segment([pos2(bar.left(), bar.top() + 0.5), pos2(bar.right(), bar.top() + 0.5)], Stroke::new(1.0, rgb(0x000000)));
+            ui.painter().line_segment([pos2(bar.left(), bar.top() + 1.5), pos2(bar.right(), bar.top() + 1.5)], Stroke::new(1.0, rgb(0x5e5e5e)));
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if icon_button(ui, "loupe", Icon::Single, vec2(34.0, 26.0), !ba.is_layout(), true, crate::i18n::tr("Loupe View (D)")).clicked()
-                    && ba.is_layout()
-                {
-                    let _ = app.run("view.beforeAfter", json!({"mode": "off"}));
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let reference = app.ui.view == ViewMode::Reference;
+                // Lightroom's view buttons: a bevelled key, light when it is the current view
+                let key = |ui: &mut egui::Ui, id: &str, w: f32, on: bool, tip: &str, draw: &dyn Fn(&egui::Painter, Rect, Color32)| -> egui::Response {
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                    let (top, bottom, ink) = if on {
+                        (rgb(0xd4d4d4), rgb(0xb4b4b4), rgb(0x2a2a2a))
+                    } else if resp.hovered() {
+                        (rgb(0x6c6c6c), rgb(0x5a5a5a), rgb(0xc8c8c8))
+                    } else {
+                        (rgb(0x626262), rgb(0x505050), rgb(0xa0a0a0))
+                    };
+                    let mut mesh = egui::Mesh::default();
+                    mesh.colored_vertex(r.left_top(), top);
+                    mesh.colored_vertex(r.right_top(), top);
+                    mesh.colored_vertex(r.right_bottom(), bottom);
+                    mesh.colored_vertex(r.left_bottom(), bottom);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter().add(egui::Shape::mesh(mesh));
+                    ui.painter().rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, rgb(0x2a2a2a)), StrokeKind::Inside);
+                    draw(ui.painter(), r, ink);
+                    register(ui, format!("button:classic-{id}"), r);
+                    resp.on_hover_text(crate::i18n::tr(tip))
+                };
+                // the two halves of a split key, each with its letter
+                let halves = |a: &'static str, b: &'static str, font: egui::FontId| {
+                    move |p: &egui::Painter, r: Rect, ink: Color32| {
+                        let inner = r.shrink2(vec2(4.0, 4.0));
+                        p.rect_stroke(inner, CornerRadius::ZERO, Stroke::new(1.0, ink), StrokeKind::Inside);
+                        p.line_segment([pos2(inner.center().x, inner.top()), pos2(inner.center().x, inner.bottom())], Stroke::new(1.0, ink));
+                        p.text(pos2(inner.left() + inner.width() * 0.25, inner.center().y), Align2::CENTER_CENTER, a, font.clone(), ink);
+                        p.text(pos2(inner.left() + inner.width() * 0.75, inner.center().y), Align2::CENTER_CENTER, b, font.clone(), ink);
+                    }
+                };
+                let arrow = |ui: &mut egui::Ui| -> egui::Response {
+                    let (r, resp) = ui.allocate_exact_size(vec2(15.0, 24.0), Sense::click());
+                    let (cx, cy) = (r.center().x, r.center().y + 1.0);
+                    let col = if resp.hovered() { rgb(0xe0e0e0) } else { rgb(0xa0a0a0) };
+                    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(cx - 3.5, cy - 2.0), pos2(cx + 3.5, cy - 2.0), pos2(cx, cy + 2.5)], col, Stroke::NONE));
+                    resp
+                };
+                let loupe = key(ui, "loupe", 34.0, !ba.is_layout() && !reference, "Loupe View (D)", &|p, r, ink| {
+                    p.rect_stroke(r.shrink2(vec2(7.0, 6.0)), CornerRadius::ZERO, Stroke::new(1.5, ink), StrokeKind::Inside);
+                });
+                if loupe.clicked() {
+                    if ba.is_layout() {
+                        let _ = app.run("view.beforeAfter", json!({"mode": "off"}));
+                    }
+                    let _ = app.run("view.detail", json!({}));
                 }
-                let split =
-                    icon_button(ui, "beforeAfter", Icon::BeforeAfter, vec2(34.0, 26.0), ba.is_layout(), true, crate::i18n::tr("Before / After (Y)"));
-                if split.clicked() {
+                ui.add_space(8.0);
+                if key(ui, "reference", 36.0, reference, "Reference View (Shift+R)", &halves("R", "A", t.font(10.5))).clicked() {
+                    let _ = app.run(if reference { "view.detail" } else { "view.reference" }, json!({}));
+                }
+                let more = arrow(ui);
+                egui::Popup::menu(&more).show(|ui| {
+                    for (label, cmd) in [("Reference View - Left/Right", "view.reference"), ("Loupe View", "view.detail")] {
+                        if ui.button(crate::i18n::tr(label)).clicked() {
+                            let _ = app.run(cmd, json!({}));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if key(ui, "beforeAfter", 36.0, ba.is_layout(), "Before / After (Y)", &halves("Y", "Y", t.font(10.5))).clicked() {
                     let _ = app.run("view.beforeAfter", json!({}));
                 }
-                let (sep, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
-                ui.painter().rect_filled(sep, 0.0, rgb(0x1a1a1a));
-                ui.add_space(8.0);
-                let mut proof = app.ui.soft_proof;
-                let r = ui.checkbox(&mut proof, egui::RichText::new(crate::i18n::tr("Soft Proofing")).font(t.font(12.0)).color(t.text_label));
-                if r.changed() {
+                let more = arrow(ui);
+                egui::Popup::menu(&more).show(|ui| {
+                    for (label, mode) in [
+                        ("Before / After Left/Right", "sideBySide"),
+                        ("Before / After Left/Right Split", "split"),
+                        ("Before / After Top/Bottom", "topBottom"),
+                        ("Before / After Top/Bottom Split", "splitTopBottom"),
+                    ] {
+                        if ui.button(crate::i18n::tr(label)).clicked() {
+                            let _ = app.run("view.beforeAfter", json!({"mode": mode}));
+                            ui.close();
+                        }
+                    }
+                });
+                // Lightroom's etched divider, then its square check boxes with shadowed labels
+                let divider = |ui: &mut egui::Ui| {
+                    let (sep, _) = ui.allocate_exact_size(vec2(14.0, 26.0), Sense::hover());
+                    let x = sep.center().x;
+                    ui.painter().line_segment([pos2(x - 0.5, sep.top()), pos2(x - 0.5, sep.bottom())], Stroke::new(1.0, rgb(0x3a3a3a)));
+                    ui.painter().line_segment([pos2(x + 0.5, sep.top()), pos2(x + 0.5, sep.bottom())], Stroke::new(1.0, rgb(0x626262)));
+                };
+                let check = |ui: &mut egui::Ui, id: &str, label: &str, on: bool| -> bool {
+                    let label = crate::i18n::tr(label);
+                    let font = t.font(13.5);
+                    let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
+                    let (r, resp) = ui.allocate_exact_size(vec2(14.0 + 9.0 + w + 6.0, 24.0), Sense::click());
+                    let b = Rect::from_min_size(pos2(r.left(), r.center().y - 6.5), vec2(13.0, 13.0));
+                    ui.painter().rect(b, CornerRadius::ZERO, if on { rgb(0xc8c8c8) } else { rgb(0x3e3e3e) }, Stroke::new(1.0, rgb(0x262626)), StrokeKind::Inside);
+                    ui.painter().line_segment([pos2(b.left(), b.bottom() + 0.5), pos2(b.right(), b.bottom() + 0.5)], Stroke::new(1.0, rgb(0x686868)));
+                    if on {
+                        let k = Stroke::new(1.8, rgb(0x1c1c1c));
+                        ui.painter().line_segment([pos2(b.left() + 3.0, b.center().y), pos2(b.left() + 5.5, b.bottom() - 3.5)], k);
+                        ui.painter().line_segment([pos2(b.left() + 5.5, b.bottom() - 3.5), pos2(b.right() - 3.0, b.top() + 3.0)], k);
+                    }
+                    text_shadowed(ui.painter(), pos2(b.right() + 9.0, r.center().y), Align2::LEFT_CENTER, label, font, if resp.hovered() { rgb(0xe4e4e4) } else { rgb(0xc8c8c8) });
+                    register(ui, format!("check:classic-{id}"), r);
+                    crate::widgets::announce(&resp, label);
+                    resp.clicked()
+                };
+                divider(ui);
+                if check(ui, "softProof", "Soft Proofing", app.ui.soft_proof) {
                     let _ = app.run("view.softProof", json!({}));
+                }
+                divider(ui);
+                if check(ui, "focusPoints", "Focus Points", app.ui.settings.focus_point) {
+                    let _ = app.run("view.focusPoint", json!({}));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (tr, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
                     let col = if resp.hovered() { t.text } else { t.text_dim };
                     paint(ui.painter(), tr.shrink(4.0), Icon::ChevronDown, col);
                     egui::Popup::menu(&resp).show(|ui| {
-                        for (label, mode) in [
-                            ("Before / After Left/Right", "sideBySide"),
-                            ("Before / After Left/Right Split", "split"),
-                            ("Before / After Top/Bottom", "topBottom"),
-                            ("Before / After Top/Bottom Split", "splitTopBottom"),
-                        ] {
+                        for (label, cmd) in [("Soft Proofing", "view.softProof"), ("Focus Points", "view.focusPoint"), ("Info Overlay", "view.infoOverlay")] {
                             if ui.button(crate::i18n::tr(label)).clicked() {
-                                let _ = app.run("view.beforeAfter", json!({"mode": mode}));
+                                let _ = app.run(cmd, json!({}));
                                 ui.close();
                             }
                         }
@@ -367,23 +598,30 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.spacing_mut().item_spacing.x = 3.0;
-    // the two window buttons
+    // Lightroom's fine divider between the strip's groups: a column of dots
+    fn divider(ui: &mut egui::Ui) {
+        let (r, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
+        let mut y = r.top() + 2.0;
+        while y < r.bottom() - 1.0 {
+            ui.painter().rect_filled(Rect::from_min_size(pos2(r.center().x.round(), y.round()), vec2(1.0, 1.0)), 0.0, rgb(0x5a5a5a));
+            y += 2.0;
+        }
+    }
+    // the two window buttons: the open window's number in a light frame
     for (n, tip, cmd) in [("1", "Main window", ""), ("2", "Second window (Cmd+F11)", "view.secondWindow")] {
-        let (b, resp) = child.allocate_exact_size(vec2(20.0, 16.0), Sense::click());
+        let (b, resp) = child.allocate_exact_size(vec2(26.0, 17.0), Sense::click());
         let on = n == "1";
-        child.painter().rect(
-            b,
-            CornerRadius::same(2),
-            if on { rgb(0xd0d0d0) } else { rgb(0x3a3a3a) },
-            Stroke::new(1.0, rgb(0x141414)),
-            StrokeKind::Inside,
-        );
-        child.painter().text(b.center(), Align2::CENTER_CENTER, n, t.semibold(10.0), if on { rgb(0x202020) } else { rgb(0xb0b0b0) });
+        let edge = if on { rgb(0xe6e6e6) } else if resp.hovered() { rgb(0xc0c0c0) } else { rgb(0x8c8c8c) };
+        child.painter().rect(b, CornerRadius::ZERO, rgb(0x000000), Stroke::new(1.0, edge), StrokeKind::Inside);
+        // the bar under the number, as Lightroom draws a window
+        child.painter().rect_filled(Rect::from_min_max(pos2(b.left(), b.bottom() - 3.0), b.right_bottom()), 0.0, edge);
+        child.painter().text(pos2(b.center().x, b.center().y - 1.5), Align2::CENTER_CENTER, n, t.semibold(11.0), edge);
         if resp.on_hover_text(crate::i18n::tr(tip)).clicked() && !cmd.is_empty() {
             let _ = app.run(cmd, json!({}));
         }
+        child.add_space(3.0);
     }
-    child.add_space(8.0);
+    divider(&mut child);
     if icon_button(&mut child, "stripGrid", Icon::GridSquare, vec2(22.0, 20.0), false, true, crate::i18n::tr("Grid (G)")).clicked() {
         let _ = app.run("view.gridToggle", json!({}));
     }
@@ -391,46 +629,85 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
         let _ = app.run("view.back", json!({}));
     }
     icon_button(&mut child, "stripForward", Icon::Forward, vec2(20.0, 20.0), false, false, crate::i18n::tr("Forward"));
+    divider(&mut child);
+    child.label(egui::RichText::new(source).font(t.font(12.5)).color(rgb(0x9a9a9a)));
+    child.add_space(14.0);
+    child.label(egui::RichText::new(text).font(t.font(12.5)).color(rgb(0x9a9a9a)));
+    let (dd, _) = child.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    paint(child.painter(), Rect::from_center_size(dd.center() + vec2(0.0, 2.0), vec2(8.0, 8.0)), Icon::ChevronDown, rgb(0x9a9a9a));
     child.add_space(10.0);
-    child.label(egui::RichText::new(source).font(t.font(11.5)).color(rgb(0xc8c8c8)));
-    child.add_space(10.0);
-    child.label(egui::RichText::new(text).font(t.font(11.5)).color(rgb(0x9a9a9a)));
-    paint(child.painter(), Rect::from_center_size(child.cursor().left_center() + vec2(8.0, 0.0), vec2(8.0, 8.0)), Icon::ChevronDown, rgb(0x9a9a9a));
+    // the attribute filter, in Lightroom's order: flags, rating, colour labels; each is a switch on the filter
+    let f = app.session.filter.clone();
+    child.label(egui::RichText::new(crate::i18n::tr("Filter :")).font(t.font(12.5)).color(rgb(0x9a9a9a)));
+    child.add_space(4.0);
+    for (icon, flag, tip) in [(Icon::FlagPickFilled, "pick", "Flagged"), (Icon::FlagPick, "none", "Unflagged"), (Icon::FlagReject, "reject", "Rejected")] {
+        let on = f.flag.is_some_and(|fl| serde_json::to_value(fl).ok().and_then(|v| v.as_str().map(str::to_owned)).as_deref() == Some(flag));
+        let (fr, resp) = child.allocate_exact_size(vec2(17.0, 18.0), Sense::click());
+        let col = if on { rgb(0xf0f0f0) } else if resp.hovered() { rgb(0xb0b0b0) } else { rgb(0x6a6a6a) };
+        paint(child.painter(), Rect::from_center_size(fr.center(), vec2(15.0, 15.0)), icon, col);
+        if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
+            let _ = app.run("library.filter", json!({"flag": if on { serde_json::Value::Null } else { json!(flag) }}));
+        }
+    }
+    divider(&mut child);
+    child.label(egui::RichText::new("≥").font(t.font(13.0)).color(rgb(0x9a9a9a)));
+    for n in 1..=5u8 {
+        let on = f.rating >= n;
+        let (sr, resp) = child.allocate_exact_size(vec2(17.0, 18.0), Sense::click());
+        let col = if on { rgb(0xf0f0f0) } else if resp.hovered() { rgb(0xb0b0b0) } else { rgb(0x767676) };
+        paint(child.painter(), Rect::from_center_size(sr.center(), vec2(16.0, 16.0)), Icon::StarFilled, col);
+        if resp.clicked() {
+            let _ = app.run("library.filter", json!({"rating": if f.rating == n { 0 } else { n }}));
+        }
+    }
+    divider(&mut child);
+    for (name, col) in [("red", rgb(0xb8383a)), ("yellow", rgb(0xb4a53a)), ("green", rgb(0x4f9a4a)), ("blue", rgb(0x4672c4)), ("purple", rgb(0x7e52b8))] {
+        let on = f.label.is_some_and(|l| serde_json::to_value(l).ok().and_then(|v| v.as_str().map(str::to_owned)).as_deref() == Some(name));
+        let (sw, resp) = child.allocate_exact_size(vec2(15.0, 18.0), Sense::click());
+        let r = Rect::from_center_size(sw.center(), vec2(12.0, 12.0));
+        child.painter().rect(
+            r,
+            CornerRadius::ZERO,
+            if on || resp.hovered() { col } else { col.gamma_multiply(0.45) },
+            Stroke::new(1.0, if on { rgb(0xf0f0f0) } else { rgb(0x1a1a1a) }),
+            StrokeKind::Inside,
+        );
+        if resp.clicked() {
+            let _ = app.run("library.filter", json!({"label": if on { serde_json::Value::Null } else { json!(name) }}));
+        }
+    }
+    divider(&mut child);
+    // the filter popup at the right end, Lightroom's bevelled menu button
     child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
         let filtered = app.session.filter != Default::default();
-        let (dd, resp) = ui.allocate_exact_size(vec2(118.0, 18.0), Sense::click());
-        ui.painter().rect(dd, CornerRadius::same(2), rgb(0x3a3a3a), Stroke::new(1.0, rgb(0x141414)), StrokeKind::Inside);
+        let (dd, resp) = ui.allocate_exact_size(vec2(146.0, 19.0), Sense::click());
+        let mut mesh = egui::Mesh::default();
+        let (top, bottom) = if resp.hovered() { (rgb(0x5a5a5a), rgb(0x444444)) } else { (rgb(0x4c4c4c), rgb(0x383838)) };
+        mesh.colored_vertex(dd.left_top(), top);
+        mesh.colored_vertex(dd.right_top(), top);
+        mesh.colored_vertex(dd.right_bottom(), bottom);
+        mesh.colored_vertex(dd.left_bottom(), bottom);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+        ui.painter().rect_stroke(dd, CornerRadius::same(2), Stroke::new(1.0, rgb(0x6a6a6a)), StrokeKind::Inside);
         ui.painter().text(
-            pos2(dd.left() + 6.0, dd.center().y),
+            pos2(dd.left() + 9.0, dd.center().y),
             Align2::LEFT_CENTER,
             crate::i18n::tr(if filtered { "Custom Filter" } else { "Filters Off" }),
-            t.font(10.5),
-            rgb(0xd0d0d0),
+            t.font(12.0),
+            rgb(0xc8c8c8),
         );
-        paint(ui.painter(), Rect::from_center_size(pos2(dd.right() - 9.0, dd.center().y), vec2(7.0, 7.0)), Icon::ChevronDown, rgb(0xb0b0b0));
+        // the popup's up / down arrows
+        let ax = dd.right() - 9.0;
+        for (dy, up) in [(-3.5, true), (3.5, false)] {
+            let cy = dd.center().y + dy;
+            let h = if up { -2.0 } else { 2.0 };
+            ui.painter().add(egui::Shape::convex_polygon(vec![pos2(ax - 3.0, cy - h), pos2(ax + 3.0, cy - h), pos2(ax, cy + h)], rgb(0xb0b0b0), Stroke::NONE));
+        }
         if resp.on_hover_text(crate::i18n::tr("Filter Bar (\\)")).clicked() {
             let _ = app.run("view.filterBar", json!({}));
         }
-        ui.add_space(6.0);
-        // colour labels, stars, flags: the attribute filter at a glance
-        for col in [rgb(0x9e5bd0), rgb(0x4f7fd6), rgb(0x5aa85a), rgb(0xd6c044), rgb(0xd05252)] {
-            let (sw, _) = ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
-            ui.painter().rect_filled(sw, 1.0, col.gamma_multiply(0.75));
-        }
-        ui.add_space(6.0);
-        for _ in 0..5 {
-            let (sr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-            paint(ui.painter(), sr, Icon::Star, rgb(0x8a8a8a));
-        }
-        ui.label(egui::RichText::new("≥").font(t.font(11.0)).color(rgb(0x8a8a8a)));
-        ui.add_space(6.0);
-        for icon in [Icon::FlagReject, Icon::FlagPick, Icon::FlagPickFilled] {
-            let (fr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            paint(ui.painter(), fr, icon, rgb(0x8a8a8a));
-        }
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("Filter:")).font(t.font(11.5)).color(rgb(0x9a9a9a)));
     });
 }
 
@@ -446,7 +723,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
     crate::widgets::announce_disclosure(&resp, true, open, title);
     register(ui, format!("section:{key}"), r);
     let p = ui.painter();
-    let (top, bottom) = if resp.hovered() { (rgb(0x262626), rgb(0x1e1e1e)) } else { (rgb(0x202020), rgb(0x181818)) };
+    let (top, bottom) = if resp.hovered() { (rgb(0x363636), rgb(0x343434)) } else { (rgb(0x2e2e2e), rgb(0x2e2e2e)) };
     let _ = c;
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(r.left_top(), top);
@@ -456,8 +733,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     p.add(egui::Shape::mesh(mesh));
-    p.line_segment([pos2(r.left(), r.top() + 0.5), pos2(r.right(), r.top() + 0.5)], Stroke::new(1.0, rgb(0x0e0e0e)));
-    p.line_segment([pos2(r.left(), r.bottom() - 0.5), pos2(r.right(), r.bottom() - 0.5)], Stroke::new(1.0, rgb(0x0e0e0e)));
+    p.line_segment([pos2(r.left(), r.bottom() - 0.5), pos2(r.right(), r.bottom() - 0.5)], Stroke::new(1.0, rgb(0x000000)));
     let s = 4.5;
     let (tri_x, text_x, align) =
         if left { (r.left() + 14.0, r.left() + 30.0, Align2::LEFT_CENTER) } else { (r.right() - 14.0, r.right() - 30.0, Align2::RIGHT_CENTER) };
@@ -469,11 +745,12 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
     } else {
         vec![pos2(tri_x + s * 0.6, cy - s), pos2(tri_x + s * 0.6, cy + s), pos2(tri_x - s * 0.7, cy)]
     };
-    p.add(egui::Shape::convex_polygon(tri, rgb(0xd2d2d2), Stroke::NONE));
-    p.text(pos2(text_x, cy), align, title, t.font(13.5), rgb(0xdadada));
+    p.add(egui::Shape::convex_polygon(tri, rgb(0xb4b4b4), Stroke::NONE));
+    p.line_segment([pos2(r.left(), r.top() + 0.5), pos2(r.right(), r.top() + 0.5)], Stroke::new(1.0, rgb(0x3c3c3c)));
+    text_shadowed(p, pos2(text_x, cy), align, title, t.font(15.0), rgb(0xb8b8b8));
     if !left {
         // the panel's on / off eye, as Lightroom's (decorative here)
-        paint(p, Rect::from_center_size(pos2(r.left() + 14.0, cy), vec2(13.0, 13.0)), Icon::Eye, rgb(0x8a8a8a));
+        paint(p, Rect::from_center_size(pos2(r.left() + 14.0, cy), vec2(13.0, 13.0)), Icon::Eye, rgb(0xb0b0b0));
     }
     if resp.clicked() {
         app.ui.toggle_folded(&key);
@@ -491,30 +768,34 @@ fn panel_box(ui: &mut egui::Ui, c: &Chrome, add: impl FnOnce(&mut egui::Ui)) {
         inset: c.box_fill,
         grid_bg: c.box_fill,
         canvas: c.box_fill,
-        cell: rgb(0x343434),
-        cell_selected: rgb(0x4a4a4a),
-        skeleton: rgb(0x383838),
-        divider: rgb(0x1c1c1c),
-        field: rgb(0x1f1f1f),
-        field_border: rgb(0x3a3a3a),
-        button: rgb(0x3a3a3a),
-        button_border: rgb(0x161616),
-        hover: rgb(0x3c3c3c),
-        pressed: rgb(0x262626),
-        tool_active: rgb(0x4a4a4a),
-        text: rgb(0xe0e0e0),
-        text_label: rgb(0xb8b8b8),
-        text_dim: rgb(0x8e8e8e),
-        text_disabled: rgb(0x5c5c5c),
-        icon: rgb(0xb0b0b0),
-        track: rgb(0x151515),
+        cell: rgb(0x5a5a5a),
+        cell_selected: rgb(0x6e6e6e),
+        skeleton: rgb(0x5c5c5c),
+        divider: rgb(0x3a3a3a),
+        field: rgb(0x404040),
+        field_border: rgb(0x303030),
+        button: rgb(0x484848),
+        button_border: rgb(0x2c2c2c),
+        hover: rgb(0x5e5e5e),
+        pressed: rgb(0x3c3c3c),
+        tool_active: rgb(0x6e6e6e),
+        text: rgb(0xe4e4e4),
+        text_label: rgb(0xc4c4c4),
+        text_dim: rgb(0xa4a4a4),
+        text_disabled: rgb(0x7c7c7c),
+        icon: rgb(0xc0c0c0),
+        track: rgb(0x2f2f2f),
         ..t
     };
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, body));
-    egui::Frame::NONE.fill(c.box_fill).inner_margin(egui::Margin { left: 4, right: 4, top: 6, bottom: 8 }).show(ui, |ui| {
+    let made = egui::Frame::NONE.fill(c.box_fill).stroke(Stroke::new(1.0, c.box_edge)).inner_margin(egui::Margin { left: 4, right: 4, top: 6, bottom: 8 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
     });
+    // the body is a raised plate: a light rim under its top edge, a shade above its bottom one
+    let b = made.response.rect.shrink(1.0);
+    ui.painter().line_segment([pos2(b.left(), b.top() + 0.5), pos2(b.right(), b.top() + 0.5)], Stroke::new(1.0, rgb(0x626262)));
+    ui.painter().line_segment([pos2(b.left(), b.bottom() - 0.5), pos2(b.right(), b.bottom() - 0.5)], Stroke::new(1.0, rgb(0x444444)));
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, t));
 }
 
@@ -523,8 +804,8 @@ fn panel_box(ui: &mut egui::Ui, c: &Chrome, add: impl FnOnce(&mut egui::Ui)) {
 fn group_box(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
     let y = line.center().y;
-    ui.painter().line_segment([pos2(line.left(), y - 1.5), pos2(line.right(), y - 1.5)], Stroke::new(1.0, rgb(0x101010)));
-    ui.painter().line_segment([pos2(line.left(), y + 0.5), pos2(line.right(), y + 0.5)], Stroke::new(1.0, rgb(0x383838)));
+    ui.painter().line_segment([pos2(line.left(), y - 1.5), pos2(line.right(), y - 1.5)], Stroke::new(1.0, rgb(0x343434)));
+    ui.painter().line_segment([pos2(line.left(), y + 0.5), pos2(line.right(), y + 0.5)], Stroke::new(1.0, rgb(0x626262)));
     egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 2, top: 2, bottom: 4 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
@@ -536,13 +817,7 @@ fn group_title(ui: &mut egui::Ui, t: &Tokens, title: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     // over the start of the slider tracks, as Lightroom sets it
     let name_w = (r.width() * 0.24).clamp(56.0, 90.0);
-    ui.painter().text(
-        pos2(r.left() + 6.0 + name_w + 10.0, r.center().y + 1.0),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr(title),
-        t.font(11.0),
-        rgb(0xb4b4b4),
-    );
+    text_shadowed(ui.painter(), pos2(r.left() + 6.0 + name_w + 10.0, r.center().y + 1.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.font(11.5), rgb(0xc8c8c8));
 }
 
 /// Two wide buttons at the foot of a group ("Copy… Paste", "Previous Reset").
@@ -553,15 +828,25 @@ fn foot_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
     for (i, (label, cmd)) in [left, right].into_iter().enumerate() {
         let b = Rect::from_min_size(pos2(r.left() + 4.0 + i as f32 * (w + gap), r.top() + 6.0), vec2(w, 24.0));
         let resp = ui.interact(b, egui::Id::unique(("classic-foot", cmd)), Sense::click());
-        let fill = if resp.is_pointer_button_down_on() {
-            rgb(0x242424)
+        // Lightroom's push button: a soft top-to-bottom gradient, a light top rim, a dark edge
+        let (top, bottom) = if resp.is_pointer_button_down_on() {
+            (rgb(0x3a3a3a), rgb(0x444444))
         } else if resp.hovered() {
-            rgb(0x424242)
+            (rgb(0x5c5c5c), rgb(0x4c4c4c))
         } else {
-            rgb(0x363636)
+            (rgb(0x525252), rgb(0x424242))
         };
-        ui.painter().rect(b, CornerRadius::same(3), fill, Stroke::new(1.0, rgb(0x0e0e0e)), StrokeKind::Inside);
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(13.0), rgb(0xc8c8c8));
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(b.left_top(), top);
+        mesh.colored_vertex(b.right_top(), top);
+        mesh.colored_vertex(b.right_bottom(), bottom);
+        mesh.colored_vertex(b.left_bottom(), bottom);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+        ui.painter().line_segment([pos2(b.left() + 1.0, b.top() + 1.5), pos2(b.right() - 1.0, b.top() + 1.5)], Stroke::new(1.0, rgb(0x5e5e5e)));
+        ui.painter().rect_stroke(b, CornerRadius::same(2), Stroke::new(1.0, rgb(0x1a1a1a)), StrokeKind::Inside);
+        text_shadowed(ui.painter(), b.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(13.5), rgb(0xc4c4c4));
         let _ = c;
         register(ui, format!("button:classic-{cmd}"), b);
         if resp.clicked() {
@@ -589,12 +874,33 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
             Module::Develop => {
                 let id = app.session.active();
                 if header(app, ui, t, c, "presets", "Presets", true) {
-                    let h = (ui.available_height() * 0.5).clamp(120.0, 460.0);
+                    // the panel's height is the user's: drag the grip under it (kept between sessions)
+                    let h_id = egui::Id::unique("classic-presets-height");
+                    let room = (ui.available_height() - 2.0 * HEADER_H - 8.0).max(120.0);
+                    let saved = ui.data_mut(|d| d.get_persisted::<f32>(h_id));
+                    let mut h = saved.unwrap_or(ui.available_height() * 0.5).clamp(120.0, room);
                     panel_box(ui, c, |ui| {
                         ui.allocate_ui(vec2(ui.available_width(), h), |ui| crate::panels::presets::show(app, ui));
                     });
+                    let (grip, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::drag());
+                    register(ui, "classic:presets-resize", grip);
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    let hot = resp.hovered() || resp.dragged();
+                    let mid = grip.center();
+                    for dx in [-6.0, 0.0, 6.0] {
+                        ui.painter().circle_filled(pos2(mid.x + dx, mid.y), 1.2, if hot { rgb(0xb0b0b0) } else { rgb(0x5a5a5a) });
+                    }
+                    if resp.dragged() {
+                        h = (h + resp.drag_delta().y).clamp(120.0, room);
+                        ui.data_mut(|d| d.insert_persisted(h_id, h));
+                    }
+                    if resp.double_clicked() {
+                        ui.data_mut(|d| d.remove::<f32>(h_id));
+                    }
                 }
-                egui::ScrollArea::vertical().id_salt("classic-left-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                let out = rail_scroll(ui, "left", "classic-left-scroll").show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if header(app, ui, t, c, "snapshots", "Snapshots", true)
                         && let Some(id) = id
@@ -607,6 +913,7 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
                         panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Activity));
                     }
                 });
+                note_scroll(ui, "left", &out);
             }
             _ => {
                 // Catalog, Folders, Collections: the My Photos sidebar, with its own sections
@@ -626,9 +933,9 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
 fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, _c: &Chrome) {
     let w = ui.available_width();
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(w - 8.0, ((w - 8.0) * 0.68).min(260.0)), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(w - 8.0, ((w - 8.0) * 0.94).min(300.0)), Sense::hover());
         let p = ui.painter();
-        p.rect(r, CornerRadius::same(2), rgb(0x303030), Stroke::new(1.0, rgb(0x262626)), StrokeKind::Inside);
+        p.rect(r, CornerRadius::ZERO, rgb(0x303030), Stroke::new(1.0, rgb(0x000000)), StrokeKind::Inside);
         register(ui, "classic:navigator", r);
         if let Some(id) = app.session.active() {
             let ppp = ui.ctx().pixels_per_point();
@@ -639,7 +946,7 @@ fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, _c: &Chrome
                 let s = (area.width() / tw as f32).min(area.height() / th as f32);
                 let fr = Rect::from_center_size(area.center(), vec2(tw as f32 * s, th as f32 * s));
                 p.image(tex.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                p.rect_stroke(fr.expand(1.0), 0.0, Stroke::new(1.0, rgb(0xd8d8d8)), StrokeKind::Outside);
+                p.rect_stroke(fr.expand(1.0), 0.0, Stroke::new(1.0, rgb(0xffffff)), StrokeKind::Outside);
             } else {
                 p.rect_filled(area, 0.0, t.skeleton);
             }
@@ -687,7 +994,7 @@ fn right_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrom
     let avail = ui.available_height() - foot;
     ui.allocate_ui(vec2(ui.available_width(), avail), |ui| {
         ui.set_min_height(avail);
-        egui::ScrollArea::vertical().id_salt("classic-right-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        let out = rail_scroll(ui, "right", "classic-right-scroll").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if header(app, ui, t, c, "histogram", "Histogram", false) {
                 panel_box(ui, c, |ui| edit::histogram(app, ui, id));
@@ -698,6 +1005,7 @@ fn right_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrom
             }
             ui.add_space(24.0);
         });
+        note_scroll(ui, "right", &out);
     });
     match module {
         Module::Develop => foot_buttons(app, ui, t, c, ("Previous", "develop.pastePrevious"), ("Reset", "develop.reset")),
@@ -739,7 +1047,7 @@ fn treatment_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
             }
             let (sep, _) = ui.allocate_exact_size(vec2(5.0, 22.0), Sense::hover());
             ui.painter()
-                .line_segment([pos2(sep.center().x, sep.top() + 4.0), pos2(sep.center().x, sep.bottom() - 4.0)], Stroke::new(1.0, rgb(0x3a3a3a)));
+                .line_segment([pos2(sep.center().x, sep.top() + 4.0), pos2(sep.center().x, sep.bottom() - 4.0)], Stroke::new(1.0, rgb(0x6a6a6a)));
             if pill_button(ui, &t, "bw", "B&W", crate::is_bw(d)).clicked() {
                 let _ = app.run("develop.treatment", json!({}));
             }
@@ -761,17 +1069,17 @@ fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool) -
     register(ui, format!("button:{id}"), r);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, text));
     let fill = if on {
-        rgb(0x9a9a9a)
+        rgb(0xb4b4b4)
     } else if resp.is_pointer_button_down_on() {
-        rgb(0x262626)
+        rgb(0x3a3a3a)
     } else if resp.hovered() {
-        rgb(0x444444)
+        rgb(0x565656)
     } else {
-        rgb(0x383838)
+        rgb(0x484848)
     };
     let p = ui.painter();
-    p.rect(r, CornerRadius::same(10), fill, Stroke::new(1.0, if on { rgb(0x6e6e6e) } else { rgb(0x202020) }), StrokeKind::Inside);
-    p.text(r.center(), Align2::CENTER_CENTER, text, font, if on { rgb(0x141414) } else { rgb(0xd4d4d4) });
+    p.rect(r, CornerRadius::same(10), fill, Stroke::new(1.0, if on { rgb(0x8a8a8a) } else { rgb(0x424242) }), StrokeKind::Inside);
+    p.text(r.center(), Align2::CENTER_CENTER, text, font, if on { rgb(0x141414) } else { rgb(0xdcdcdc) });
     resp
 }
 
@@ -816,7 +1124,7 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
             group_box(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 1, bottom: 1 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(crate::i18n::tr("Profile:")).font(t.font(11.5)).color(rgb(0x9a9a9a)));
+                        ui.label(egui::RichText::new(crate::i18n::tr("Profile:")).font(t.font(11.5)).color(rgb(0xb4b4b4)));
                         let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
                         let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
                         let r = crate::widgets::dropdown_within(
@@ -871,7 +1179,7 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                             }
                         }
                         ui.add_space(14.0);
-                        ui.label(egui::RichText::new(crate::i18n::tr("WB:")).font(t.font(11.5)).color(rgb(0x9a9a9a)));
+                        ui.label(egui::RichText::new(crate::i18n::tr("WB:")).font(t.font(11.5)).color(rgb(0xb4b4b4)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
                             let r = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(d.wb.mode.label()), t.font(12.5), t.text_label);
@@ -1008,6 +1316,27 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
             for c2 in ["grain.amount", "grain.size", "grain.roughness"] {
                 edit::control(app, ui, d, c2, c2 == "grain.amount" || d.grain.amount != 0.0);
             }
+            // Camera Raw's Glow: the style, then Amount, Range, Spread, Warmth (and a direction for the trails)
+            group_title(ui, t, "Glow");
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 }).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for style in lightcraft_develop::GlowStyle::ALL {
+                        if pill_button(ui, t, &format!("glowStyle:{}", style.label()), style.label(), d.glow.style == style).clicked() {
+                            let _ = app.run("develop.merge", json!({"settings": {"glow": {"style": style}}, "label": "Glow Style"}));
+                        }
+                    }
+                });
+            });
+            let on = d.glow.amount > 0.0;
+            edit::control(app, ui, d, "glow.amount", true);
+            for c2 in ["glow.range", "glow.spread", "glow.warmth"] {
+                edit::control(app, ui, d, c2, on);
+            }
+            if d.glow.style.directional() {
+                edit::control(app, ui, d, "glow.direction", on);
+                edit::control(app, ui, d, "glow.softness", on);
+            }
         });
     }
     if header(app, ui, t, c, "calibration", "Calibration", false) {
@@ -1099,7 +1428,7 @@ pub(crate) fn heal_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, interactiv
 fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 4 }).show(ui, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-        ui.painter().rect(r, CornerRadius::same(4), rgb(0x242424), Stroke::new(1.0, rgb(0x121212)), StrokeKind::Inside);
+        ui.painter().rect(r, CornerRadius::ZERO, rgb(0x404040), Stroke::new(1.0, rgb(0x000000)), StrokeKind::Inside);
         let has_photo = app.session.active().is_some();
         let tools: [(&str, Icon, RightPanel, &str); 5] = [
             ("edit", Icon::Sliders, RightPanel::Edit, "Edit (D)"),

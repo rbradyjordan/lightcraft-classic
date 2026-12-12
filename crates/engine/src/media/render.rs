@@ -666,6 +666,21 @@ fn develop_image(
     stages: Option<&StageCache>,
     gpu: bool,
 ) -> (Rendered, Option<String>) {
+    let (mut rendered, fallback) = develop_plain(src, info, s, req, stages, gpu);
+    // LightCraft Classic: Glow lies over the finished render, the same from either renderer
+    crate::classic_glow::apply(src, s, req, &mut rendered, |small| develop_plain(src, info, s, small, None, gpu).0);
+    (rendered, fallback)
+}
+
+/// [`develop_image`] before Glow.
+fn develop_plain(
+    src: &Arc<Rgb32f>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    stages: Option<&StageCache>,
+    gpu: bool,
+) -> (Rendered, Option<String>) {
     // (LUT profiles, Refine Edges and soft proofs render on the GPU too)
     let fallback = if gpu {
         match lightcraft_gpu::try_render(src, info, s, req, stages) {
@@ -695,6 +710,11 @@ enum OnScreen {
 /// [`develop`] for a render that is only drawn: a texture on the window's device when the GPU
 /// renderer can hand one over, else the pixels.
 fn develop_on_screen(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> OnScreen {
+    // (LightCraft Classic: Glow is laid over pixels, so a photo with it is not handed over as a texture)
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::classic_glow::active(s).is_some() {
+        return OnScreen::Pixels(develop(src, info, s, req, stages, true));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     match lightcraft_gpu::render_display(src, info, s, req, stages) {
         // an HDR edit's histogram shows the HDR range, as `develop_reporting` gives it

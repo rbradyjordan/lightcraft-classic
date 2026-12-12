@@ -426,6 +426,17 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "GrainAmount", "grain.amount");
     n(o, "GrainSize", "grain.size");
     n(o, "GrainFrequency", "grain.roughness");
+    // LightCraft Classic: Camera Raw 19's Glow
+    if num(props, "crs:Glow").is_some_and(|v| v > 0.0) {
+        n(o, "Glow", "glow.amount");
+        n(o, "GlowRange", "glow.range");
+        n(o, "GlowSpread", "glow.spread");
+        n(o, "GlowWarmth", "glow.warmth");
+        n(o, "GlowDirection", "glow.direction");
+        n(o, "GlowDirectionalSoftness", "glow.softness");
+        let style = lightcraft_develop::GlowStyle::from_code(num(props, "crs:GlowStyle").unwrap_or(1.0) as i64);
+        put(o, "glow.style", serde_json::to_value(style).unwrap_or_default());
+    }
 
     // ---- Optics (manual corrections; lens profiles are ours, only the switch carries over).
     // Our profile corrections are the file's own (DNG-embedded) ones, which Lightroom applies

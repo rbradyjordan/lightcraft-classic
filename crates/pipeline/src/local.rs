@@ -61,6 +61,14 @@ pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]
     };
     let cb: Option<&dyn Fn(craft_color_transform::Xy) -> Option<craft_color_transform::Mat3>> =
         (info.camera_color.is_some() && info.raw && !info.relative_wb).then_some(&rebalance);
+    // LightCraft Classic: a Look profile's own tint is added to the white the settings give (`lightcraft_develop::look`)
+    let look_tint = if s.section_enabled("color") { lightcraft_develop::look::tint(s) } else { 0.0 };
+    if look_tint != 0.0 && info.raw && s.wb.scale == lightcraft_develop::WbScale::Kelvin {
+        let (temp, tint) = effective_wb(info, s);
+        let mut t = s.clone();
+        (t.wb.mode, t.wb.temp, t.wb.tint) = (lightcraft_develop::WbMode::Custom, temp, (tint + look_tint).clamp(-150.0, 150.0));
+        return craft_develop::local::wb_matrix_for_with(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(&t), cb);
+    }
     craft_develop::local::wb_matrix_for_with(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(s), cb)
 }
 

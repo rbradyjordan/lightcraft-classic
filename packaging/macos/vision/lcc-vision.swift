@@ -242,10 +242,22 @@ do {
         guard let m = try personMask() else { exit(2) }
         out = bytes(m, side, side)
     case "subject":
+        // the foreground of the photo; where Vision sees no foreground (or fails on this photo), the people in it
         let r = VNGenerateForegroundInstanceMaskRequest()
-        try handler.perform([r])
-        guard let o = r.results?.first, !o.allInstances.isEmpty else { exit(2) }
-        out = bytes(CIImage(cvPixelBuffer: try o.generateScaledMaskForImage(forInstances: o.allInstances, from: handler)), side, side)
+        var subject: CIImage? = nil
+        do {
+            try handler.perform([r])
+            if let o = r.results?.first, !o.allInstances.isEmpty {
+                subject = CIImage(cvPixelBuffer: try o.generateScaledMaskForImage(forInstances: o.allInstances, from: handler))
+            }
+        } catch { subject = nil }
+        if let subject {
+            out = bytes(subject, side, side)
+            if !out.contains(where: { $0 >= 128 }), let m = try personMask() { out = bytes(m, side, side) }
+        } else {
+            guard let m = try personMask() else { exit(2) }
+            out = bytes(m, side, side)
+        }
     default:
         guard let cov = try faceFeature() else { exit(2) }
         guard let p = CGDataProvider(data: Data(cov) as CFData),

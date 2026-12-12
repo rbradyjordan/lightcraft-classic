@@ -205,6 +205,9 @@ pub struct DevelopSettings {
     pub effects: Effects,
     pub vignette: Vignette,
     pub grain: Grain,
+    /// LightCraft Classic: Camera Raw's Glow (Effects).
+    #[serde(default, skip_serializing_if = "Glow::is_off")]
+    pub glow: Glow,
     pub detail: Detail,
     pub optics: Optics,
     pub geometry: Geometry,
@@ -245,6 +248,7 @@ impl Default for DevelopSettings {
             effects: Effects::default(),
             vignette: Vignette::default(),
             grain: Grain::default(),
+            glow: Glow::default(),
             detail: Detail::default(),
             optics: Optics::default(),
             geometry: Geometry::default(),
@@ -754,6 +758,95 @@ pub struct Grain {
 impl Default for Grain {
     fn default() -> Self {
         Self { amount: 0.0, size: 25.0, roughness: 50.0, seed: 0 }
+    }
+}
+
+/// LightCraft Classic: the style of Camera Raw's Glow (`crs:GlowStyle` 0 to 4, in this order).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlowStyle {
+    /// A soft-focus mist over the bright parts.
+    Diffusion,
+    /// A wide glow added round the lights.
+    #[default]
+    Bloom,
+    /// Film's red-orange fringe on the edges of the lights.
+    Halation,
+    /// The lights smeared along a direction.
+    Motion,
+    /// Long thin streaks through the lights.
+    Streak,
+}
+
+impl GlowStyle {
+    pub const ALL: [GlowStyle; 5] = [GlowStyle::Bloom, GlowStyle::Diffusion, GlowStyle::Halation, GlowStyle::Motion, GlowStyle::Streak];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GlowStyle::Diffusion => "Diffusion",
+            GlowStyle::Bloom => "Bloom",
+            GlowStyle::Halation => "Halation",
+            GlowStyle::Motion => "Motion",
+            GlowStyle::Streak => "Streak",
+        }
+    }
+
+    /// Motion and Streak have a direction and a softness.
+    pub fn directional(self) -> bool {
+        matches!(self, GlowStyle::Motion | GlowStyle::Streak)
+    }
+
+    /// `crs:GlowStyle`.
+    pub fn code(self) -> i64 {
+        match self {
+            GlowStyle::Diffusion => 0,
+            GlowStyle::Bloom => 1,
+            GlowStyle::Halation => 2,
+            GlowStyle::Motion => 3,
+            GlowStyle::Streak => 4,
+        }
+    }
+
+    pub fn from_code(code: i64) -> GlowStyle {
+        match code {
+            0 => GlowStyle::Diffusion,
+            2 => GlowStyle::Halation,
+            3 => GlowStyle::Motion,
+            4 => GlowStyle::Streak,
+            _ => GlowStyle::Bloom,
+        }
+    }
+}
+
+/// LightCraft Classic: Camera Raw's Glow (`crs:Glow…`): light spreading from the bright parts of the finished photo.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glow {
+    /// 0 (off) to 100.
+    pub amount: f64,
+    pub style: GlowStyle,
+    /// How far down the tones the glow reaches: 0 the brightest lights only, 100 most of the photo.
+    pub range: f64,
+    /// How far the light spreads.
+    pub spread: f64,
+    /// -100 (cool) to 100 (warm).
+    pub warmth: f64,
+    /// Motion and Streak: the direction in degrees, 0 along the frame's width.
+    pub direction: f64,
+    /// Motion and Streak: how wide the trails are across their direction.
+    pub softness: f64,
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, direction: 0.0, softness: 50.0 }
+    }
+}
+
+impl Glow {
+    /// Nothing is drawn (and nothing is written to a saved edit).
+    pub fn is_off(&self) -> bool {
+        self.amount <= 0.0
     }
 }
 

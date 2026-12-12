@@ -124,7 +124,7 @@ impl SettingsGroup {
             SettingsGroup::Color => &["color"],
             SettingsGroup::ColorMixer => &["mixer", "bw_mix", "point_colors"],
             SettingsGroup::ColorGrading => &["grading"],
-            SettingsGroup::Effects => &["effects"],
+            SettingsGroup::Effects => &["effects", "glow"],
             SettingsGroup::Vignette => &["vignette"],
             SettingsGroup::Grain => &["grain"],
             SettingsGroup::Detail => &["detail", "enhance"],

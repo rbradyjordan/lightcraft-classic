@@ -17,7 +17,8 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// LightCraft Classic's own count of render changes, kept apart from upstream's so a merge can't undo a bump: cached
 /// previews and thumbnails made by an older Classic build are rendered again.
 /// 3: Highlights / Shadows follow the frame's brightness; Adobe Color base tone and colour (Dec 2026).
-const CLASSIC_RENDER: u64 = 3;
+/// 4: Look profiles apply the settings inside their files; Glow.
+const CLASSIC_RENDER: u64 = 4;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

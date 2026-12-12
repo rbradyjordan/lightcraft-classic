@@ -62,7 +62,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 4.0)), 0.0, Color32::from_gray(0x20));
     let (_, ids) = app.session.visible_shared();
     let active = app.session.selection.active;
-    let cell_w = 120.0;
+    // (LightCraft Classic: the cells grow with the strip, as Lightroom's do when its edge is dragged)
+    let cell_w = if crate::classic::compact_sliders(ui.ctx()) { (89.0 * r.height() / 105.0).clamp(64.0, 320.0) } else { 120.0 };
     let ppp = ui.ctx().pixels_per_point();
     if ids.is_empty() {
         let why = if app.session.filter != Default::default() { "No photos match the filters (View → Clear Filters)" } else { "No photos" };

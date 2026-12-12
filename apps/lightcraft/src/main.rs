@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod classic_splash;
 mod alloc_release;
 mod appearance;
 #[cfg(target_os = "macos")]
@@ -115,7 +116,8 @@ fn agents(control_port: Option<u16>, ctx: &egui::Context) -> lightcraft_ui_egui:
 /// gets the version with Apple's transparent margin so it sits right among the other Dock icons.
 fn app_icon() -> egui::IconData {
     #[cfg(target_os = "macos")]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/lightcraft-macos-512.png");
+    // (LightCraft Classic: its own icon, or the Dock shows upstream's while the app runs)
+    let png: &[u8] = include_bytes!("../../../assets/app-icon/lightcraft-classic-macos-512.png");
     #[cfg(not(target_os = "macos"))]
     let png: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.lightcraft.png");
     eframe::icon_data::from_png_bytes(png).unwrap_or_default()
@@ -664,6 +666,8 @@ fn main() -> eframe::Result {
             b.with_x11();
         }));
     }
+    // LightCraft Classic: the launch window, up while the window and the library open
+    let mut splash = classic_splash::Splash::show();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lightcraft_ui_egui::channel::name(),
@@ -672,6 +676,9 @@ fn main() -> eframe::Result {
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(splash) = splash.as_mut() {
+                    splash.status("Opening catalog…");
+                }
                 let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
@@ -679,6 +686,10 @@ fn main() -> eframe::Result {
                 session = session.with_default_sam3_model();
                 // HDR display: SDR unless the surface, platform and display all allow HDR
                 hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
+                if let Some(mut splash) = splash.take() {
+                    splash.status("Loading Develop module…");
+                    splash.finish(std::time::Duration::from_millis(500));
+                }
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
                 #[cfg(target_os = "macos")]
                 {

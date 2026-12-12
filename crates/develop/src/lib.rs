@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod controls;
+pub mod look;
 pub mod presets;
 pub mod segmask;
 pub mod settings;
@@ -179,10 +180,12 @@ impl DevelopSettings {
     /// Calibration the pipeline switches off where it applies them. Borrowed when every section is on.
     pub fn effective(&self) -> std::borrow::Cow<'_, DevelopSettings> {
         let off = |section: &str| !self.section_enabled(section);
+        // LightCraft Classic: a Look profile's own tone settings act under the sliders ([`look`])
+        let baked = if off("light") { None } else { look::baked(self) };
         if !(off("light") || off("color") || off("detail")) {
-            return std::borrow::Cow::Borrowed(self);
+            return baked.map_or(std::borrow::Cow::Borrowed(self), std::borrow::Cow::Owned);
         }
-        let mut d = self.clone();
+        let mut d = baked.unwrap_or_else(|| self.clone());
         if off("light") {
             d.reset_section(Section::Light);
             d.reset_section(Section::Curve);

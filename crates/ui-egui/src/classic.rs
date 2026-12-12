@@ -42,7 +42,6 @@ pub(crate) fn paint_slider(ui: &egui::Ui, track: egui::Rect, kind: &lightcraft_d
     let p = ui.painter();
     let y = track.center().y.round() + 0.5;
     let (l, r) = (track.left() - 4.0, track.right() + 4.0);
-    let groove = egui::Rect::from_min_max(pos2(l, y - 1.5), pos2(r, y + 1.5));
     if let Some(stops) = crate::widgets::track_stops(kind).filter(|_| enabled) {
         let n = stops.len().max(2) - 1;
         let steps = 48;
@@ -51,21 +50,50 @@ pub(crate) fn paint_slider(ui: &egui::Ui, track: egui::Rect, kind: &lightcraft_d
             let seg = ((a * n as f32).floor() as usize).min(n);
             let local = a * n as f32 - seg as f32;
             let c = stops[seg].lerp_to_gamma(stops[(seg + 1).min(n)], local);
-            p.rect_filled(egui::Rect::from_min_max(pos2(l + (r - l) * a, groove.top()), pos2(l + (r - l) * b + 0.5, groove.bottom())), 0.0, c);
+            p.rect_filled(egui::Rect::from_min_max(pos2(l + (r - l) * a, y - 1.0), pos2(l + (r - l) * b + 0.5, y + 0.5)), 0.0, c.gamma_multiply(0.8));
         }
     } else {
-        p.rect_filled(groove, 1.5, rgb(0x141414));
-        p.line_segment([pos2(l + 1.0, groove.bottom() + 0.5), pos2(r - 1.0, groove.bottom() + 0.5)], Stroke::new(1.0, rgb(0x3c3c3c)));
+        // Lightroom's groove: a dark hairline with a light one under it, etched into the panel
+        p.rect_filled(egui::Rect::from_min_max(pos2(l, y - 1.0), pos2(r, y + 0.5)), 0.5, rgb(0x2f2f2f));
+        p.line_segment([pos2(l + 0.5, y + 1.0), pos2(r - 0.5, y + 1.0)], Stroke::new(1.0, rgb(0x626262)));
     }
     // Lightroom's ticks above the groove, at eighths
     for i in 1..8 {
         let x = (track.left() + track.width() * i as f32 / 8.0).round() + 0.5;
-        p.line_segment([pos2(x, y - 5.5), pos2(x, y - 3.5)], Stroke::new(1.0, rgb(0x525252)));
+        p.line_segment([pos2(x, y - 5.0), pos2(x, y - 3.0)], Stroke::new(1.0, rgb(0x6c6c6c)));
     }
-    // the thumb: the upright tab, light, outlined dark
-    let tab = egui::Rect::from_center_size(pos2(thumb_x, y), egui::vec2(5.0, 13.0));
-    let fill = rgb(if !enabled { 0x6a6a6a } else if hot { 0xffffff } else { 0xe2e2e2 });
-    p.rect(tab, 2.5, fill, Stroke::new(1.0, rgb(0x0c0c0c)), egui::StrokeKind::Outside);
+    // the thumb: Lightroom's teardrop, a grey drop with its point up, outlined dark
+    let (top, mid, bottom) = if !enabled { (0x6a, 0x62, 0x58) } else if hot { (0xd8, 0xc0, 0xa0) } else { (0xb0, 0x98, 0x74) };
+    let x = thumb_x.round() + 0.5;
+    let drop = |grow: f32| -> Vec<egui::Pos2> {
+        let (w, tip, base) = (5.0 + grow, y - 8.0 - grow * 1.4, y + 5.5 + grow);
+        let mut pts = vec![pos2(x, tip)];
+        let cy = base - w;
+        for k in 0..=14 {
+            // from the right shoulder round the bottom to the left shoulder
+            let a = -0.2 + (std::f32::consts::PI + 0.4) * k as f32 / 14.0;
+            pts.push(pos2(x + w * a.cos(), cy + w * a.sin()));
+        }
+        pts
+    };
+    p.add(egui::Shape::convex_polygon(drop(1.0), rgb(0x161616), Stroke::NONE));
+    let body = drop(0.0);
+    let (y0, y1) = (y - 8.0, y + 5.5);
+    let mut mesh = egui::Mesh::default();
+    let shade = |py: f32| {
+        let f = ((py - y0) / (y1 - y0)).clamp(0.0, 1.0);
+        let v = if f < 0.5 { top as f32 + (mid as f32 - top as f32) * f * 2.0 } else { mid as f32 + (bottom as f32 - mid as f32) * (f - 0.5) * 2.0 };
+        egui::Color32::from_gray(v as u8)
+    };
+    mesh.colored_vertex(pos2(x, y + 0.5), shade(y + 0.5));
+    for q in &body {
+        mesh.colored_vertex(*q, shade(q.y));
+    }
+    let n = body.len() as u32;
+    for k in 0..n {
+        mesh.add_triangle(0, 1 + k, 1 + (k + 1) % n);
+    }
+    p.add(egui::Shape::mesh(mesh));
 }
 
 /// A slider's value as Lightroom Classic writes it: "+ 0.30", "– 23", "6,389".
@@ -106,14 +134,15 @@ pub(crate) struct RowGeometry {
 /// values, reset) and shows Classic's groove, thumb and plain value.
 pub(crate) fn paint_row(ui: &egui::Ui, g: RowGeometry, kind: &lightcraft_develop::Track, enabled: bool, shown: &str) {
     use egui::pos2;
-    let body = rgb(0x222222);
+    let body = rgb(0x505050);
     let right = g.value.map_or(g.slider.right(), |v| v.right());
     let cover = egui::Rect::from_min_max(pos2(g.slider.left() - 1.0, g.slider.top() - 1.0), pos2(if g.typing { g.slider.right() } else { right + 1.0 }, g.slider.bottom() + 1.0));
     ui.painter().rect_filled(cover, 0.0, body);
     if let Some(v) = g.value.filter(|_| !g.typing) {
         ui.painter().rect_filled(v.expand(1.0), 0.0, body);
         let t = Tokens::get(ui.ctx());
-        ui.painter().text(pos2(v.right() - 4.0, v.center().y), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(11.0), if enabled { rgb(0xdedede) } else { t.text_disabled });
+        ui.painter().text(pos2(v.right() - 4.0, v.center().y + 1.0), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(11.0), egui::Color32::from_black_alpha(150));
+        ui.painter().text(pos2(v.right() - 4.0, v.center().y), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(11.0), if enabled { rgb(0xc6c6c6) } else { rgb(0x7c7c7c) });
     }
     let half = (g.thumb.width() * 0.5).min(g.slider.width() * 0.5);
     let hot = enabled && ui.rect_contains_pointer(g.slider);
@@ -138,8 +167,31 @@ pub(crate) fn shape(theme: &mut craft::theme::ThemeDef) {
     // Lightroom Classic's slider values are plain numbers on the panel: the value fields sit flat on the panel
     // body, with only a faint edge
     use craft::theme::{ColorToken as C, Rgba};
-    theme.pins.dark.colors.insert(C::SurfaceSunken, Rgba::from(egui::Color32::from_rgb(0x22, 0x22, 0x22)));
-    theme.pins.dark.colors.insert(C::LineBorder, Rgba::from(egui::Color32::from_rgb(0x30, 0x30, 0x30)));
+    // The framework's own widgets (the preset list, Snapshots, History, the tools' panels, dialogs) sit in
+    // Lightroom's panel bodies: mid-grey #505050 fields, a light bar with dark text for the chosen row
+    let g = |v: u8| Rgba::from(egui::Color32::from_gray(v));
+    for (token, color) in [
+        (C::SurfaceBackground, g(0x2e)),
+        (C::SurfaceChrome, g(0x50)),
+        (C::SurfacePanel, g(0x50)),
+        (C::SurfaceRaised, g(0x58)),
+        (C::SurfaceSunken, g(0x50)),
+        (C::SurfaceControl, g(0x5e)),
+        (C::TextNormal, g(0xe4)),
+        (C::TextMuted, g(0xc4)),
+        (C::TextFaint, g(0xa6)),
+        (C::TextDisabled, g(0x7c)),
+        (C::LineDivider, g(0x3a)),
+        (C::LineBorder, g(0x44)),
+        (C::LineControlEdge, g(0x2c)),
+        (C::StateHover, g(0x5e)),
+        (C::StatePressed, g(0x3c)),
+        (C::StateSelected, g(0xcc)),
+        (C::StateSelectedHover, g(0xd6)),
+        (C::TextOnSelected, g(0x10)),
+    ] {
+        theme.pins.dark.colors.insert(token, color);
+    }
 }
 
 /// Lightroom Classic's text sizes: panel text is about 11 pt, captions 10, with tighter rows.
@@ -158,7 +210,7 @@ pub(crate) fn text_scale(s: &mut egui::Style) {
 /// The Classic theme's tokens over `base` (the shared metrics).
 pub fn tokens(base: Tokens) -> Tokens {
     Tokens {
-        chrome: rgb(0x161616),  // module picker, top and bottom bars
+        chrome: rgb(0x000000),  // module picker, top and bottom bars
         canvas: rgb(0x929292),  // Lightroom Classic's default surround, as it measures on this Mac
         grid_bg: rgb(0x1e1e1e), // the grid behind the cells, lighter than desktop's black
         cell: rgb(0x262626),
@@ -168,7 +220,7 @@ pub fn tokens(base: Tokens) -> Tokens {
         ring_inner: rgb(0x000000),
         ring_selected: rgb(0xdcdcdc),
         divider: rgb(0x111111), // the hairline between panels
-        inset: rgb(0x1c1c1c),   // panel bodies: flat, Classic has no wells
+        inset: rgb(0x2e2e2e),   // panel bodies: flat, Classic has no wells
         field: rgb(0x161616),
         field_border: rgb(0x3a3a3a),
         button: rgb(0x303030), // raised buttons, a step above the panel

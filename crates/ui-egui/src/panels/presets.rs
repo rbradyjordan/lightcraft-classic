@@ -431,7 +431,8 @@ fn grouped(ctx: &egui::Context, presets: &PresetList) -> Arc<Vec<Group>> {
         return groups;
     }
     let mut by_name: BTreeMap<&str, Group> = BTreeMap::new();
-    for (i, p) in presets.iter().enumerate() {
+    // LightCraft Classic: a Look profile file is a profile (Profile Browser), not a preset
+    for (i, p) in presets.iter().enumerate().filter(|(_, p)| !p.is_look_profile()) {
         let g = by_name.entry(&p.group).or_insert_with(|| Group {
             name: p.group.clone(),
             builtin: false,
@@ -444,7 +445,7 @@ fn grouped(ctx: &egui::Context, presets: &PresetList) -> Arc<Vec<Group>> {
         g.items.push(i);
     }
     // starred presets first, in their own section, as Profiles does
-    let starred: Vec<usize> = presets.iter().enumerate().filter(|(_, p)| p.favorite).map(|(i, _)| i).collect();
+    let starred: Vec<usize> = presets.iter().enumerate().filter(|(_, p)| p.favorite && !p.is_look_profile()).map(|(i, _)| i).collect();
     let favorites = (!starred.is_empty()).then(|| Group { name: "Favorites".into(), builtin: true, user: false, favorites: true, items: starred });
     let groups = Arc::new(favorites.into_iter().chain(by_name.into_values()).collect::<Vec<_>>());
     ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), groups.clone())));

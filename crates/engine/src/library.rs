@@ -963,6 +963,7 @@ impl Session {
         crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
+        self.sync_look_params();
         self.keyword_sets = prefs.keyword_sets;
         self.keyword_set = prefs.keyword_set;
         self.recent_keywords = prefs.recent_keywords;
