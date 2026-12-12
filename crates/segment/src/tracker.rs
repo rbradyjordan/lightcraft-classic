@@ -9,7 +9,6 @@ use candle_core::{DType, Device, IndexOp, Module, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, ConvTranspose2d, ConvTranspose2dConfig, LayerNorm, VarBuilder};
 
 use crate::nn::{Attention, FeedForward, TORCH_LN_EPS, ln, ln_channels};
-use crate::vit::{GRID, IMAGE};
 use crate::{Result, nn::to_vec};
 
 const HIDDEN: usize = 256;
@@ -98,6 +97,8 @@ impl TwoWayBlock {
 
 pub struct Tracker {
     device: Device,
+    /// The model's square input, in pixels (the reference shifts clicks by half of one).
+    image: usize,
     point_pe: Fourier,
     image_pe: Tensor,
     point_embed: Tensor,
@@ -122,8 +123,17 @@ fn read_vec(vb: &VarBuilder, shape: (usize, usize), name: &str) -> Result<Vec<f3
 }
 
 impl Tracker {
-    /// `vb` at `tracker_model`.
+    /// `vb` at `tracker_model` (SAM 3).
     pub fn new(vb: VarBuilder) -> Result<Self> {
+        Self::sized(vb, crate::vit::GRID, crate::vit::IMAGE)
+    }
+
+    /// The same decoder over a `grid`-sided feature map of an `image`-sided input (SAM 2: 64 and 1024, `vb` at the
+    /// checkpoint's root).
+    pub fn sized(vb: VarBuilder, grid: usize, image: usize) -> Result<Self> {
+        #[allow(non_snake_case)]
+        let (GRID, IMAGE) = (grid, image);
+        let _ = IMAGE;
         let device = vb.device().clone();
         let pe = vb.pp("prompt_encoder");
         let md = vb.pp("mask_decoder");
@@ -183,6 +193,7 @@ impl Tracker {
             iou_head: FeedForward::new(HIDDEN, HIDDEN, MASK_TOKENS, 3, true, md.pp("iou_prediction_head"))?,
             obj_head: FeedForward::new(HIDDEN, HIDDEN, 1, 3, false, md.pp("pred_obj_score_head"))?,
             device,
+            image,
         })
     }
 
@@ -199,7 +210,8 @@ impl Tracker {
         let mut rows = Vec::with_capacity((clicks.len() + 1) * HIDDEN);
         for c in clicks {
             // the reference shifts pixel coordinates (in the 1008² input) by half a pixel
-            let (x, y) = ((c.x * IMAGE as f32 + 0.5) / IMAGE as f32, (c.y * IMAGE as f32 + 0.5) / IMAGE as f32);
+            let side = self.image as f32;
+            let (x, y) = ((c.x * side + 0.5) / side, (c.y * side + 0.5) / side);
             let e = self.point_pe.encode(x, y);
             let label = usize::from(c.positive);
             rows.extend(e.iter().enumerate().map(|(i, v)| v + point_embed.get(label * HIDDEN + i).copied().unwrap_or(0.0)));

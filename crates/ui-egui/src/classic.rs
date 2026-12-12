@@ -13,6 +13,8 @@ use egui::Color32;
 
 pub mod layout;
 pub mod lrc;
+pub mod about;
+pub mod copy;
 pub mod setup;
 pub mod shell;
 

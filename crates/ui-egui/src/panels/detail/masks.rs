@@ -517,6 +517,19 @@ fn component_outline(
                     p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
                 }
             }
+            // LightCraft Classic: Lightroom's third line through the middle, with the gradient's pin on it
+            if crate::classic::shell_on() {
+                let mid = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
+                for run in linear_guide(map, *start, *end, mid) {
+                    p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(a1))));
+                }
+                if sel {
+                    let q = map.screen(mid);
+                    p.rect_filled(Rect::from_center_size(q, vec2(11.0, 11.0)), 2.0, Color32::from_gray(0x18));
+                    p.rect_stroke(Rect::from_center_size(q, vec2(11.0, 11.0)), 2.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+                    p.rect_filled(Rect::from_center_size(q, vec2(4.0, 4.0)), 0.0, Color32::WHITE);
+                }
+            }
             if sel {
                 for (i, (n, q)) in [(*start, a), (*end, b)].into_iter().enumerate() {
                     let q = p.clip_rect().contains(q).then_some(q);
@@ -837,6 +850,12 @@ fn brush_tool(
     let visible = mask.is_none_or(|m| m.visible);
     let all = app.ui.mask_overlay_all && (visible || d.masks.iter().any(|m| m.visible && !m.components.is_empty()));
     let red = if all { visible } else { mask.is_none_or(|m| overlay_shown(app, m)) } && !(colored && app.ui.mask_overlay_opacity <= 0.0);
+    // LightCraft Classic: a stroke that takes away (Erase, ⌥, or painting into a Subtract component) can't be shown
+    // by tinting what it covers, so it goes to the photo as it is painted and the overlay shrinks under the brush
+    let takes_away = crate::classic::shell_on()
+        && ((app.ui.brush_erase != ui.input(|i| i.modifiers.alt))
+            || mask.is_some_and(|m| m.components.last().is_some_and(|c| c.op != lightcraft_engine::develop::MaskOp::Add)));
+    let red = red && !takes_away;
     if !red {
         live_stroke(app, ui);
     }
@@ -1004,6 +1023,7 @@ fn grip_gestures(
             app.run("mask.add", params).ok()?;
             Some((app.session.active_mask?, 0usize, if kind == "linear" { 2u8 } else { 9u8 }))
         });
+        let was_drawn = drawn.is_some();
         let grip = drawn.or_else(|| hit(q).map(|(m, c, h, _)| (m, c, h))).or_else(|| {
             let m = d.masks.iter().find(|m| Some(m.id) == active)?;
             // Handles take precedence; otherwise grab the selected radial component under
@@ -1016,8 +1036,9 @@ fn grip_gestures(
             // anywhere on the photo drags the selected linear gradient
             matches!(m.components.first()?.shape, MaskShape::Linear { .. }).then_some((m.id, 0, 0))
         });
+        // (a gradient just drawn is not in `d`, which was read before it was added)
         if let Some((mask, comp, handle)) = grip
-            && d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).is_some()
+            && (was_drawn || d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).is_some())
         {
             if Some(mask) != active {
                 let _ = app.run("mask.select", json!({"id": mask}));

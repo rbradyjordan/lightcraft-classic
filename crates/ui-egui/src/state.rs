@@ -693,6 +693,18 @@ pub struct UiState {
     /// The first-run lens database download was considered this run (`crate::lens_db`).
     #[serde(skip)]
     pub lens_download_checked: bool,
+    /// LightCraft Classic's About window: when it opened (`classic::about`).
+    #[serde(skip)]
+    pub classic_about: Option<f64>,
+    /// The next About asked for is LightCraft's own dialog (its credits and models), not the Classic window.
+    #[serde(skip)]
+    pub classic_about_stock: bool,
+    /// LightCraft Classic's Copy Settings window, while it is open (`classic::copy`).
+    #[serde(skip)]
+    pub classic_copy: Option<crate::classic::copy::Copy>,
+    /// What is ticked in it (`None`: Lightroom's defaults).
+    #[serde(default)]
+    pub classic_copy_items: Option<Vec<String>>,
     /// LightCraft Classic: the gradient (`linear` | `radial`) the next drag on the photo draws (`panels::masking`).
     #[serde(skip)]
     pub pending_gradient: Option<String>,
@@ -1000,6 +1012,10 @@ impl Default for UiState {
             lens_download_checked: false,
             classic_setup: None,
             pending_gradient: None,
+            classic_copy: None,
+            classic_about: None,
+            classic_about_stock: false,
+            classic_copy_items: None,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
             status: String::new(),

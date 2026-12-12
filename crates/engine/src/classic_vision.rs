@@ -321,13 +321,22 @@ impl Session {
         }
         let Some(cov) = cov else { return Err(if last.is_empty() { "Select Subject failed".into() } else { last }) };
         let sign = if kind == VisionKind::Background { -1.0 } else { 1.0 };
-        let logits: Vec<f32> = cov
+        let mut logits: Vec<f32> = cov
             .iter()
             .map(|&v| {
                 let a = (f32::from(v) / 255.0).clamp(0.002, 0.998);
-                sign * (a / (1.0 - a)).ln() * 2.0
+                (a / (1.0 - a)).ln() * 2.0
             })
             .collect();
+        // Vision's matte now and then has stray specks around the subject and pinholes in it: the selection is
+        // made one solid shape (the small parts of a face are left as they are)
+        #[cfg(feature = "sam")]
+        match kind {
+            VisionKind::Subject | VisionKind::Background => lightcraft_segment::mask::despeckle(&mut logits, SIDE, &[], 12),
+            VisionKind::People => lightcraft_segment::mask::despeckle(&mut logits, SIDE, &[], 60),
+            VisionKind::Part(_) => {}
+        }
+        logits.iter_mut().for_each(|v| *v *= sign);
         Ok(Some(SegMask::from_logits(SIDE, &logits)))
     }
 

@@ -544,6 +544,18 @@ impl LightcraftApp {
         } else {
             super::shell::show(self, background);
         }
+        // LightCraft Classic: Lightroom's Copy Settings window in place of the group checklist
+        if classic::layout::on(self) && matches!(self.ui.dialog, Some(crate::state::Dialog::About)) && !std::mem::take(&mut self.ui.classic_about_stock) {
+            self.ui.dialog = None;
+            self.ui.classic_about = Some(ctx.input(|i| i.time));
+        }
+        if classic::layout::on(self) && matches!(self.ui.dialog, Some(crate::state::Dialog::CopySettings { .. })) {
+            self.ui.dialog = None;
+            classic::copy::open(self);
+        }
+        classic::copy::show(self, &ctx);
+        classic::about::show(self, &ctx);
+        classic::shell::wb_cursor(self, &ctx);
         classic::setup::show(self, &ctx);
         self.lights_out(&ctx);
         panels::second::show(self, &ctx);

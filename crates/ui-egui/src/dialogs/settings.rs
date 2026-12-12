@@ -127,7 +127,81 @@ const PINNED_PAGE_MIN_HEIGHT: f32 = 100.0;
 /// On Slideshow the slide preview is pinned between the tab bar and the page (where the room
 /// allows), and comes off that page's room.
 pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_height: f32) {
-    ui.set_width((ui.ctx().content_rect().width() - 64.0).clamp(240.0, PAGE_SIZE.x));
+    // LightCraft Classic: the categories down the left, as a preferences window has them
+    if crate::classic::layout::on(app) && ui.ctx().content_rect().width() >= 860.0 {
+        classic_window(app, ui, tab, max_height);
+    } else {
+        window_body(app, ui, tab, max_height, false);
+    }
+}
+
+/// The categories of [`TABS`] in the Classic sidebar, under their headings.
+const CLASSIC_GROUPS: &[(&str, &[&str])] = &[
+    ("Workspace", &["general", "import", "performance"]),
+    ("Viewing", &["display", "interface", "slideshow", "map"]),
+    ("Intelligence", &["faces", "denoise", "aidefringe", "agents"]),
+];
+
+const SIDEBAR_W: f32 = 184.0;
+
+fn classic_window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_height: f32) {
+    let t = Tokens::get(ui.ctx());
+    let mut chosen: Option<&'static str> = None;
+    let height = max_height.min(PAGE_SIZE.y + 40.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        let (side, _) = ui.allocate_exact_size(egui::vec2(SIDEBAR_W, height - 2.0), egui::Sense::hover());
+        let p = ui.painter().clone();
+        p.rect(side, egui::CornerRadius::same(9), egui::Color32::from_gray(0x24), egui::Stroke::new(1.0, egui::Color32::from_gray(0x18)), egui::StrokeKind::Inside);
+        let mut y = side.top() + 14.0;
+        for (heading, ids) in CLASSIC_GROUPS {
+            p.text(
+                egui::pos2(side.left() + 16.0, y + 7.0),
+                egui::Align2::LEFT_CENTER,
+                crate::i18n::tr(heading).to_uppercase(),
+                t.semibold(9.5),
+                egui::Color32::from_gray(0x86),
+            );
+            y += 22.0;
+            for (id, label) in TABS.iter().filter(|(id, _)| ids.contains(id)) {
+                let r = egui::Rect::from_min_size(egui::pos2(side.left() + 8.0, y), egui::vec2(side.width() - 16.0, 28.0));
+                let resp = ui.interact(r, egui::Id::unique("classic-settings-tab").with(*id), egui::Sense::click());
+                register(ui, &format!("settingsTab-{id}"), r);
+                let on = tab.as_str() == *id;
+                if on {
+                    p.rect_filled(r, egui::CornerRadius::same(6), egui::Color32::from_rgb(0x2f, 0x7d, 0xe6));
+                } else if resp.hovered() {
+                    p.rect_filled(r, egui::CornerRadius::same(6), egui::Color32::from_white_alpha(16));
+                }
+                // a small mark for the row: a dot, lit on the open one
+                p.circle_filled(egui::pos2(r.left() + 13.0, r.center().y), 2.5, if on { egui::Color32::WHITE } else { egui::Color32::from_gray(0x6a) });
+                p.text(
+                    egui::pos2(r.left() + 26.0, r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    crate::i18n::tr(label),
+                    if on { t.semibold(12.5) } else { t.font(12.5) },
+                    egui::Color32::from_gray(if on { 0xff } else { 0xd2 }),
+                );
+                if resp.clicked() {
+                    chosen = Some(id);
+                }
+                y += 30.0;
+            }
+            y += 10.0;
+        }
+        ui.vertical(|ui| window_body(app, ui, tab, max_height, true));
+    });
+    // (after the page was drawn, as a clicked tab of the stock bar: a text box on the page being left saves first)
+    if let Some(id) = chosen {
+        *tab = id.to_string();
+        ui.data_mut(|d| d.remove::<Filter>(egui::Id::unique("settings-filter")));
+        ui.ctx().request_repaint();
+    }
+}
+
+fn window_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_height: f32, sidebar: bool) {
+    let side = if sidebar { SIDEBAR_W + 14.0 } else { 0.0 };
+    ui.set_width((ui.ctx().content_rect().width() - 64.0 - side).clamp(240.0, PAGE_SIZE.x));
     let top = ui.cursor().top();
     // The page drawn is the one that was open when the frame began: a tab clicked now opens on
     // the next frame, so a text box on the page being left is drawn once more and saves what was
@@ -185,7 +259,7 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     let filtering = !filter.text.trim().is_empty();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        for (id, label) in TABS {
+        for (id, label) in TABS.iter().filter(|_| !sidebar) {
             if crate::widgets::text_button(ui, &format!("settingsTab-{id}"), label, shown == *id && !filtering).clicked() {
                 *tab = id.to_string();
                 ui.ctx().request_repaint();

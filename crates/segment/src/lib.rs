@@ -38,6 +38,8 @@ mod cpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod detector;
 #[cfg(not(target_arch = "wasm32"))]
+mod hiera;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fetch;
 pub mod mask;
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,7 +101,15 @@ pub const WEIGHTS_FILE: &str = "model.safetensors";
 
 /// Whether `dir` holds a usable checkpoint.
 pub fn is_model_dir(dir: &Path) -> bool {
-    dir.join(WEIGHTS_FILE).is_file() && dir.join("vocab.json").is_file() && dir.join("merges.txt").is_file()
+    (dir.join(WEIGHTS_FILE).is_file() && dir.join("vocab.json").is_file() && dir.join("merges.txt").is_file()) || is_sam2_dir(dir)
+}
+
+/// Whether `dir` holds a SAM 2 checkpoint (`facebook/sam2.1-hiera-*` in Hugging Face format): clicks and Select
+/// Subject work with it; describing what to select needs SAM 3.
+pub fn is_sam2_dir(dir: &Path) -> bool {
+    dir.join(WEIGHTS_FILE).is_file()
+        && !dir.join("vocab.json").is_file()
+        && std::fs::read_to_string(dir.join("config.json")).is_ok_and(|c| c.contains("\"sam2"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -249,6 +259,8 @@ pub struct Sam3 {
     /// The candle tracker neck: loaded on first use, unless the accelerator runs it.
     tracker_neck: Option<neck::Neck>,
     tracker: Option<tracker::Tracker>,
+    /// SAM 2's image encoder, when the folder holds SAM 2 instead of SAM 3.
+    sam2: Option<hiera::Hiera>,
     detector: Option<detector::Detector>,
     tokenizer: Option<tokenizer::Tokenizer>,
 }
@@ -257,6 +269,8 @@ pub struct Sam3 {
 /// An image run through the backbone, with the head-specific features computed on demand.
 pub struct Encoded {
     backbone: Tensor,
+    /// SAM 2's three feature levels, until the click decoder takes them.
+    levels: Option<Vec<Tensor>>,
     tracker: Option<tracker::Features>,
     detector: Option<detector::Features>,
 }
@@ -287,6 +301,13 @@ impl Sam3 {
             return Err(Error::Missing(dir.to_path_buf()));
         }
         let weights = weights::Weights::open(&dir.join(WEIGHTS_FILE))?;
+        if is_sam2_dir(dir) {
+            // (measured on an M-series Mac: the CPU encodes a photo in 2 s, candle's Metal backend in 10)
+            let _ = device;
+            let mut model = Self::unloaded(dir, Device::Cpu, weights, None);
+            model.sam2 = Some(hiera::Hiera::new(Self::vb(&model.weights, &model.device))?);
+            return Ok(model);
+        }
         hugging_face_format(&weights)?;
         let model = Self::unloaded(dir, device, weights, None);
         model.candle_backbone()?;
@@ -301,6 +322,10 @@ impl Sam3 {
         device: Device,
         make: impl FnOnce(&WeightReader) -> std::result::Result<Box<dyn BackboneAccel>, String>,
     ) -> Result<Self> {
+        // SAM 2 has no accelerated backbone: it runs whole on the best device
+        if is_sam2_dir(dir) {
+            return Self::load_on(dir, best_device());
+        }
         let reader = WeightReader::open(dir)?;
         hugging_face_format(&reader.0)?;
         match make(&reader) {
@@ -331,6 +356,7 @@ impl Sam3 {
             necks_off: Mutex::new(Vec::new()),
             tracker_neck: None,
             tracker: None,
+            sam2: None,
             detector: None,
             tokenizer: None,
         }
@@ -419,6 +445,13 @@ impl Sam3 {
     /// Run the backbone on an RGB image (8-bit, row-major, `w × h`), stretched to the square
     /// input like the reference preprocessing.
     pub fn encode(&self, rgb: &[u8], w: usize, h: usize) -> Result<Encoded> {
+        if let Some(sam2) = &self.sam2 {
+            let mut px = mask::preprocess(rgb, w, h, hiera::IMAGE)?;
+            hiera::normalize(&mut px);
+            let levels = sam2.forward(&Tensor::from_vec(px, (1, 3, hiera::IMAGE, hiera::IMAGE), &self.device)?)?;
+            let backbone = levels.last().cloned().ok_or_else(|| Error::Model("SAM 2 features".into()))?;
+            return Ok(Encoded { backbone, levels: Some(levels), tracker: None, detector: None });
+        }
         let pixels = mask::preprocess(rgb, w, h, INPUT)?;
         let pixels = Tensor::from_vec(pixels, (1, 3, INPUT, INPUT), &self.device)?;
         self.encode_pixels(&pixels)
@@ -445,7 +478,7 @@ impl Sam3 {
                 match checked {
                     Ok(out) => {
                         let backbone = Tensor::from_vec(out, (1, vit::HIDDEN, side, side), &self.device)?;
-                        return Ok(Encoded { backbone, tracker: None, detector: None });
+                        return Ok(Encoded { backbone, levels: None, tracker: None, detector: None });
                     }
                     Err(e) if a.closing() => return Err(Error::Model(e)),
                     Err(e) => {
@@ -457,7 +490,7 @@ impl Sam3 {
             }
         }
         let backbone = self.candle_backbone()?.forward(&pixels.to_device(&self.device)?)?;
-        Ok(Encoded { backbone, tracker: None, detector: None })
+        Ok(Encoded { backbone, levels: None, tracker: None, detector: None })
     }
 
     /// The `n` finest levels of the `which` neck for `backbone`, computed by the accelerator and put on the model's
@@ -511,7 +544,8 @@ impl Sam3 {
 
     fn tracker(&mut self) -> Result<&tracker::Tracker> {
         if self.tracker.is_none() {
-            self.tracker = Some(tracker::Tracker::new(Self::vb(&self.weights, &self.device).pp("tracker_model"))?);
+            let vb = Self::vb(&self.weights, &self.device);
+            self.tracker = Some(if self.sam2.is_some() { tracker::Tracker::sized(vb, hiera::GRID, hiera::IMAGE)? } else { tracker::Tracker::new(vb.pp("tracker_model"))? });
         }
         self.tracker.as_ref().ok_or_else(|| Error::Model("tracker failed to load".into()))
     }
@@ -520,6 +554,11 @@ impl Sam3 {
     /// candle.
     fn tracker_features(&mut self, enc: &mut Encoded) -> Result<()> {
         if enc.tracker.is_some() {
+            return Ok(());
+        }
+        if self.sam2.is_some() {
+            let levels = enc.levels.take().ok_or_else(|| Error::Model("SAM 2 features".into()))?;
+            enc.tracker = Some(self.tracker()?.features(&levels)?);
             return Ok(());
         }
         let levels = match self.accel_neck(NeckKind::Tracker, &enc.backbone, 3)? {
@@ -569,7 +608,16 @@ impl Sam3 {
         let f = enc.tracker.as_ref().ok_or_else(|| Error::Model("tracker features".into()))?;
         // one click: SAM's three alternatives, best by predicted IoU; more: the single mask
         let p = tracker.predict(f, clicks, clicks.len() == 1)?;
-        Ok(Prediction { logits: p.logits, score: p.iou * sigmoid(p.object_score) })
+        // SAM 2's masks are 256 per side: everything after this reads SAM 3's 288
+        let side = hiera::GRID * 4;
+        let logits = if self.sam2.is_some() && p.logits.len() == side * side { hiera::resize_logits(&p.logits, side, MASK_SIDE) } else { p.logits };
+        // LightCraft Classic: one solid selection, not a scatter of specks and pinholes
+        let mut logits = logits;
+        if logits.len() == MASK_SIDE * MASK_SIDE {
+            let keep: Vec<(f32, f32)> = clicks.iter().filter(|c| c.positive).map(|c| (c.x, c.y)).collect();
+            mask::despeckle(&mut logits, MASK_SIDE, &keep, 12);
+        }
+        Ok(Prediction { logits, score: p.iou * sigmoid(p.object_score) })
     }
 
     fn detector_parts(&mut self) -> Result<(&detector::Detector, &tokenizer::Tokenizer, detector::EncoderAccel<'_>)> {
@@ -601,6 +649,9 @@ impl Sam3 {
     /// `threshold` (0..1, 0.5 is the reference default) are merged into one mask; `None` when
     /// nothing matches.
     pub fn segment_text(&mut self, enc: &mut Encoded, text: &str, threshold: f32) -> Result<Option<Prediction>> {
+        if self.sam2.is_some() {
+            return Err(Error::Model("Describing what to select needs the SAM 3 model; SAM 2 selects by clicks".into()));
+        }
         self.detector_features(enc)?;
         let (det, tok, accel) = self.detector_parts()?;
         let f = enc.detector.as_ref().ok_or_else(|| Error::Model("detector features".into()))?;
@@ -614,12 +665,52 @@ impl Sam3 {
     /// without it the most prominent, with whoever is about as large. `None` when the subject is
     /// neither (a focus on something else, or nobody in the photo): select what is at the point.
     pub fn segment_subject(&mut self, enc: &mut Encoded, focus: Option<(f32, f32)>, threshold: f32) -> Result<Option<Prediction>> {
+        if self.sam2.is_some() {
+            return self.sam2_subject(enc, focus).map(Some);
+        }
         let outs = SUBJECT_CONCEPTS.iter().map(|c| self.detect(enc, c)).collect::<Result<Vec<_>>>()?;
         Ok(detector::subject(&outs, threshold, focus))
     }
 
+    /// SAM 2 has no detector, so the subject is what the model itself is surest of near where a subject
+    /// usually is: the camera's focus point when the file has one, else a few points around the centre. Of the
+    /// candidates, the best is the one the model scores highest that is neither a speck nor the whole frame.
+    fn sam2_subject(&mut self, enc: &mut Encoded, focus: Option<(f32, f32)>) -> Result<Prediction> {
+        let points: Vec<(f32, f32)> = match focus {
+            Some(f) => vec![f],
+            None => vec![(0.5, 0.5), (0.5, 0.4), (0.5, 0.6), (0.4, 0.5), (0.6, 0.5), (0.5, 0.3)],
+        };
+        let mut best: Option<(f32, Prediction)> = None;
+        // one click picks a part as readily as the whole (a shirt, not the person): a column of clicks through the
+        // candidate asks for the thing they share, so each candidate is tried both ways
+        let mut prompts: Vec<Vec<Click>> = Vec::new();
+        for (x, y) in points {
+            prompts.push([-0.14f32, 0.0, 0.14].iter().map(|d| Click { x, y: (y + d).clamp(0.02, 0.98), positive: true }).collect());
+            prompts.push(vec![Click { x, y, positive: true }]);
+        }
+        for clicks in prompts {
+            let p = self.segment_clicks(enc, &clicks)?;
+            let area = p.logits.iter().filter(|v| **v > 0.0).count() as f32 / p.logits.len().max(1) as f32;
+            // a subject fills some of the frame, not all of it; among those, larger and surer wins
+            let fit = if (0.02..=0.7).contains(&area) { 1.0 } else { 0.25 };
+            let rank = p.score * fit * (0.5 + area.min(0.5));
+            if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+                best = Some((rank, p));
+            }
+        }
+        best.map(|(_, p)| p).ok_or_else(|| Error::Model("no subject found".into()))
+    }
+
+    /// Whether this is SAM 2 (clicks and Select Subject only).
+    pub fn is_sam2(&self) -> bool {
+        self.sam2.is_some()
+    }
+
     /// Raw detector outputs for `text` (tests and tools).
     pub fn detect(&mut self, enc: &mut Encoded, text: &str) -> Result<detector::Output> {
+        if self.sam2.is_some() {
+            return Err(Error::Model("the SAM 2 model has no detector".into()));
+        }
         self.detector_features(enc)?;
         let (det, tok, accel) = self.detector_parts()?;
         let f = enc.detector.as_ref().ok_or_else(|| Error::Model("detector features".into()))?;

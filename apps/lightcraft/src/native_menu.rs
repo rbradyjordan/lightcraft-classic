@@ -464,8 +464,11 @@ impl NativeMenu {
         let about = MenuItem::with_id("app.about", classic(&lightcraft_ui_egui::i18n::tr("About LightCraft")), true, None);
         let settings = MenuItem::with_id(SETTINGS, lightcraft_ui_egui::i18n::tr("Settings…"), true, accelerator(SETTINGS_KEY));
         let quit = MenuItem::with_id(QUIT, classic(&lightcraft_ui_egui::i18n::tr("Quit LightCraft")), true, accelerator("Cmd+Q"));
+        // (Lightroom keeps its first-run and account items here; the Setup Assistant is here and in Help)
+        let setup = MenuItem::with_id("app.setup#app", lightcraft_ui_egui::i18n::tr("Setup Assistant…"), true, None);
         let _ = app_menu.append_items(&[
             &about,
+            &setup,
             &PredefinedMenuItem::separator(),
             &settings,
             &PredefinedMenuItem::separator(),
@@ -618,6 +621,8 @@ impl NativeMenu {
             // owns input, a queued command is dropped (Quit stays for the existing confirmation).
             let (cmd, params) = if key == QUIT || key == "app.about" || key == SETTINGS {
                 (key, serde_json::json!({}))
+            } else if key == "app.setup#app" {
+                ("app.setup".to_string(), serde_json::json!({}))
             } else if let Some(it) = self.items.get(&key) {
                 (it.cmd.clone(), it.params.clone())
             } else {

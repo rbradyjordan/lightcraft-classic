@@ -130,13 +130,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     super::mask_effects::effect_row(app, ui, &m);
     if classic {
         let amt = ControlSpec { id: "amount", label: "Amount", section: Section::Light, min: 0.0, max: 200.0, default: 100.0, step: 1.0, decimals: 0, track: Track::Plain };
-        mask_local_scalar(app, ui, (id, m.id), &amt, m.adjust.amount);
-        divider(ui);
+        classic_local_row(app, ui, (id, m.id), &amt, m.adjust.amount);
+        ui.add_space(4.0);
     }
     // (Lens Blur has its own block below)
-    for s in LOCAL.iter().filter(|s| s.id != "lens_blur") {
-        let v = local_get(&m.adjust, s.id);
-        mask_local_scalar(app, ui, (id, m.id), s, v);
+    if classic {
+        // Lightroom's mask panel: Tone, Color, Effects and Detail, each a heading over one-line rows
+        for (title, keys) in CLASSIC_GROUPS {
+            if !classic_group_head(ui, &t, title) {
+                continue;
+            }
+            for s in LOCAL.iter().filter(|s| keys.contains(&s.id)) {
+                classic_local_row(app, ui, (id, m.id), s, local_get(&m.adjust, s.id));
+            }
+            ui.add_space(4.0);
+        }
+    } else {
+        for s in LOCAL.iter().filter(|s| s.id != "lens_blur") {
+            let v = local_get(&m.adjust, s.id);
+            mask_local_scalar(app, ui, (id, m.id), s, v);
+        }
     }
     if !classic {
         let amt = ControlSpec { id: "amount", label: "Amount", section: Section::Light, min: 0.0, max: 200.0, default: 100.0, step: 1.0, decimals: 0, track: Track::Plain };
@@ -153,10 +166,124 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         decimals: 0,
         track: Track::Plain,
     };
-    mask_local_scalar(app, ui, (id, m.id), &refine, m.refine);
+    if classic {
+        classic_local_row(app, ui, (id, m.id), &refine, m.refine);
+    } else {
+        mask_local_scalar(app, ui, (id, m.id), &refine, m.refine);
+    }
     divider(ui);
     lens_blur_block(app, ui, &m);
     ui.add_space(30.0);
+}
+
+/// Lightroom's groups of a mask's sliders, in its order.
+const CLASSIC_GROUPS: &[(&str, &[&str])] = &[
+    ("Tone", &["exposure", "contrast", "highlights", "shadows", "whites", "blacks"]),
+    ("Color", &["temp", "tint", "hue", "saturation"]),
+    ("Effects", &["texture", "clarity", "dehaze"]),
+    ("Detail", &["sharpness", "noise", "moire", "defringe"]),
+];
+
+/// A group's heading in the Classic mask panel: Lightroom's etched rule, a disclosure triangle and the name.
+/// A click folds the group; returns whether it is open.
+fn classic_group_head(ui: &mut egui::Ui, t: &Tokens, title: &str) -> bool {
+    let key = egui::Id::unique(("classic-mask-group", title));
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(true);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let p = ui.painter();
+    p.line_segment([pos2(r.left(), r.top() + 0.5), pos2(r.right(), r.top() + 0.5)], Stroke::new(1.0, egui::Color32::from_gray(0x2a)));
+    p.line_segment([pos2(r.left(), r.top() + 1.5), pos2(r.right(), r.top() + 1.5)], Stroke::new(1.0, egui::Color32::from_white_alpha(22)));
+    let hit_id = format!("maskGroup:{title}");
+    let resp = Hit::new(&hit_id, crate::i18n::tr(title)).show_at(ui, r.shrink2(vec2(0.0, 2.0)));
+    if resp.clicked() {
+        open = !open;
+        ui.ctx().data_mut(|d| d.insert_temp(key, open));
+    }
+    let c = pos2(r.left() + 18.0, r.center().y + 2.0);
+    let col = egui::Color32::from_gray(0xd0);
+    let tri = if open {
+        vec![pos2(c.x - 4.5, c.y - 3.5), pos2(c.x + 4.5, c.y - 3.5), pos2(c.x, c.y + 4.0)]
+    } else {
+        vec![pos2(c.x - 3.5, c.y - 4.5), pos2(c.x + 4.0, c.y), pos2(c.x - 3.5, c.y + 4.5)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(tri, egui::Color32::TRANSPARENT, Stroke::new(1.2, col)));
+    ui.painter().text(pos2(r.left() + 32.0, r.center().y + 3.0), egui::Align2::LEFT_CENTER, crate::i18n::tr(title), t.font(11.0), egui::Color32::from_black_alpha(150));
+    ui.painter().text(pos2(r.left() + 32.0, r.center().y + 2.0), egui::Align2::LEFT_CENTER, crate::i18n::tr(title), t.font(11.0), col);
+    open
+}
+
+/// What happened to a [`classic_row`] this pass.
+struct ClassicRow {
+    /// The value the pointer asks for (snapped to the step, inside the range).
+    value: Option<f64>,
+    started: bool,
+    stopped: bool,
+}
+
+/// A slider row as Lightroom sets it: the name right-aligned, the groove with its ticks, and the plain value, on
+/// one line. Drag (or click) the groove to set it; double-click the name or the groove for the default.
+fn classic_row(ui: &mut egui::Ui, id: egui::Id, hits: &[String], spec: &ControlSpec, current: f64) -> ClassicRow {
+    let t = Tokens::get(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::hover());
+    let mut out = ClassicRow { value: None, started: false, stopped: false };
+    if ui.is_sizing_pass() {
+        return out;
+    }
+    let enabled = ui.is_enabled();
+    let name_w = (r.width() * 0.27).clamp(62.0, 96.0);
+    let track = Rect::from_min_max(pos2(r.left() + 8.0 + name_w + 16.0, r.top()), pos2(r.right() - 50.0, r.bottom()));
+    let name = Rect::from_min_max(pos2(r.left() + 8.0, r.top()), pos2(r.left() + 8.0 + name_w, r.bottom()));
+    let resp = ui.interact(track.expand2(vec2(7.0, 0.0)), id, Sense::click_and_drag());
+    let name_resp = ui.interact(name, id.with("name"), Sense::click());
+    let snap = |v: f64| ((v / spec.step).round() * spec.step).clamp(spec.min, spec.max);
+    let at = |x: f32| snap(spec.min + (spec.max - spec.min) * f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0)));
+    if enabled {
+        let q = resp.interact_pointer_pos();
+        if resp.double_clicked() || name_resp.double_clicked() {
+            out.value = Some(spec.default);
+        } else if resp.drag_started() || resp.dragged() || resp.clicked() {
+            out.started = resp.drag_started();
+            out.value = q.map(|q| at(q.x));
+        }
+        out.stopped = resp.drag_stopped();
+    }
+    let shown_at = out.value.unwrap_or(current);
+    let frac = ((shown_at - spec.min) / (spec.max - spec.min)).clamp(0.0, 1.0) as f32;
+    let label = crate::i18n::tr(spec.label);
+    let dim = if enabled { egui::Color32::from_gray(0xc8) } else { egui::Color32::from_gray(0x7c) };
+    let p = ui.painter();
+    p.text(pos2(name.right(), r.center().y + 1.0), egui::Align2::RIGHT_CENTER, label, t.font(10.5), egui::Color32::from_black_alpha(150));
+    p.text(pos2(name.right(), r.center().y), egui::Align2::RIGHT_CENTER, label, t.font(10.5), dim);
+    crate::classic::paint_slider(ui, track, &spec.track, enabled, track.left() + track.width() * frac, enabled && (resp.hovered() || resp.dragged()));
+    let shown = crate::classic::value_text(&crate::widgets::shown_value(spec, shown_at));
+    let p = ui.painter();
+    p.text(pos2(r.right() - 10.0, r.center().y + 1.0), egui::Align2::RIGHT_CENTER, &shown, t.font(10.0), egui::Color32::from_black_alpha(150));
+    p.text(pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, &shown, t.font(10.0), dim);
+    for hit in hits {
+        crate::widgets::register_response(hit.clone(), track, &resp);
+    }
+    out
+}
+
+/// One of a mask's own sliders under the Classic shell ([`classic_row`]); a drag is one Undo step.
+fn classic_local_row(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
+    if app.session.active() != Some(target.0) || app.session.active_mask != Some(target.1) {
+        ui.allocate_space(vec2(ui.available_width(), 21.0));
+        return;
+    }
+    let marker = format!("mask-local:{}", spec.id);
+    let id = ui.scope_id().with(("classic-mask-local", target, spec.id));
+    let row = classic_row(ui, id, &[format!("slider:{}", spec.id), format!("slider:maskLocal:{}", spec.id)], spec, current);
+    if row.started && app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok() {
+        app.ui.dragging_control = Some(marker.clone());
+    }
+    if let Some(v) = row.value.filter(|v| (*v - current).abs() > 1e-12) {
+        let _ = if spec.id == "refine" { app.run("mask.refine", json!({"value": v})) } else { app.run("mask.adjust", json!({"values": {spec.id: v}})) };
+    }
+    if row.stopped && app.ui.dragging_control.as_deref() == Some(marker.as_str()) {
+        let _ = app.run("develop.endInteraction", json!({}));
+        app.ui.dragging_control = None;
+    }
 }
 
 /// Start a new mask of `kind` (a Create New Mask tile or row; `label` names an AI mask).
@@ -473,7 +600,20 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
 fn classic_component(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask, t: &Tokens) {
     divider(ui);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let kind = m.components.first().map(|c| kind_label(&c.shape).0).unwrap_or("Mask");
+    // (Select Subject, Sky and Background are stored as prompts: Lightroom names them, not "Describe")
+    let kind = m
+        .components
+        .first()
+        .map(|c| match &c.shape {
+            MaskShape::Prompt { text, .. } => match text.trim().to_ascii_lowercase().as_str() {
+                "subject" | "" => "Select Subject",
+                "sky" => "Select Sky",
+                "background" => "Select Background",
+                _ => "Describe",
+            },
+            shape => kind_label(shape).0,
+        })
+        .unwrap_or("Mask");
     ui.painter().text(pos2(r.left() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, menu_label(kind), t.font(11.0), egui::Color32::from_gray(0xc8));
     let w = ui.painter().layout_no_wrap(crate::i18n::tr("Invert").to_string(), t.font(11.0), t.text).size().x + 20.0;
     let (clicked, _) = classic_check(ui, t, "maskInvert", "Invert", m.invert, pos2(r.right() - 12.0 - w, r.center().y));
@@ -1366,6 +1506,24 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
         use craft::ui::contract::{Bind, Props as _, Show as _};
         use craft::ui::{text::NumberField, value_drag::Slider};
 
+        // LightCraft Classic: Lightroom's one-line row, a drag being one Undo step
+        if crate::classic::compact_sliders(ui.ctx()) {
+            let marker = format!("mask-range:{comp}:{}", spec.id);
+            let id = ui.scope_id().with(("classic-mask-range", app.session.active(), app.session.active_mask, comp, spec.id));
+            let row = classic_row(ui, id, &[format!("slider:{}", spec.id)], spec, value);
+            if row.started && app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok() {
+                app.ui.dragging_control = Some(marker.clone());
+            }
+            if let Some(v) = row.value.filter(|v| (*v - value).abs() > 1e-12) {
+                let _ = set(app, v);
+            }
+            if row.stopped && app.ui.dragging_control.as_deref() == Some(marker.as_str()) {
+                let _ = app.run("develop.endInteraction", json!({}));
+                app.ui.dragging_control = None;
+            }
+            return;
+        }
+
         #[derive(Clone, Copy)]
         struct Visit {
             owner: (u64, Option<PhotoId>, Option<u32>),
@@ -2156,6 +2314,13 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     fn scalar(app: &LightcraftApp, ui: &mut egui::Ui, spec: &ControlSpec, current: f64) -> Option<f64> {
         use craft::behavior::{EditEvent, NumberCodec, Reader};
         use craft::ui::{text::NumberField, value_drag::Slider};
+
+        // LightCraft Classic: Lightroom's one-line row
+        if crate::classic::compact_sliders(ui.ctx()) {
+            let id = ui.scope_id().with(("classic-mask-brush", spec.id));
+            let key = spec.id.strip_prefix("ui.").unwrap_or(spec.id);
+            return classic_row(ui, id, &[format!("slider:{}", spec.id), format!("slider:{key}")], spec, current).value.filter(|v| (*v - current).abs() > 1e-12);
+        }
 
         #[derive(Clone, Copy)]
         struct Visit {

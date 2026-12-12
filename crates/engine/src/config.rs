@@ -213,7 +213,16 @@ pub fn default_denoise_models_dir() -> Option<PathBuf> {
 
 /// Where the SAM 3 model is kept: `$LIGHTCRAFT_SAM3_DIR` if set, else `<config>/models/sam3`.
 pub fn default_sam3_dir() -> Option<PathBuf> {
-    sam3_dir(std::env::var_os("LIGHTCRAFT_SAM3_DIR"), config_dir())
+    let dir = sam3_dir(std::env::var_os("LIGHTCRAFT_SAM3_DIR"), config_dir());
+    // LightCraft Classic: SAM 3 is a gated download, SAM 2 is open. With no SAM 3 in place, a SAM 2 checkpoint in
+    // `<config>/models/sam2` runs the click and subject masks instead.
+    #[cfg(feature = "sam")]
+    if !dir.as_deref().is_some_and(lightcraft_segment::is_model_dir)
+        && let Some(sam2) = config_dir().map(|d| d.join("models").join("sam2")).filter(|d| lightcraft_segment::is_sam2_dir(d))
+    {
+        return Some(sam2);
+    }
+    dir
 }
 
 /// [`default_sam3_dir`] for a given override and config folder: a non-empty override wins.

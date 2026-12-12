@@ -116,7 +116,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // the filmstrip paints its cells in the canvas colour: Lightroom's mid-grey cells, the selected lighter
                 // (claim the whole strip: a resizable panel otherwise shrinks to what its content asks for)
                 ui.set_min_height(ui.available_height());
-                let film_tokens = Tokens { canvas: rgb(0x929292), cell_selected: rgb(0xcacaca), text_dim: rgb(0x6c6c6c), ..t };
+                let film_tokens = Tokens { canvas: rgb(0x828282), cell_selected: rgb(0xc6c6c6), text_dim: rgb(0x6c6c6c), ..t };
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, film_tokens));
                 // the strip sits inside the window's side edges, in its own frame, as the panel groups do
                 let r = ui.max_rect();
@@ -256,7 +256,8 @@ fn rail(ui: &mut egui::Ui, side: &str, r: Rect) {
     p.rect_filled(track, 0.0, rgb(0x000000));
     if s.content > s.view.height() + 1.0 {
         let room = track.height() - 4.0;
-        let len = (room * s.view.height() / s.content).clamp(24.0, room);
+        let room = room.max(1.0);
+        let len = (room * s.view.height() / s.content).clamp(24.0_f32.min(room), room);
         let max = s.content - s.view.height();
         let y = track.top() + 2.0 + (room - len) * (s.offset / max).clamp(0.0, 1.0);
         let thumb = Rect::from_min_max(pos2(track.center().x - 2.5, y), pos2(track.center().x + 2.5, y + len));
@@ -644,7 +645,55 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
     }
     icon_button(&mut child, "stripForward", Icon::Forward, vec2(20.0, 20.0), false, false, crate::i18n::tr("Forward"));
     divider(&mut child);
-    child.label(egui::RichText::new(source).font(t.font(11.5)).color(rgb(0x9a9a9a)));
+    // Lightroom's source menu: the name is a button that lists All Photographs, the Quick Collection and the
+    // previous import, then the albums
+    {
+        use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
+        use craft::ui::menu::{Menu, MenuItem};
+        let g = child.painter().layout_no_wrap(source.clone(), t.font(11.5), rgb(0x9a9a9a));
+        let (sr, resp) = child.allocate_exact_size(vec2(g.size().x + 4.0, 20.0), Sense::click());
+        register(&child, "stripSource", sr);
+        let ink = if resp.hovered() { rgb(0xe0e0e0) } else { rgb(0x9a9a9a) };
+        let g = child.painter().layout_no_wrap(source, t.font(11.5), ink);
+        child.painter().galley(pos2(sr.left(), sr.center().y - g.size().y / 2.0), g, ink);
+        let open_id = egui::Id::unique("classic-strip-source-open");
+        let mut open = child.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        if resp.clicked() {
+            open = !open;
+        }
+        let quick = app.session.catalog.quick_collection();
+        let albums: Vec<(u64, String)> =
+            app.session.catalog.albums().filter(|a| !a.folder && Some(a.id) != quick).map(|a| (a.id.0, a.name.clone())).take(24).collect();
+        let mut go: Option<serde_json::Value> = None;
+        Menu::new(crate::i18n::tr("Source").to_owned()).id_salt("classic-strip-source").opened_by(&resp, Trigger::Manual).open(Bind::bound(&mut open)).show(
+            &mut child,
+            |ui, _| {
+                let mut row = |ui: &mut egui::Ui, key: &str, label: &str, enabled: bool, to: serde_json::Value| {
+                    let shown = MenuItem::new(label.to_owned()).id_salt(("classic-strip-source", key)).enabled(enabled).show(ui);
+                    crate::widgets::register_response(format!("stripSource:{key}"), shown.response.rect, &shown.response);
+                    if enabled && shown.ran {
+                        go = Some(to);
+                    }
+                };
+                row(ui, "all", crate::i18n::tr("All Photographs"), true, json!({"kind": "all"}));
+                row(ui, "quick", crate::i18n::tr("Quick Collection"), quick.is_some(), json!({"kind": "album", "id": quick.map(|q| q.0)}));
+                row(ui, "previous", crate::i18n::tr("Previous Import"), true, json!({"kind": "recentlyAdded"}));
+                if !albums.is_empty() {
+                    craft::ui::display::Divider::horizontal().show(ui);
+                }
+                for (id, name) in &albums {
+                    row(ui, &format!("album:{id}"), name, true, json!({"kind": "album", "id": id}));
+                }
+            },
+        );
+        child.data_mut(|d| d.insert_temp(open_id, open));
+        if let Some(to) = go {
+            let ctx = child.ctx().clone();
+            if let Err(e) = app.run("library.source", to) {
+                app.toast(&ctx, e);
+            }
+        }
+    }
     child.add_space(14.0);
     child.label(egui::RichText::new(text).font(t.font(11.5)).color(rgb(0x9a9a9a)));
     let (dd, _) = child.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
@@ -1249,11 +1298,25 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                         let active = app.ui.tool == "wbPicker";
                         // Lightroom's large dropper on its dark disc, when its picture is installed
                         let clicked = if lrc::get(ui.ctx(), "wb_dropper").is_some() {
-                            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 24.0), Sense::click());
+                            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 24.0), Sense::click_and_drag());
                             let resp = resp.on_hover_text(crate::i18n::tr("White Balance Selector (W)"));
                             register(ui, "wbPicker", r);
-                            let lit = if active { Color32::from_gray(150) } else if resp.hovered() { Color32::WHITE } else { Color32::from_gray(225) };
-                            lrc::paint_tinted(&ui.painter().with_clip_rect(ui.clip_rect().expand2(vec2(0.0, 24.0))), "wb_dropper", r.center() + vec2(-5.0, 9.0), 1.0, lit);
+                            let dock = ui.painter().with_clip_rect(ui.clip_rect().expand2(vec2(0.0, 24.0)));
+                            if active {
+                                // as in Lightroom, the dropper is out of its dock while it is in the hand
+                                dock.circle_filled(r.center() + vec2(-5.0, 9.0), 16.5, Color32::from_gray(0x3a));
+                                dock.circle_stroke(r.center() + vec2(-5.0, 9.0), 16.5, Stroke::new(1.0, Color32::from_gray(0x4a)));
+                            } else {
+                                let lit = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(225) };
+                                lrc::paint_tinted(&dock, "wb_dropper", r.center() + vec2(-5.0, 9.0), 1.0, lit);
+                            }
+                            // dragged out of the dock: it is carried to the photo and dropped where the button comes up
+                            if resp.drag_started() && !active {
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("classic-wb-drag"), true));
+                                if let Err(e) = app.run("tool.wbPicker", json!({})) {
+                                    app.toast(ui.ctx(), e);
+                                }
+                            }
                             resp.clicked()
                         } else {
                             icon_button(ui, "wbPicker", Icon::Picker, vec2(26.0, 24.0), active, true, crate::i18n::tr("White Balance Selector (W)")).clicked()
@@ -1628,4 +1691,25 @@ fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
             }
         }
     });
+}
+
+/// Lightroom's White Balance Selector in the hand: its dropper follows the pointer, tip on the pixel it will read.
+pub fn wb_cursor(app: &LightcraftApp, ctx: &egui::Context) {
+    let drag = egui::Id::unique("classic-wb-drag");
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        ctx.data_mut(|d| d.remove::<bool>(drag));
+    }
+    if app.ui.tool != "wbPicker" || lrc::get(ctx, "EyedropperCursor").is_none() {
+        return;
+    }
+    let Some(at) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+    let dragging = ctx.data(|d| d.get_temp::<bool>(drag)).unwrap_or(false);
+    // over the photo's side of the window, or anywhere while it is being carried there
+    if !dragging && at.x > ctx.content_rect().right() - 300.0 {
+        return;
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("classic-wb-cursor")));
+    lrc::paint(&p, "EyedropperCursor", at + vec2(15.0, -15.0), 1.0);
+    ctx.request_repaint();
 }

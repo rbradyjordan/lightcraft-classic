@@ -1291,10 +1291,19 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "develop.copy";
                 let id = active(s, c)?;
+                let d = s.develop_of(id).unwrap_or_default();
+                // LightCraft Classic: Lightroom's item-by-item copy (`classic_copy`), with the masks chosen
+                if let Some(items) = p.get("items").and_then(Value::as_array) {
+                    let items: Vec<String> = items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                    let masks: Vec<u32> =
+                        p.get("masks").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
+                    s.copy_groups = crate::classic_copy::groups(&items, &masks);
+                    s.clipboard = Some(crate::classic_copy::extract(&d, &items, &masks));
+                    return Ok(json!({"groups": s.copy_groups, "items": items, "masks": masks}));
+                }
                 if let Some(g) = groups_param(p, c)? {
                     s.copy_groups = g;
                 }
-                let d = s.develop_of(id).unwrap_or_default();
                 s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));
                 Ok(json!({"groups": s.copy_groups}))
             }
@@ -1348,12 +1357,27 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
+                // LightCraft Classic: as in Lightroom, pasted masks join the photo's own (ones it already has are
+                // skipped) rather than replacing them; the AI ones are then found again on that photo
+                let masks = clip.as_object_mut().and_then(|o| o.remove("masks")).filter(|m| m.as_array().is_some_and(|a| !a.is_empty()));
+                let added = masks.map(|m| lightcraft_develop::Preset {
+                    id: String::new(),
+                    name: String::new(),
+                    group: String::new(),
+                    settings: json!({"masks": m}),
+                    favorite: false,
+                    builtin: false,
+                });
                 let each: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
                 let ops = each
                     .into_iter()
                     .enumerate()
                     .filter_map(|(i, (id, d))| {
                         let next = lightcraft_develop::apply_partial(&d, &clip, 1.0);
+                        let next = match &added {
+                            Some(preset) => preset.apply(&next, 1.0),
+                            None => next,
+                        };
                         let next = s.vision_retarget(id, &d, next, i < crate::classic_vision::RETARGET_NOW);
                         s.develop_op(id, next, "Paste Settings")
                     })

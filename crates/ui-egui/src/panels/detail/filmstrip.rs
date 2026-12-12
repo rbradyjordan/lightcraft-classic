@@ -58,7 +58,21 @@ pub(super) fn film_label(name: &str) -> String {
 /// side.
 pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
-    ui.painter().rect_filled(r, 0.0, t.canvas);
+    // LightCraft Classic: Lightroom's strip is dark where it has no photos, a shade lighter towards the top
+    let classic = crate::classic::compact_sliders(ui.ctx());
+    if classic {
+        let mut mesh = egui::Mesh::default();
+        let (top, bottom) = (Color32::from_gray(0x2c), Color32::from_gray(0x16));
+        mesh.colored_vertex(r.left_top(), top);
+        mesh.colored_vertex(r.right_top(), top);
+        mesh.colored_vertex(r.left_bottom(), bottom);
+        mesh.colored_vertex(r.right_bottom(), bottom);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        ui.painter().add(egui::Shape::mesh(mesh));
+    } else {
+        ui.painter().rect_filled(r, 0.0, t.canvas);
+    }
     ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 4.0)), 0.0, Color32::from_gray(0x20));
     let (_, ids) = app.session.visible_shared();
     let active = app.session.selection.active;
@@ -124,13 +138,23 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     t.canvas
                 };
                 p.rect_filled(cr, 0.0, crate::theme::label_background(base, label, selected));
-                let names = app.ui.settings.film_names;
+                let names = app.ui.settings.film_names && !classic;
+                if classic {
+                    // Lightroom's cell: its place in the strip at the top left, a hairline between cells
+                    let ink = if selected { Color32::from_black_alpha(96) } else { Color32::from_black_alpha(84) };
+                    p.text(pos2(cr.left() + 5.0, cr.top() + 8.5), Align2::LEFT_CENTER, (i + 1).to_string(), t.semibold(11.0), ink);
+                    p.line_segment([cr.right_top(), cr.right_bottom()], Stroke::new(1.0, Color32::from_black_alpha(46)));
+                }
                 if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                     let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
                     p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, film_label(name), t.font(10.0), t.text_dim);
                     p.text(pos2(cr.right() - 8.0, cr.top() + 10.0), Align2::RIGHT_CENTER, &ph.format, t.semibold(8.5), t.text_dim);
                 }
-                let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
+                let img_area = if classic {
+                    Rect::from_min_max(cr.min + vec2(9.0, 15.0), cr.max - vec2(9.0, 11.0))
+                } else {
+                    Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0))
+                };
                 crate::panels::grid::request_thumb(app, *id, (256.0 * ppp.min(2.0) / 2.0) as usize * 2, 8);
                 let mut badge = None;
                 if let Some(photo) = app.session.catalog.photo(*id).cloned() {
@@ -148,6 +172,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                         (ph, app.renderer.thumb_failure(*id).map(str::to_owned))
                     };
                     let stack = app.session.catalog.stack_of(*id).map(|st| (st.id, st.position(*id).unwrap_or(0)));
+                    if classic {
+                        badge = classic_marks(app, ui, &t, &photo, cr, photo_rect, selected, failure.is_some());
+                        if resp.clicked() && badge.as_ref().is_some_and(|b| b.clicked()) {
+                            continue;
+                        }
+                    }
                     let overlay = crate::thumb::Thumb {
                         surface: crate::thumb::Surface::Film,
                         photo: &photo,
@@ -159,7 +189,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                         failure,
                         surround: true,
                     };
-                    badge = crate::thumb::overlay(app, ui, &overlay);
+                    if !classic {
+                        badge = crate::thumb::overlay(app, ui, &overlay);
+                    }
                 }
                 if resp.clicked() {
                     let m = ui.input(|i| i.modifiers);
@@ -218,4 +250,88 @@ pub(crate) fn film_spoken(file_name: &str, failed: bool) -> String {
         (true, true) => crate::i18n::tr("This photo can't be opened").to_string(),
         (false, true) => format!("{file_name}, {}", crate::i18n::tr("This photo can't be opened")),
     }
+}
+
+/// Lightroom Classic's filmstrip marks on one cell: the stack count in its box at the photo's top left, the
+/// badges at its lower right (cropped, developed), the virtual copy's turned corner at its lower left, and
+/// the stars under it. Returns the stack box's response (a click expands or collapses the stack).
+fn classic_marks(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    photo: &lightcraft_engine::catalog::Photo,
+    cell: Rect,
+    r: Rect,
+    selected: bool,
+    failed: bool,
+) -> Option<egui::Response> {
+    let p = ui.painter().clone();
+    if photo.flag == lightcraft_engine::catalog::Flag::Reject {
+        p.rect_filled(r, 0.0, Color32::from_black_alpha(120));
+    }
+    // a white hairline around the photo of a selected cell, as Lightroom draws it
+    if selected {
+        p.rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.0, Color32::from_gray(0xf2)), StrokeKind::Outside);
+    }
+    // the badges, right to left
+    let side = 11.0;
+    let mut right = r.right() - 2.0;
+    let y = r.bottom() - 2.0 - side;
+    let mut badge = |draw: &dyn Fn(&egui::Painter, Rect, Color32)| {
+        let b = Rect::from_min_size(pos2(right - side, y), vec2(side, side));
+        p.rect(b, 1.0, Color32::from_gray(0x26), Stroke::new(1.0, Color32::from_gray(0xc8)), StrokeKind::Inside);
+        draw(&p, b.shrink(2.5), Color32::from_gray(0xe6));
+        right -= side + 1.0;
+    };
+    if failed || photo.preview_only.is_some() {
+        badge(&|p, b, ink| {
+            p.line_segment([pos2(b.center().x, b.top()), pos2(b.center().x, b.bottom() - 2.5)], Stroke::new(1.3, ink));
+            p.circle_filled(pos2(b.center().x, b.bottom() - 0.3), 0.8, ink);
+        });
+    }
+    if photo.is_edited() {
+        // Lightroom's "has develop adjustments": a plus over a minus across a slash
+        badge(&|p, b, ink| {
+            let s = Stroke::new(1.0, ink);
+            p.line_segment([b.left_bottom(), b.right_top()], s);
+            p.line_segment([pos2(b.left(), b.top() + 1.5), pos2(b.left() + 3.0, b.top() + 1.5)], s);
+            p.line_segment([pos2(b.left() + 1.5, b.top()), pos2(b.left() + 1.5, b.top() + 3.0)], s);
+            p.line_segment([pos2(b.right() - 3.0, b.bottom() - 1.5), pos2(b.right(), b.bottom() - 1.5)], s);
+        });
+    }
+    if photo.is_cropped() {
+        badge(&|p, b, ink| {
+            let s = Stroke::new(1.0, ink);
+            p.line_segment([pos2(b.left() + 1.5, b.top() - 0.5), pos2(b.left() + 1.5, b.bottom() - 1.5)], s);
+            p.line_segment([pos2(b.left() + 1.5, b.bottom() - 1.5), pos2(b.right() + 0.5, b.bottom() - 1.5)], s);
+            p.line_segment([pos2(b.left() - 0.5, b.top() + 1.5), pos2(b.right() - 1.5, b.top() + 1.5)], s);
+            p.line_segment([pos2(b.right() - 1.5, b.top() + 1.5), pos2(b.right() - 1.5, b.bottom() + 0.5)], s);
+        });
+    }
+    // a virtual copy: the page's lower-left corner turned up
+    if photo.copy_of.is_some() || photo.copy_name.is_some() {
+        let c = r.left_bottom();
+        let k = (r.width() * 0.22).clamp(8.0, 14.0);
+        p.add(egui::Shape::convex_polygon(vec![c, pos2(c.x + k, c.y), pos2(c.x, c.y - k)], Color32::from_gray(0x1c), Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(vec![pos2(c.x + k, c.y), pos2(c.x, c.y - k), pos2(c.x + k, c.y - k)], Color32::from_gray(0xee), Stroke::NONE));
+    }
+    // the stars, under the photo
+    if photo.rating > 0 {
+        let stars: String = "★".repeat(photo.rating.min(5) as usize);
+        p.text(pos2(cell.left() + 5.0, cell.bottom() - 5.5), Align2::LEFT_CENTER, stars, t.font(7.5), Color32::from_gray(if selected { 0x30 } else { 0xf0 }));
+    }
+    // the stack: "3" on the top of a collapsed one, "2 of 3" inside an open one
+    let st = app.session.catalog.stack_of(photo.id)?;
+    let (n, collapsed, pos) = (st.photos.len(), st.collapsed, st.position(photo.id).unwrap_or(0));
+    let text = if collapsed { n.to_string() } else { format!("{} of {n}", pos + 1) };
+    let g = p.layout_no_wrap(text, t.font(9.0), Color32::from_gray(0x20));
+    let b = Rect::from_min_size(r.left_top() + vec2(2.0, 2.0), vec2(g.size().x + 8.0, 13.0));
+    let resp = ui.interact(b, egui::Id::unique(("film-classic-stack", photo.id.0)), Sense::click());
+    register(ui, format!("film:stack:{}", photo.id.0), b);
+    p.rect(b, 1.0, Color32::from_gray(if resp.hovered() { 0xff } else { 0xe4 }), Stroke::new(1.0, Color32::from_gray(0x30)), StrokeKind::Inside);
+    p.galley(pos2(b.center().x - g.size().x / 2.0, b.center().y - g.size().y / 2.0), g, Color32::from_gray(0x20));
+    if resp.clicked() {
+        crate::panels::grid::toggle_stack(app, ui.ctx(), photo.id);
+    }
+    Some(resp)
 }

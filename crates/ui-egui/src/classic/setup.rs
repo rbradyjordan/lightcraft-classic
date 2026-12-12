@@ -59,7 +59,7 @@ fn ease(x: f32) -> f32 {
 }
 
 /// The colour field: a dark blue ground with five soft lights drifting over it.
-fn field(p: &egui::Painter, r: Rect, time: f64) {
+pub(super) fn field(p: &egui::Painter, r: Rect, time: f64) {
     let t = time as f32;
     let lights: [([f32; 3], f32, f32, f32, f32); 5] = [
         ([0.10, 0.22, 0.95], 0.18, 0.30, 0.55, 0.11),

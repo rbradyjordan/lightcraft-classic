@@ -1556,9 +1556,11 @@ struct PhotoPlacement {
 fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement) {
     let PhotoPlacement { img, canvas, native, aspect } = *placement;
     if app.ui.tool == "wbPicker" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
+        // LightCraft Classic: the dropper dragged out of its dock reads where the button comes up
+        let dropped = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("classic-wb-drag"))).unwrap_or(false)
+            && ui.input(|i| i.pointer.primary_released());
+        let dropped_at = if dropped { ui.input(|i| i.pointer.latest_pos()).filter(|q| img.contains(*q) && canvas.contains(*q)) } else { None };
+        if let Some(q) = dropped_at.or_else(|| if resp.clicked() { resp.interact_pointer_pos() } else { None }) {
             // the selector samples the photo's own pixels, so the point clicked goes back through
             // lens and perspective correction to the pixel shown under the pointer
             let n = map.photo_point(q);

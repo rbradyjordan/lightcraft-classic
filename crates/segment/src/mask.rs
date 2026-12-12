@@ -166,3 +166,98 @@ mod tests {
         assert!(alpha(&[], 4, 3, 3).iter().all(|v| *v == 0.0));
     }
 }
+
+/// Cleans a square map of logits so the selection is one solid shape and not a scatter: islands much smaller than
+/// the largest piece are dropped and small holes inside the selection are filled (LightCraft Classic). `keep`: points
+/// (0..1) whose pieces stay whatever their size (where the person clicked); `ratio`: an island under 1/`ratio` of the largest piece goes.
+pub fn despeckle(logits: &mut [f32], side: usize, keep: &[(f32, f32)], ratio: usize) {
+    if side == 0 || logits.len() != side * side {
+        return;
+    }
+    // label 4-connected pieces of `inside` (or of the outside), returning each piece's cells
+    let pieces = |logits: &[f32], inside: bool| -> Vec<Vec<usize>> {
+        let mut seen = vec![false; logits.len()];
+        let mut out = Vec::new();
+        for start in 0..logits.len() {
+            if seen.get(start).copied().unwrap_or(true) || (logits.get(start).copied().unwrap_or(0.0) > 0.0) != inside {
+                continue;
+            }
+            let mut cells = vec![start];
+            if let Some(s) = seen.get_mut(start) {
+                *s = true;
+            }
+            let mut i = 0;
+            while let Some(&c) = cells.get(i) {
+                i += 1;
+                let (x, y) = (c % side, c / side);
+                let mut visit = |n: usize| {
+                    if !seen.get(n).copied().unwrap_or(true) && (logits.get(n).copied().unwrap_or(0.0) > 0.0) == inside {
+                        if let Some(s) = seen.get_mut(n) {
+                            *s = true;
+                        }
+                        cells.push(n);
+                    }
+                };
+                if x > 0 {
+                    visit(c - 1);
+                }
+                if x + 1 < side {
+                    visit(c + 1);
+                }
+                if y > 0 {
+                    visit(c - side);
+                }
+                if y + 1 < side {
+                    visit(c + side);
+                }
+            }
+            out.push(cells);
+        }
+        out
+    };
+    let kept: Vec<usize> = keep.iter().map(|(x, y)| ((y.clamp(0.0, 1.0) * (side - 1) as f32).round() as usize) * side + (x.clamp(0.0, 1.0) * (side - 1) as f32).round() as usize).collect();
+    let islands = pieces(logits, true);
+    let largest = islands.iter().map(Vec::len).max().unwrap_or(0);
+    for island in &islands {
+        if island.len() * ratio < largest && !kept.iter().any(|k| island.contains(k)) {
+            for &c in island {
+                if let Some(v) = logits.get_mut(c) {
+                    *v = -v.abs() - 1.0;
+                }
+            }
+        }
+    }
+    let area = logits.iter().filter(|v| **v > 0.0).count();
+    for hole in pieces(logits, false) {
+        let edge = hole.iter().any(|&c| c % side == 0 || c % side == side - 1 || c / side == 0 || c / side == side - 1);
+        if !edge && hole.len() * 40 < area {
+            for c in hole {
+                if let Some(v) = logits.get_mut(c) {
+                    *v = v.abs() + 1.0;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod despeckle_tests {
+    #[test]
+    fn specks_go_and_small_holes_fill_but_a_clicked_piece_stays() {
+        let side = 40;
+        let mut m = vec![-5.0f32; side * side];
+        for y in 5..30 {
+            for x in 5..30 {
+                m[y * side + x] = 5.0;
+            }
+        }
+        m[10 * side + 10] = -5.0; // a pinhole
+        m[35 * side + 35] = 5.0; // a speck
+        m[2 * side + 37] = 5.0; // a speck the person clicked
+        super::despeckle(&mut m, side, &[(37.0 / 39.0, 2.0 / 39.0)], 12);
+        assert!(m[10 * side + 10] > 0.0);
+        assert!(m[35 * side + 35] < 0.0);
+        assert!(m[2 * side + 37] > 0.0);
+        assert!(m[0] < 0.0);
+    }
+}

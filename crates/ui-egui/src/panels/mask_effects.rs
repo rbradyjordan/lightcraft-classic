@@ -222,12 +222,18 @@ fn menu_rows(effects: &[MaskEffect], query: &str) -> Vec<(String, String, String
 /// The Effect menu above the mask's sliders.
 pub fn effect_row(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask) {
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+    // LightCraft Classic: Lightroom's "Preset :  Custom" line, in the panel's small type
+    let classic = crate::classic::compact_sliders(ui.ctx());
+    let (size, left, name) = if classic { (10.5, 14, "Preset :") } else { (12.0, 24, "Effect") };
+    egui::Frame::NONE.inner_margin(egui::Margin { left, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(t.font(12.0)).color(t.text_label)).selectable(false));
+            ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(name)).font(t.font(size)).color(t.text_label)).selectable(false));
+            if classic {
+                ui.add_space(14.0);
+            }
             let current = fx::matching_effect(&app.session, &mask.adjust);
             let label = current.as_deref().map(display_name).unwrap_or_else(|| crate::i18n::tr("Custom").to_string());
-            let r = crate::widgets::dropdown(ui, "maskEffect", &label, t.font(12.0), t.text);
+            let r = crate::widgets::dropdown(ui, "maskEffect", &label, t.font(size), t.text);
             let clicked = r.clicked() && !measuring(ui);
             popover(ui, egui::Id::unique(("mask-effect-menu", mask.id)), "Effect", &r, clicked, |ui| {
                 if clicked {
