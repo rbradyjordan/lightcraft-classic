@@ -788,6 +788,12 @@ impl Session {
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
         let log_start = self.pending_log.len();
         let was_active = self.active();
+        // LightCraft Classic: an export waits for the AI masks its photos still need
+        if self.depth == 0 && id == "app.export" {
+            for photo in self.selection.ids.clone() {
+                self.vision_settle(photo);
+            }
+        }
         self.depth += 1;
         // last-resort guard: a panic in a command is that command's error, not a crash
         let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
@@ -797,6 +803,13 @@ impl Session {
             if let Some(left) = was_active {
                 self.auto_version(left);
             }
+        }
+        // LightCraft Classic: the photo that just became active gets the AI masks it still waits for
+        if self.depth == 0
+            && self.active() != was_active
+            && let Some(now) = self.active()
+        {
+            self.vision_settle(now);
         }
         if r.is_ok()
             && let Some(params) = journal

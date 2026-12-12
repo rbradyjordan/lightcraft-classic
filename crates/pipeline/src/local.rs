@@ -364,7 +364,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     };
     let ev = s.light.exposure as f32;
     let masks = timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes));
-    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, masks, px_per_long }
+    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, masks, px_per_long, tone_stats: plan.tone_stats }
 }
 
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
@@ -373,6 +373,39 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     white_balance(&mut img, info, s);
     let sigma = (0.02 * frame.px_per_long(proxy_w)).max(1.0) as f32;
     airlight(&gaussian(&img.map(dark_of), sigma))
+}
+
+/// LightCraft Classic: the whole output frame's brightness, which Camera Raw's Highlights and Shadows adapt their
+/// ranges to: `[log2 of the mean luminance, median log2 luminance]`, both relative to grey and before Exposure,
+/// measured on a small render of the frame (so a zoomed window, a preview and an export agree).
+pub(crate) fn frame_tone_stats(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> [f32; 2] {
+    let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    white_balance(&mut img, info, s);
+    tone_stats(&img.map(log_lum))
+}
+
+/// [`frame_tone_stats`] of a log-luminance plane.
+pub fn tone_stats(log_l: &Plane) -> [f32; 2] {
+    if log_l.data.is_empty() {
+        return crate::finish::TONE_STATS_TYPICAL;
+    }
+    let mean = log_l.data.iter().map(|&l| f64::from(l.clamp(-16.0, 8.0)).exp2()).sum::<f64>() / log_l.data.len() as f64;
+    // median from a histogram of 1/16-stop bins over −16..+8
+    let mut hist = [0u32; 384];
+    for &l in &log_l.data {
+        hist[(((l.clamp(-16.0, 7.99) + 16.0) * 16.0) as usize).min(383)] += 1;
+    }
+    let half = log_l.data.len() as u32 / 2;
+    let mut seen = 0u32;
+    let mut median = 0.0f32;
+    for (i, n) in hist.iter().enumerate() {
+        seen += n;
+        if seen > half {
+            median = (i as f32 + 0.5) / 16.0 - 16.0;
+            break;
+        }
+    }
+    [mean.max(1e-6).log2() as f32, median]
 }
 
 /// The whole output frame's neighbourhood for Lightroom's Highlights / Shadows on Apple ProRAW

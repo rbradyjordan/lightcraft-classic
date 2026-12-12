@@ -333,6 +333,8 @@ pub(crate) struct Prepared {
     /// Blurred chromaticity (`rgb / Y`) for local Moiré / Noise.
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
+    /// LightCraft Classic: the whole frame's brightness ([`local::frame_tone_stats`]) when Highlights / Shadows are used.
+    pub tone_stats: Option<[f32; 2]>,
     pub air: f32,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
@@ -529,6 +531,8 @@ pub struct Plan<'a> {
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
     pub fixed_air: Option<f32>,
+    /// LightCraft Classic: the whole frame's brightness ([`local::frame_tone_stats`]) when Highlights / Shadows are used.
+    pub tone_stats: Option<[f32; 2]>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
     /// the result is cut to.
@@ -549,6 +553,8 @@ pub struct Plan<'a> {
 
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
 const AIRLIGHT_PROXY_EDGE: usize = 384;
+/// Long edge of the small render the frame's brightness is measured on ([`local::frame_tone_stats`]).
+const TONE_STATS_PROXY_EDGE: usize = 256;
 /// Long edge of the small render a windowed render on Apple ProRAW reads Lightroom's Highlights /
 /// Shadows neighbourhood from ([`local::frame_context`]).
 const CONTEXT_PROXY_EDGE: usize = 512;
@@ -581,6 +587,16 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let detail_scale = local::detail_scale(px_per_long, native_long);
     let lr_tone = proraw::active(s, info).is_some();
     let mut fixed_air = None;
+    // LightCraft Classic: Highlights / Shadows adapt to the whole frame's brightness, as Camera Raw's do
+    let tone_stats = (finish::hs_adaptive(s)
+        && (s.light.highlights != 0.0
+            || s.light.shadows != 0.0
+            || s.masks.iter().any(|m| m.adjust.highlights != 0.0 || m.adjust.shadows != 0.0)))
+    .then(|| {
+        let k = (TONE_STATS_PROXY_EDGE as f64 / full_w.max(full_h).max(1) as f64).min(1.0);
+        let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
+        local::frame_tone_stats(src, info, s, &frame, pw, ph)
+    });
     let mut frame_context = None;
     let mut keep = None;
     let full = (frame.clone(), full_w, full_h);
@@ -667,6 +683,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         noise_key,
         eyes,
         fixed_air,
+        tone_stats,
         keep,
         mattes: info.mattes.clone(),
         lens_subject,
@@ -707,6 +724,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                 h: t.h,
                 eyes: Vec::new(),
                 fixed_air: None,
+                tone_stats: None,
                 keep: None,
                 mattes: None,
                 lens_subject: None,

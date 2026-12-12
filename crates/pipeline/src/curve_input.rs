@@ -115,6 +115,7 @@ pub(crate) fn finish(
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        tone_stats: p.tone_stats,
         space: request.space,
         draft: request.quality == crate::Quality::Draft,
     });

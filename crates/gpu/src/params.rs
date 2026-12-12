@@ -31,6 +31,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
+    ("TONE_MEAN", 1),
+    ("TONE_MEDIAN", 1),
+    ("HS_ADAPTIVE", 1),
     ("HL", 1),
     ("SH", 1),
     ("CLAR", 1),
@@ -373,6 +376,9 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);
+    p.f("TONE_MEAN", fp.tone_stats[0]);
+    p.f("TONE_MEDIAN", fp.tone_stats[1]);
+    p.f("HS_ADAPTIVE", if fp.hs_adaptive { 1.0 } else { 0.0 });
     p.f("HL", fp.hl);
     p.f("SH", fp.sh);
     p.f("CLAR", fp.clar);

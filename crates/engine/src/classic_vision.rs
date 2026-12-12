@@ -6,7 +6,7 @@
 //! helper, and nothing is downloaded.
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::{Mask, MaskShape, SegMask};
+use lightcraft_develop::{DevelopSettings, Mask, MaskShape, SegMask};
 
 use crate::Session;
 
@@ -131,6 +131,88 @@ pub fn available() -> bool {
     cfg!(target_os = "macos") && helper().is_some()
 }
 
+/// How many photos of one paste / sync / preset get their Vision selections computed at once; the
+/// rest are computed when the photo is opened or exported ([`Session::vision_settle`]).
+pub const RETARGET_NOW: usize = 12;
+
+fn vision_text(shape: &MaskShape) -> bool {
+    matches!(shape, MaskShape::Prompt { text, .. } if VisionKind::parse(text).is_some())
+}
+
+/// Whether `m` holds a Vision selection (computed or not).
+pub fn is_vision(m: &Mask) -> bool {
+    m.components.iter().any(|c| vision_text(&c.shape))
+}
+
+/// Whether `m` holds a Vision selection that is still to be computed.
+pub fn pending(m: &Mask) -> bool {
+    m.components.iter().any(|c| matches!(&c.shape, MaskShape::Prompt { seg: None, detail, .. } if detail.is_empty() && vision_text(&c.shape)))
+}
+
+impl Session {
+    /// `next` is about to replace `before` on photo `id` (a preset, a paste, a sync). A Vision
+    /// selection belongs to the photo it was made on, so the masks that arrive with one are computed
+    /// again for this photo, as Lightroom recomputes AI masks: at once with `now`, else left to
+    /// [`Session::vision_settle`]. An arriving mask named like one the photo already has computed is
+    /// not added a second time; an uncomputed older one gives way to it.
+    pub fn vision_retarget(&mut self, id: PhotoId, before: &DevelopSettings, mut next: DevelopSettings, now: bool) -> DevelopSettings {
+        if !available() || !next.masks.iter().any(is_vision) {
+            return next;
+        }
+        let arriving: Vec<bool> = next.masks.iter().map(|m| is_vision(m) && !before.masks.contains(m)).collect();
+        if !arriving.iter().any(|a| *a) && !next.masks.iter().any(pending) {
+            return next;
+        }
+        let mut keep = vec![true; next.masks.len()];
+        for i in 0..next.masks.len() {
+            if !arriving[i] {
+                continue;
+            }
+            for j in 0..next.masks.len() {
+                if arriving[j] || !keep[j] || !is_vision(&next.masks[j]) || next.masks[j].name != next.masks[i].name {
+                    continue;
+                }
+                if pending(&next.masks[j]) {
+                    keep[j] = false;
+                } else {
+                    keep[i] = false;
+                }
+            }
+        }
+        for (i, m) in next.masks.iter_mut().enumerate() {
+            if arriving[i] && keep[i] {
+                for c in &mut m.components {
+                    if vision_text(&c.shape)
+                        && let MaskShape::Prompt { seg, detail, .. } = &mut c.shape
+                    {
+                        *seg = None;
+                        detail.clear();
+                    }
+                }
+            }
+        }
+        let mut k = keep.into_iter();
+        next.masks.retain(|_| k.next().unwrap_or(true));
+        if now {
+            self.vision_resolve(id, &mut next.masks);
+        }
+        next
+    }
+
+    /// Computes the Vision selections photo `id` still waits for (it got them from a large paste, sync
+    /// or preset) and saves them as one step. Returns whether anything changed.
+    pub fn vision_settle(&mut self, id: PhotoId) -> bool {
+        if !available() {
+            return false;
+        }
+        let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(pending)) else { return false };
+        let mut d = (*d).clone();
+        self.vision_resolve(id, &mut d.masks);
+        let Some(op) = self.develop_op(id, d, "Update AI Masks") else { return false };
+        self.commit("Update AI Masks", op).is_ok()
+    }
+}
+
 impl Session {
     /// The Vision selection `kind` of photo `id`: `Ok(None)` when nothing was found.
     pub fn vision_seg(&mut self, id: PhotoId, kind: VisionKind) -> Result<Option<SegMask>, String> {
@@ -222,5 +304,28 @@ impl Session {
             }
         }
         filled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightcraft_develop::{MaskComponent, MaskOp};
+
+    fn mask(name: &str, shape: MaskShape) -> Mask {
+        Mask { id: 1, name: name.into(), components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
+    }
+
+    #[test]
+    fn a_vision_selection_without_its_pixels_is_pending() {
+        let prompt = |text: &str, seg: Option<SegMask>| MaskShape::Prompt { text: text.into(), seg, detail: vec![], edge: 0.0 };
+        let seg = SegMask::from_logits(2, &[1.0, -1.0, 1.0, -1.0]);
+        let waiting = mask("Whiten Teeth", prompt(FacePart::Teeth.text(), None));
+        let done = mask("Whiten Teeth", prompt(FacePart::Teeth.text(), Some(seg)));
+        let other = mask("Dog", prompt("a dog", None));
+        assert!(is_vision(&waiting) && pending(&waiting));
+        assert!(is_vision(&done) && !pending(&done));
+        assert!(!is_vision(&other) && !pending(&other), "a described object is SAM 3's, not Vision's");
+        assert!(!is_vision(&mask("Sky", MaskShape::Sky)));
     }
 }

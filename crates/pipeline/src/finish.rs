@@ -313,6 +313,12 @@ pub struct FinishParams {
     pub air_pre: f32,
     pub gain: f32,
     pub ev: f32,
+    /// LightCraft Classic: the frame's `[log2 mean luminance, median log2 luminance]` after Exposure, which the
+    /// Highlights / Shadows ranges follow ([`crate::local::frame_tone_stats`]).
+    pub tone_stats: [f32; 2],
+    /// LightCraft Classic: Highlights / Shadows as Camera Raw's ([`HS_ADAPT`]), from process V13; older processes
+    /// keep the response their photos were edited with.
+    pub hs_adaptive: bool,
     /// Film grain: the model of the photo's process ([`GrainModel`]).
     pub grain: Option<GrainModel>,
     /// Output px → normalized oriented coordinates.
@@ -336,6 +342,8 @@ pub struct FinishParamsInput<'a> {
     pub image_size: (usize, usize),
     pub px_per_long: f64,
     pub air_pre: f32,
+    /// The frame's brightness before Exposure ([`crate::local::frame_tone_stats`]); `None`: a typical photo's.
+    pub tone_stats: Option<[f32; 2]>,
     pub space: OutputSpace,
     /// A draft render (a drag, [`crate::Quality::Draft`]): see [`GrainModel::new`].
     pub draft: bool,
@@ -344,7 +352,7 @@ pub struct FinishParamsInput<'a> {
 impl FinishParams {
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
-        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, space, draft } = input;
+        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, tone_stats, space, draft } = input;
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
             ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
@@ -387,7 +395,8 @@ impl FinishParams {
             out_trc: space.trc(),
             proof: None,
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
-            sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
+            // LightCraft Classic: Camera Raw's Shadows is close to linear in the amount (`HS_ADAPT` is fitted so)
+            sh: if proraw.is_some() { 0.0 } else { (s.light.shadows / 100.0) as f32 },
             proraw,
             lr_hs,
             clar,
@@ -406,6 +415,8 @@ impl FinishParams {
             air_pre,
             gain,
             ev,
+            tone_stats: tone_stats.unwrap_or(TONE_STATS_TYPICAL).map(|v| v + ev),
+            hs_adaptive: hs_adaptive(s),
             grain,
             out_to_norm,
             ow: frame.ow,
@@ -540,6 +551,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        tone_stats: p.tone_stats,
         space,
         draft,
     });
@@ -574,6 +586,7 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        tone_stats: p.tone_stats,
         space,
         draft,
     });
@@ -928,16 +941,30 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
-/// LightCraft Classic: the Highlights / Shadows response fitted to Camera Raw renders of four Canon R5 II raws
-/// (`hl−100/−60/+50`, `sh+100/+30/−50`; mean absolute effect error 7.6 → 4.9 and 6.9 → 5.8 codes). Highlights reach
-/// well down into the midtones, as Lightroom's do; Shadows lift the deepest tones more. `finish.wgsl` has the same.
-/// [hl from, hl to, hl −, hl +, sh from, sh to, sh +, sh −, sh power]
-const HS_FIT: [f32; 9] = [-7.11, 8.56, 0.669, 0.695, -7.76, 3.65, 3.686, 2.758, 1.864];
+/// LightCraft Classic: the Highlights / Shadows response, fitted to Camera Raw renders of 31 Canon raws (±100 and
+/// smaller amounts of each). Camera Raw's ranges follow the photo: Shadows reach up to a pivot a fixed distance below
+/// the frame's mean luminance, Highlights down to one above its median, so a night frame's highlights and a bright
+/// frame's shadows are both wide. Each weight is `gain · logistic((base − pivot) / width) ^ power` in stops per 100;
+/// rows: Shadows +, Shadows −, Highlights −, Highlights +; columns: gain, width, power, pivot offset.
+/// `finish.wgsl` has the same numbers.
+const HS_ADAPT: [[f32; 4]; 4] =
+    [[2.736, 1.174, 1.276, -2.51], [2.153, 1.117, 1.369, -1.97], [3.745, 0.85, 0.651, 3.907], [1.435, 0.612, 0.372, 3.279]];
 
-/// Negative Shadows: [from, to, gain, power] of its own weight (it reaches further into the midtones).
-const SH_NEG_FIT: [f32; 4] = [-7.76, 3.65, 2.758, 1.864];
-fn sh_neg() -> &'static [f32; 4] {
-    &SH_NEG_FIT
+/// `[log2 mean luminance, median log2 luminance]` of a typical photo: what the Highlights / Shadows ranges follow
+/// when the frame's own were not measured.
+pub const TONE_STATS_TYPICAL: [f32; 2] = [-1.0, -2.4];
+
+/// Whether `s` takes the Camera Raw response ([`HS_ADAPT`]): process V13 and later.
+pub fn hs_adaptive(s: &DevelopSettings) -> bool {
+    s.process.process() >= lightcraft_develop::Process::V13
+}
+
+/// Weight of one [`HS_ADAPT`] row at `base` for a frame statistic `stat`; `rising` for Highlights.
+#[inline]
+fn hs_weight(k: &[f32; 4], stat: f32, base: f32, rising: bool) -> f32 {
+    let x = (base - (stat + k[3])) / k[1];
+    let x = if rising { -x } else { x };
+    k[0] * (1.0 / (1.0 + x.clamp(-30.0, 30.0).exp())).powf(k[2])
 }
 
 fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
@@ -945,12 +972,15 @@ fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
-        let k = HS_FIT;
-        let n = sh_neg();
-        let shadow_weight = if shadows >= 0.0 { (1.0 - smooth(k[4], k[5], base)).powf(k[8]) * k[6] } else { (1.0 - smooth(n[0], n[1], base)).powf(n[3]) * n[2] };
-        let highlight_weight = smooth(k[0], k[1], base);
-        delta += shadows * shadow_weight
-            + highlights * (if highlights >= 0.0 { k[3] } else { k[2] }) * highlight_weight;
+        if fp.hs_adaptive {
+            let shadow_weight = hs_weight(&HS_ADAPT[if shadows >= 0.0 { 0 } else { 1 }], fp.tone_stats[0], base, false);
+            let highlight_weight = hs_weight(&HS_ADAPT[if highlights < 0.0 { 2 } else { 3 }], fp.tone_stats[1], base, true);
+            delta += shadows * shadow_weight + highlights * highlight_weight;
+        } else {
+            let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
+            let highlight_weight = smooth(-1.0, 2.8, base);
+            delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt() + highlights * 1.7 * highlight_weight;
+        }
     }
     if l_wh != 0.0 {
         delta += l_wh * 0.8 * smooth(0.5, 3.0, l1);
@@ -1169,7 +1199,8 @@ mod tests {
             r.image.data.iter().take(24).map(|px| px[1] as f32).sum::<f32>() / 24.0
         };
         let (base, v10, v13) = (mean(Process::V13, 0.0), mean(Process::V10, 80.0), mean(Process::V13, 80.0));
-        assert!(v13 > base && v13 < v10, "Shadows still lifts the darks, less than V10: none {base}, V10 {v10}, V13 {v13}");
+        // LightCraft Classic: from V13 Shadows is Camera Raw's, linear in the amount and stronger than V10's
+        assert!(v13 > base && v10 > base, "Shadows lifts the darks: none {base}, V10 {v10}, V13 {v13}");
         assert_eq!(mean(Process::V10, 0.0), base, "without Shadows V13 renders as V10");
     }
 
@@ -1187,6 +1218,7 @@ mod tests {
                 image_size: (64, 8),
                 px_per_long: 64.0,
                 air_pre: 0.0,
+                tone_stats: None,
                 space: OutputSpace::Srgb,
                 draft: false,
             });
@@ -1194,7 +1226,8 @@ mod tests {
         };
         for (highlights, shadows) in [(0.0, 52.0), (-100.0, 100.0), (-48.0, 0.0)] {
             let linear = ((highlights / 100.0) as f32, (shadows / 100.0) as f32);
-            assert_eq!(params(Process::V13, highlights, shadows), (linear.0, tone_slider(shadows, SHADOWS_EASE, Process::V13)));
+            // LightCraft Classic: V13's Shadows amount is linear too (Camera Raw's response is fitted so)
+            assert_eq!(params(Process::V13, highlights, shadows), linear);
             for p in before_v13() {
                 assert_eq!(params(p, highlights, shadows), linear, "{p:?} {highlights}/{shadows}");
             }
@@ -1367,5 +1400,45 @@ mod tests {
         assert_eq!(count_254, 32);
         assert_eq!(count_255, 32);
         assert_eq!(sum_hl, 32 * 254 + 32 * 255);
+    }
+}
+
+#[cfg(test)]
+mod tests_classic_adaptive {
+    use super::*;
+
+    /// LightCraft Classic: Camera Raw's Shadows reach higher in a bright frame, its Highlights lower in a dark one.
+    #[test]
+    fn shadows_and_highlights_ranges_follow_the_frame() {
+        for row in 0..2 {
+            let k = &HS_ADAPT[row];
+            assert!(hs_weight(k, 1.0, -2.0, false) > 4.0 * hs_weight(k, -3.5, -2.0, false), "row {row}: a shadow of a bright frame only");
+        }
+        for row in 2..4 {
+            let k = &HS_ADAPT[row];
+            assert!(hs_weight(k, -5.0, -1.0, true) > 2.0 * hs_weight(k, -0.5, -1.0, true), "row {row}: a highlight of a dark frame only");
+        }
+        // monotone in the tone, within the gain, and finite at the extremes
+        for (row, k) in HS_ADAPT.iter().enumerate() {
+            let rising = row >= 2;
+            let mut last = hs_weight(k, -1.0, -40.0, rising);
+            for step in -159..=160 {
+                let w = hs_weight(k, -1.0, step as f32 * 0.25, rising);
+                assert!(w.is_finite() && (0.0..=k[0] + 1e-4).contains(&w), "row {row} at {step}: {w}");
+                assert!(if rising { w >= last - 1e-6 } else { w <= last + 1e-6 }, "row {row} at {step}: {last} -> {w}");
+                last = w;
+            }
+        }
+    }
+
+    #[test]
+    fn frame_statistics_are_the_mean_and_the_median() {
+        use lightcraft_raster::Plane;
+        let data: Vec<f32> = (0..400).map(|i| if i < 100 { -6.0 } else if i < 300 { -2.0 } else { 2.0 }).collect();
+        let [mean, median] = crate::local::tone_stats(&Plane { width: 20, height: 20, data });
+        let want = ((0.25 * (-6.0f64).exp2() + 0.5 * (-2.0f64).exp2() + 0.25 * 2.0f64.exp2()).log2()) as f32;
+        assert!((mean - want).abs() < 1e-3, "{mean} vs {want}");
+        assert!((median + 2.0).abs() < 0.07, "{median}");
+        assert_eq!(crate::local::tone_stats(&Plane { width: 0, height: 0, data: vec![] }), TONE_STATS_TYPICAL);
     }
 }

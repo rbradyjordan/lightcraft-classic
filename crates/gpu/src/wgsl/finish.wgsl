@@ -805,10 +805,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hh = pf(F_HL) + lt[4];
     let ss = pf(F_SH) + lt[5];
     if (hh != 0.0 || ss != 0.0) {
-        // LightCraft Classic: fitted to Camera Raw (`HS_FIT` in pipeline/src/finish.rs)
-        let ws = 1.0 - sstep(-7.76, 3.65, base);
-        let wh = sstep(-7.11, 8.56, base);
-        delta += ss * select(2.758, 3.686, ss >= 0.0) * pow(ws, 1.864) + hh * select(0.669, 0.695, hh >= 0.0) * wh;
+        if (pf(F_HS_ADAPTIVE) != 0.0) {
+            // LightCraft Classic: fitted to Camera Raw, ranges following the frame (`HS_ADAPT` in pipeline/src/finish.rs)
+            let ks = select(vec4<f32>(2.153, 1.117, 1.369, -1.97), vec4<f32>(2.736, 1.174, 1.276, -2.51), ss >= 0.0);
+            let kh = select(vec4<f32>(1.435, 0.612, 0.372, 3.279), vec4<f32>(3.745, 0.85, 0.651, 3.907), hh < 0.0);
+            let xs = clamp((base - (pf(F_TONE_MEAN) + ks.w)) / ks.y, -30.0, 30.0);
+            let xh = clamp(-(base - (pf(F_TONE_MEDIAN) + kh.w)) / kh.y, -30.0, 30.0);
+            delta += ss * ks.x * pow(1.0 / (1.0 + exp(xs)), ks.z) + hh * kh.x * pow(1.0 / (1.0 + exp(xh)), kh.z);
+        } else {
+            let ws = 1.0 - sstep(-4.8, 0.3, base);
+            let wh = sstep(-1.0, 2.8, base);
+            delta += ss * 1.7 * ws * sqrt(ws) + hh * 1.7 * wh;
+        }
     }
     if (lt[6] != 0.0) {
         delta += lt[6] * 0.8 * sstep(0.5, 3.0, l1);

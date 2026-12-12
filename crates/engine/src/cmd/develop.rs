@@ -1313,10 +1313,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
+                let each: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
+                let ops = each
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, (id, d))| {
+                        let next = lightcraft_develop::apply_partial(&d, &partial, 1.0);
+                        let next = s.vision_retarget(id, &d, next, i < crate::classic_vision::RETARGET_NOW);
+                        s.develop_op(id, next, "Paste from Previous")
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1343,10 +1348,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
+                let each: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
+                let ops = each
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, (id, d))| {
+                        let next = lightcraft_develop::apply_partial(&d, &clip, 1.0);
+                        let next = s.vision_retarget(id, &d, next, i < crate::classic_vision::RETARGET_NOW);
+                        s.develop_op(id, next, "Paste Settings")
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1369,14 +1379,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
-                let ops = s
-                    .selection
-                    .ids
-                    .clone()
+                let each: Vec<_> = s.selection.ids.clone().into_iter().filter(|x| *x != id).filter_map(|x| s.develop_of(x).map(|d| (x, d))).collect();
+                let ops = each
                     .into_iter()
-                    .filter(|x| *x != id)
-                    .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
-                    .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
+                    .enumerate()
+                    .filter_map(|(i, (x, dd))| {
+                        let next = lightcraft_develop::apply_partial(&dd, &partial, 1.0);
+                        let next = s.vision_retarget(x, &dd, next, i < crate::classic_vision::RETARGET_NOW);
+                        s.develop_op(x, next, "Sync Settings")
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1488,25 +1499,18 @@ pub fn specs() -> Vec<CommandSpec> {
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
             let with: Vec<_> = ids.iter().filter(|id| s.develop_of(**id).is_some()).copied().collect();
+            let mut n = 0usize;
             let ops = with
                 .into_iter()
                 .filter_map(|id| {
                     // the same composition, white balance preparation and final scale as previews and import
                     // (`Session::preset_applied`, issues #2159 and #2910)
-                    let mut next = s.preset_applied(id, &preset, amount)?;
-                    // LightCraft Classic: an adaptive preset's Subject / People / Background masks are
-                    // computed for this photo; one the photo already has (applied before) is not added again
-                    let had: Vec<String> = s.develop_of(id).map(|d| d.masks.iter().map(|m| m.name.clone()).collect()).unwrap_or_default();
-                    let pending = |m: &lightcraft_develop::Mask| {
-                        m.components.iter().any(|c| {
-                            matches!(&c.shape, lightcraft_develop::MaskShape::Prompt { text, seg: None, .. }
-                                if crate::classic_vision::VisionKind::parse(text).is_some())
-                        })
-                    };
-                    if next.masks.iter().any(pending) {
-                        next.masks.retain(|m| !(pending(m) && had.contains(&m.name)));
-                        s.vision_resolve(id, &mut next.masks);
-                    }
+                    let next = s.preset_applied(id, &preset, amount)?;
+                    // LightCraft Classic: an adaptive preset's Subject / People / face-part masks are computed for
+                    // each photo (the first ones now, the rest when the photo is opened or exported)
+                    let before = s.develop_of(id).unwrap_or_default();
+                    n += 1;
+                    let next = s.vision_retarget(id, &before, next, n <= crate::classic_vision::RETARGET_NOW);
                     s.develop_op(id, next, &format!("Preset: {}", preset.name))
                 })
                 .collect::<Vec<_>>();

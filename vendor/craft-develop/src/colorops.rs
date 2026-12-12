@@ -226,7 +226,8 @@ impl ColorOps {
     pub fn new(s: &DevelopSettings) -> ColorOps {
         let bands = s.mixer.bands();
         // LightCraft Classic: a raw's base colour is brought towards Adobe Color's with fixed band offsets
-        let raw = s.wb.scale == craft_develop_model::WbScale::Kelvin && !is_bw(s);
+        // (from process V18, as the base tone of `curve_stage`: photos on older processes keep their colour)
+        let raw = s.wb.scale == craft_develop_model::WbScale::Kelvin && !is_bw(s) && s.process.0 >= 18;
         let base = if raw { *base_mix() } else { [0.0; 24] };
         let g = &s.grading;
         ColorOps {
@@ -455,7 +456,8 @@ mod tests {
         let cb = lab_to_lch(oklab_from_2020(ops.apply(blue, 0.0, 0.0)))[1];
         let cr0 = lab_to_lch(oklab_from_2020(red))[1];
         let cr = lab_to_lch(oklab_from_2020(ops.apply(red, 0.0, 0.0)))[1];
-        assert!(cb < 0.02, "{cb}");
+        // (LightCraft Classic: −100 leaves the trace of colour Camera Raw's does)
+        assert!(cb < 0.035, "{cb}");
         assert!((cr - cr0).abs() < 0.01);
     }
 
