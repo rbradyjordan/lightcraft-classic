@@ -23,6 +23,8 @@ pub enum VisionKind {
     Background,
     /// A part of every face found (Vision face landmarks).
     Part(FacePart),
+    /// Sky or a Landscape class, from the scene model ([`crate::classic_scene`]).
+    Scene(crate::classic_scene::SceneKind),
 }
 
 /// The People parts Vision's face landmarks give.
@@ -93,7 +95,19 @@ impl VisionKind {
             "faceskin" | "skin" => Some(VisionKind::Part(FacePart::FaceSkin)),
             "sclera" => Some(VisionKind::Part(FacePart::Sclera)),
             "iris" => Some(VisionKind::Part(FacePart::Iris)),
-            other => FacePart::ALL.into_iter().find(|p| p.text() == other).map(VisionKind::Part),
+            other => FacePart::ALL
+                .into_iter()
+                .find(|p| p.text() == other)
+                .map(VisionKind::Part)
+                .or_else(|| crate::classic_scene::SceneKind::parse(other).map(VisionKind::Scene)),
+        }
+    }
+
+    /// Whether this kind can be computed here: Vision's need the helper, the scene's the scene model.
+    pub fn ready(self) -> bool {
+        match self {
+            VisionKind::Scene(_) => crate::classic_scene::scene_installed(),
+            _ => cfg!(target_os = "macos") && helper().is_some(),
         }
     }
 
@@ -104,6 +118,7 @@ impl VisionKind {
             VisionKind::People => "people",
             VisionKind::Background => "background",
             VisionKind::Part(p) => p.text(),
+            VisionKind::Scene(k) => k.text(),
         }
     }
 
@@ -113,6 +128,7 @@ impl VisionKind {
             VisionKind::People => "People",
             VisionKind::Background => "Background",
             VisionKind::Part(p) => p.label(),
+            VisionKind::Scene(k) => k.label(),
         }
     }
 }
@@ -126,9 +142,39 @@ pub fn helper() -> Option<std::path::PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Whether Vision selections are available here.
+/// Whether AI selections of some kind are available here (Vision's helper, or the scene model).
 pub fn available() -> bool {
-    cfg!(target_os = "macos") && helper().is_some()
+    (cfg!(target_os = "macos") && helper().is_some()) || crate::classic_scene::scene_installed()
+}
+
+/// With the scene model installed, a plain Sky or Landscape shape (an adaptive preset's, an imported Lightroom
+/// mask's) becomes a scene selection still to be computed. Returns whether anything changed.
+pub fn upgrade_scene(masks: &mut [Mask]) -> bool {
+    if !crate::classic_scene::scene_installed() {
+        return false;
+    }
+    let mut changed = false;
+    for c in masks.iter_mut().flat_map(|m| m.components.iter_mut()) {
+        let kind = match &c.shape {
+            MaskShape::Sky => Some(crate::classic_scene::SceneKind::Sky),
+            MaskShape::Landscape { class } => crate::classic_scene::SceneKind::parse(class),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            c.shape = MaskShape::Prompt { text: k.text().into(), seg: None, detail: vec![], edge: 0.0 };
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether `m` has a plain Sky or Landscape shape [`upgrade_scene`] would take over.
+fn plain_scene(m: &Mask) -> bool {
+    m.components.iter().any(|c| match &c.shape {
+        MaskShape::Sky => true,
+        MaskShape::Landscape { class } => crate::classic_scene::SceneKind::parse(class).is_some(),
+        _ => false,
+    })
 }
 
 /// How many photos of one paste / sync / preset get their Vision selections computed at once; the
@@ -156,7 +202,11 @@ impl Session {
     /// [`Session::vision_settle`]. An arriving mask named like one the photo already has computed is
     /// not added a second time; an uncomputed older one gives way to it.
     pub fn vision_retarget(&mut self, id: PhotoId, before: &DevelopSettings, mut next: DevelopSettings, now: bool) -> DevelopSettings {
-        if !available() || !next.masks.iter().any(is_vision) {
+        if !available() {
+            return next;
+        }
+        upgrade_scene(&mut next.masks);
+        if !next.masks.iter().any(is_vision) {
             return next;
         }
         let arriving: Vec<bool> = next.masks.iter().map(|m| is_vision(m) && !before.masks.contains(m)).collect();
@@ -205,8 +255,10 @@ impl Session {
         if !available() {
             return false;
         }
-        let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(pending)) else { return false };
+        let scene = crate::classic_scene::scene_installed();
+        let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(|m| pending(m) || (scene && plain_scene(m)))) else { return false };
         let mut d = (*d).clone();
+        upgrade_scene(&mut d.masks);
         self.vision_resolve(id, &mut d.masks);
         let Some(op) = self.develop_op(id, d, "Update AI Masks") else { return false };
         self.commit("Update AI Masks", op).is_ok()
@@ -229,6 +281,37 @@ pub(crate) fn note_failure(e: &str) {
 /// One run of the helper over `rgb`: the coverage (`SIDE` x `SIDE`), `None` when Vision found nothing. The helper is
 /// killed when it takes longer than [`HELPER_TIMEOUT`], so a stuck request can't hold the app.
 fn run_helper(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, height: usize, id: PhotoId, attempt: usize) -> Result<Option<Vec<u8>>, String> {
+    run_helper_with(helper, mode, rgb, width, height, id, attempt, None)
+}
+
+/// The depth map of `rgb` from the Core ML model at `model`: `SIDE × SIDE` bytes, 255 nearest.
+pub(crate) fn run_depth(model: &std::path::Path, rgb: &[u8], width: usize, height: usize, id: PhotoId) -> Result<Vec<u8>, String> {
+    let helper = helper().ok_or("the depth map needs the lcc-vision helper next to the app (macOS only)")?;
+    let mut last = String::new();
+    for attempt in 0..2 {
+        match run_helper_with(&helper, "depth", rgb, width, height, id, attempt, Some(model)) {
+            Ok(Some(c)) => return Ok(c),
+            Ok(None) => last = "the depth model gave no map".into(),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Grid the helper answers on.
+pub(crate) const HELPER_SIDE: usize = SIDE;
+
+#[allow(clippy::too_many_arguments)]
+fn run_helper_with(
+    helper: &std::path::Path,
+    mode: &str,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    id: PhotoId,
+    attempt: usize,
+    depth_model: Option<&std::path::Path>,
+) -> Result<Option<Vec<u8>>, String> {
     static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir();
@@ -239,7 +322,11 @@ fn run_helper(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, he
         let _ = std::fs::remove_file(&dst);
     };
     std::fs::write(&src, rgb).map_err(|e| format!("couldn't write the photo for Select Subject: {e}"))?;
-    let child = std::process::Command::new(helper)
+    let mut command = std::process::Command::new(helper);
+    if let Some(m) = depth_model {
+        command.env("LCC_DEPTH_MODEL", m);
+    }
+    let child = command
         .arg(mode)
         .arg(&src)
         .arg(width.to_string())
@@ -292,6 +379,9 @@ fn run_helper(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, he
 impl Session {
     /// The Vision selection `kind` of photo `id`: `Ok(None)` when nothing was found.
     pub fn vision_seg(&mut self, id: PhotoId, kind: VisionKind) -> Result<Option<SegMask>, String> {
+        if let VisionKind::Scene(k) = kind {
+            return Ok(self.scene_segs(id, &[k])?.pop().flatten());
+        }
         let helper = helper().ok_or("Select Subject needs the lcc-vision helper next to the app (macOS only)")?;
         let (_, d) = self.segment_key(id).ok_or("no such photo")?;
         let job = self.preview_job(id, INPUT_EDGE, INPUT_EDGE, false, &d).ok_or("no such photo")?;
@@ -303,7 +393,7 @@ impl Session {
         let mode = match kind {
             VisionKind::People => "person",
             VisionKind::Part(p) => p.mode(),
-            VisionKind::Subject | VisionKind::Background => "subject",
+            VisionKind::Subject | VisionKind::Background | VisionKind::Scene(_) => "subject",
         };
         // Vision now and then fails a first request (its model is still loading, the machine is busy): a failed
         // run is tried once more before the error is the answer. "Nothing found" is an answer, not a failure.
@@ -334,7 +424,7 @@ impl Session {
         match kind {
             VisionKind::Subject | VisionKind::Background => lightcraft_segment::mask::despeckle(&mut logits, SIDE, &[], 12),
             VisionKind::People => lightcraft_segment::mask::despeckle(&mut logits, SIDE, &[], 60),
-            VisionKind::Part(_) => {}
+            VisionKind::Part(_) | VisionKind::Scene(_) => {}
         }
         logits.iter_mut().for_each(|v| *v *= sign);
         Ok(Some(SegMask::from_logits(SIDE, &logits)))
@@ -361,7 +451,7 @@ impl Session {
                 if seg.is_some() {
                     continue;
                 }
-                let Some(kind) = VisionKind::parse(text) else { continue };
+                let Some(kind) = VisionKind::parse(text).filter(|k| k.ready()) else { continue };
                 let found = match cache.iter().find(|(k, _)| *k == kind) {
                     Some((_, s)) => s.clone(),
                     None => {
@@ -393,6 +483,29 @@ impl Session {
             }
         }
         filled
+    }
+}
+
+impl Session {
+    /// Gives photo `id` its depth map when its Lens Blur renders and has none yet (the depth model installed).
+    /// Saved as one step. Returns whether anything changed.
+    pub fn depth_settle(&mut self, id: PhotoId) -> bool {
+        let wants = self.develop_of(id).is_some_and(|d| d.lens_blur.depth.is_none() && lightcraft_pipeline::lens_blur::renders(&d));
+        if !wants || !crate::classic_scene::depth_installed() {
+            return false;
+        }
+        let depth = match self.depth_map(id) {
+            Ok(d) => d,
+            Err(e) => {
+                note_failure(&e);
+                return false;
+            }
+        };
+        let Some(d) = self.develop_of(id) else { return false };
+        let mut d = (*d).clone();
+        d.lens_blur.depth = Some(depth);
+        let Some(op) = self.develop_op(id, d, "Lens Blur Depth") else { return false };
+        self.commit("Lens Blur Depth", op).is_ok()
     }
 }
 

@@ -440,6 +440,7 @@ fn new_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, label: &st
         k => {
             let params = match k.strip_prefix("part:") {
                 Some(part) => json!({"kind": "part", "part": part, "name": label}),
+                None if k.starts_with("land:") => json!({"kind": "landscape", "class": &k[5..], "name": label}),
                 None if matches!(k, "people" | "subject" | "background" | "sky") => json!({"kind": k, "name": label}),
                 None => json!({"kind": k}),
             };
@@ -464,6 +465,18 @@ fn classic_kinds() -> Vec<(&'static str, &'static str, &'static str)> {
     }
     v.extend([("brush", "Brush", "(K)"), ("linear", "Linear Gradient", "(M)"), ("radial", "Radial Gradient", "(Shift + M)"), ("---", "", "")]);
     v.extend([("colorRange", "Color Range", "(Shift + J)"), ("luminanceRange", "Luminance Range", "(Shift + Q)")]);
+    // Lightroom's Landscape masks, with the scene model installed
+    if lightcraft_engine::classic_scene::scene_installed() {
+        v.push(("---", "", ""));
+        v.extend([
+            ("land:mountains", "Mountains", ""),
+            ("land:architecture", "Architecture", ""),
+            ("land:vegetation", "Vegetation", ""),
+            ("land:water", "Water", ""),
+            ("land:natural ground", "Natural Ground", ""),
+            ("land:artificial ground", "Artificial Ground", ""),
+        ]);
+    }
     if vision {
         v.push(("---", "", ""));
         v.extend([
@@ -482,6 +495,7 @@ fn classic_kinds() -> Vec<(&'static str, &'static str, &'static str)> {
 fn kind_icon(kind: &str) -> Icon {
     match kind {
         "sky" => Icon::Sky,
+        k if k.starts_with("land:") => Icon::Sky,
         "brush" => Icon::Brush,
         "linear" => Icon::Linear,
         "radial" => Icon::Radial,

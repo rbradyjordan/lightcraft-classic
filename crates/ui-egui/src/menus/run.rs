@@ -1705,6 +1705,13 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             });
             Ok(Value::Null)
         }
+        "app.connector" => {
+            // LightCraft Classic's Connector Home ({still?}: with its lines already in)
+            let still = p.get("still").and_then(Value::as_bool) == Some(true);
+            let home = crate::classic::setup::HOME;
+            app.ui.classic_setup = Some(if still { crate::classic::setup::Setup::still(home) } else { crate::classic::setup::Setup::at(home) });
+            Ok(json!({"open": true}))
+        }
         "app.setup" => {
             // {page?, still?, close?}: LightCraft Classic's setup, from its first page or `page`
             if p.get("close").and_then(Value::as_bool) == Some(true) {

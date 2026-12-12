@@ -1573,6 +1573,10 @@ pub struct LensBlur {
     /// the shape's preset, in the middle of the crop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<FocusArea>,
+    /// LightCraft Classic: the photo's depth map ([`SegMask::from_depth`], made on this computer when Lens Blur is
+    /// switched on): with one, the blur grows with the distance in depth from what is in focus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<crate::SegMask>,
 }
 
 /// A fixed focus shape on the photo: an upright ellipse.
@@ -1680,6 +1684,7 @@ impl Default for LensBlur {
             transition: Self::DEFAULT_TRANSITION,
             shape: FocusShape::Auto,
             area: None,
+            depth: None,
         }
     }
 }

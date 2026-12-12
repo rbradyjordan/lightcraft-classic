@@ -48,6 +48,14 @@ impl LightcraftApp {
         // closes or is dismissed. Choosing it here is only dueing it: the version is recorded
         // when the dialog is actually presented (`dialogs::show`), so a host that runs `logic`
         // and quits before a visible frame does not burn the tour.
+        // LightCraft Classic: with the Claude connector on, the editing-style summary is refreshed once a day
+        {
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !DONE.load(std::sync::atomic::Ordering::Relaxed) && classic::layout::on(self) && lightcraft_engine::classic_agents::allowed() {
+                DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.session.classic_style_refresh();
+            }
+        }
         if self.ui.dialog.is_none()
             && self.library_problem.as_ref().is_none_or(|p| p.dismissed)
             && let Some(dialog) = startup::open_at_startup(self.ui.seen_version.as_deref(), self.headless_host)

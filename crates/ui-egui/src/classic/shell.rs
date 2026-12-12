@@ -1029,6 +1029,7 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
                 let presets_open = header(app, ui, t, c, "presets", "Presets", true);
                 presets_buttons(app, ui, Rect::from_min_size(presets_top, vec2(ui.available_width(), HEADER_H)));
                 if presets_open {
+                    ml_presets(app, ui, t, c);
                     // Presets has the rest of the rail: Snapshots and History live in their own window (the clock
                     // on this header opens it)
                     let h = (ui.available_height() - 6.0).max(120.0);
@@ -1049,6 +1050,85 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
     match module {
         Module::Develop => foot_buttons(app, ui, t, c, ("Copy…", "dialog.copySettings"), ("Paste", "develop.paste")),
         _ => foot_buttons(app, ui, t, c, ("Import…", "file.addPhotos"), ("Export…", "dialog.export")),
+    }
+}
+
+/// Machine Learning Presets: what the library's own edits suggest for the photo in front (`classic_suggest`), each
+/// in a ring whose colours say where it comes from: blue to magenta from photos like this one, teal to blue the
+/// owner's usual, amber to pink what they do lately, grey a general starting point. A click applies one; + keeps it
+/// as a preset.
+fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(u64, f64, serde_json::Value)>> = Mutex::new(None);
+    let Some(id) = app.session.active() else { return };
+    let now = ui.input(|i| i.time);
+    let found = {
+        let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*cache {
+            Some((pid, at, v)) if *pid == id.0 && now - at < 5.0 && now >= *at => v.clone(),
+            _ => {
+                let v = app.session.classic_suggest(id);
+                *cache = Some((id.0, now, v.clone()));
+                v
+            }
+        }
+    };
+    let list: Vec<serde_json::Value> = found["suggestions"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return;
+    }
+    let mut run: Option<(&str, String)> = None;
+    panel_box(ui, c, |ui| {
+        let w = ui.available_width();
+        let (head, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+        ui.painter().text(pos2(head.left() + 8.0, head.center().y), egui::Align2::LEFT_CENTER, "MACHINE LEARNING PRESETS", t.semibold(9.5), rgb(0x8E8E8E));
+        for s in &list {
+            let key = s["key"].as_str().unwrap_or_default().to_string();
+            let (a, b) = match s["kind"].as_str() {
+                Some("similar") => (0x3B82F6, 0xD946EF),
+                Some("usual") => (0x14B8A6, 0x3B82F6),
+                Some("lately") => (0xF59E0B, 0xEC4899),
+                _ => (0x8A8F98, 0x5B606A),
+            };
+            let (row, resp) = ui.allocate_exact_size(vec2(w, 27.0), Sense::click());
+            let ring = row.shrink2(vec2(6.0, 2.0));
+            register(ui, &format!("button:ml.{key}"), ring);
+            let p = ui.painter();
+            // the ring: a strip of colour from left to right, with the row's own fill over all but its edge
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(ring.left_top(), rgb(a));
+            mesh.colored_vertex(ring.right_top(), rgb(b));
+            mesh.colored_vertex(ring.right_bottom(), rgb(b));
+            mesh.colored_vertex(ring.left_bottom(), rgb(a));
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(egui::Shape::mesh(mesh));
+            let inner = ring.shrink(1.5);
+            p.rect_filled(inner, CornerRadius::ZERO, if resp.hovered() { rgb(0x4A4A4A) } else { c.box_fill });
+            let plus = Rect::from_min_size(pos2(inner.right() - 22.0, inner.top()), vec2(22.0, inner.height()));
+            let plus_resp = ui.interact(plus, ui.id().with(("ml-save", &key)), Sense::click());
+            register(ui, &format!("button:ml.save.{key}"), plus);
+            let name = s["name"].as_str().unwrap_or_default();
+            let g = p.layout(name.to_string(), t.font(11.5), rgb(0xE6E6E6), f32::INFINITY);
+            p.with_clip_rect(Rect::from_min_max(inner.min, pos2(plus.left() - 2.0, inner.bottom()))).galley(pos2(inner.left() + 7.0, inner.center().y - g.size().y / 2.0), g, rgb(0xE6E6E6));
+            p.text(plus.center(), egui::Align2::CENTER_CENTER, "+", t.font(13.0), if plus_resp.hovered() { rgb(0xFFFFFF) } else { rgb(0x9A9A9A) });
+            let why = s["why"].as_str().unwrap_or_default();
+            if plus_resp.on_hover_text("Keep as a preset in Machine Learning Presets").clicked() {
+                run = Some(("classic.suggest.save", key));
+            } else if resp.on_hover_text(why).clicked() {
+                run = Some(("classic.suggest.apply", key));
+            }
+        }
+        ui.add_space(3.0);
+    });
+    if let Some((cmd, key)) = run {
+        let ctx = ui.ctx().clone();
+        match app.run(cmd, serde_json::json!({"key": key})) {
+            Ok(v) if cmd == "classic.suggest.save" => app.toast(&ctx, format!("Saved “{}” to Machine Learning Presets", v["name"].as_str().unwrap_or_default())),
+            Ok(_) => {}
+            Err(e) => app.toast(&ctx, e),
+        }
+        *CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

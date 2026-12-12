@@ -206,8 +206,8 @@ impl Server {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": self.command_tools}, "resources": {"subscribe": false, "listChanged": false}},
-                    "serverInfo": {"name": "lightcraft", "title": "LightCraft", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe()),
+                    "serverInfo": {"name": "lightcraft", "title": "LightCraft Classic", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": format!("{INSTRUCTIONS} {} Backend: {}.", crate::classic::INSTRUCTIONS, self.backend.describe()),
                 }))
             }
             "ping" => Ok(json!({})),

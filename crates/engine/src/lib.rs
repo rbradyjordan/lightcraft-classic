@@ -74,6 +74,13 @@ pub mod originals;
 mod pdf;
 pub mod prep;
 pub mod classic_copy;
+pub mod classic_agents;
+pub mod classic_connect;
+pub mod classic_import;
+pub mod classic_models;
+pub mod classic_scene;
+pub mod classic_style;
+pub mod classic_suggest;
 pub mod classic_vision;
 pub mod preset_import;
 pub mod preset_luminar;
@@ -809,6 +816,13 @@ impl Session {
         // LightCraft Classic: Look profiles' own settings follow the preset and profile lists
         if self.depth == 0 {
             self.sync_look_params();
+        }
+        // LightCraft Classic: a photo whose Lens Blur was just switched on gets its depth map
+        if self.depth == 0
+            && r.is_ok()
+            && let Some(now) = self.active()
+        {
+            self.depth_settle(now);
         }
         // LightCraft Classic: the photo that just became active gets the AI masks it still waits for
         if self.depth == 0

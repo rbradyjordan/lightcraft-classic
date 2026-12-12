@@ -2,13 +2,16 @@
 // Background, the People parts (face skin, teeth, eyes, lips, eyebrows, hair) and the adaptive presets.
 //
 // usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>
-//   mode: subject | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair
+//   mode: subject | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | depth
+// depth: the photo's depth map (255 = nearest) from the Core ML model at $LCC_DEPTH_MODEL (Depth Anything V2's
+// .mlpackage; compiled once into a .mlmodelc beside it). It runs on this Mac: nothing is sent anywhere.
 // Reads width*height*3 bytes of sRGB, writes side*side bytes of coverage (255 = selected) over the
 // image stretched to a square. Exit 2: nothing found.
 import Foundation
 import Vision
 import CoreImage
 import CoreGraphics
+import CoreML
 
 func fail(_ s: String, _ code: Int32) -> Never { FileHandle.standardError.write((s + "\n").data(using: .utf8)!); exit(code) }
 let a = CommandLine.arguments
@@ -235,9 +238,55 @@ func faceFeature() throws -> [UInt8]? {
     return cov
 }
 
+/// The depth map of the photo, nearest = 255, from the Core ML model the environment names.
+func depthMap() throws -> [UInt8] {
+    guard let path = ProcessInfo.processInfo.environment["LCC_DEPTH_MODEL"], FileManager.default.fileExists(atPath: path) else {
+        fail("lcc-vision: the depth model isn't installed", 69)
+    }
+    let pack = URL(fileURLWithPath: path)
+    let built = pack.deletingPathExtension().appendingPathExtension("mlmodelc")
+    if !FileManager.default.fileExists(atPath: built.path) {
+        let tmp = try MLModel.compileModel(at: pack)
+        _ = try? FileManager.default.removeItem(at: built)
+        do { try FileManager.default.moveItem(at: tmp, to: built) } catch { try FileManager.default.copyItem(at: tmp, to: built) }
+    }
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .all
+    let model = try VNCoreMLModel(for: MLModel(contentsOf: built, configuration: cfg))
+    let r = VNCoreMLRequest(model: model)
+    r.imageCropAndScaleOption = .scaleFill
+    try handler.perform([r])
+    var img: CIImage? = nil
+    if let o = r.results?.first as? VNPixelBufferObservation {
+        img = CIImage(cvPixelBuffer: o.pixelBuffer)
+    } else if let o = r.results?.first as? VNCoreMLFeatureValueObservation, let arr = o.featureValue.multiArrayValue {
+        // [1, H, W] or [H, W] floats
+        let dims = arr.shape.map { $0.intValue }
+        let (dh, dw) = (dims[dims.count - 2], dims[dims.count - 1])
+        var v = [Float](repeating: 0, count: dw * dh)
+        for i in 0..<(dw * dh) { v[i] = arr[i].floatValue }
+        let (lo, hi) = (v.min() ?? 0, v.max() ?? 1)
+        let g = v.map { UInt8(max(0, min(255, ($0 - lo) / max(hi - lo, 1e-6) * 255))) }
+        if let p = CGDataProvider(data: Data(g) as CFData),
+           let c = CGImage(width: dw, height: dh, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: dw, space: CGColorSpaceCreateDeviceGray(),
+                           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: p, decode: nil, shouldInterpolate: true,
+                           intent: .defaultIntent) {
+            img = CIImage(cgImage: c)
+        }
+    }
+    guard let img else { fail("lcc-vision: the depth model gave no map", 70) }
+    // spread what the model gave over the whole 0..255 range
+    var d = bytes(img, side, side)
+    let (lo, hi) = (Int(d.min() ?? 0), Int(d.max() ?? 255))
+    if hi > lo { for i in 0..<d.count { d[i] = UInt8((Int(d[i]) - lo) * 255 / (hi - lo)) } }
+    return d
+}
+
 var out: [UInt8]
 do {
     switch mode {
+    case "depth":
+        out = try depthMap()
     case "person":
         guard let m = try personMask() else { exit(2) }
         out = bytes(m, side, side)

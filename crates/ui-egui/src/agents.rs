@@ -70,7 +70,8 @@ impl Agents {
     /// Whether the launcher's switch lets agents use LightCraft now.
     pub fn allowed(&self) -> bool {
         // LightCraft had no agent consent of its own before the switch.
-        self.switch.as_ref().is_some_and(|switch| switch.allows(false))
+        // LightCraft Classic: or its own switch (Help ▸ Setup Assistant…), since it is installed without the launcher
+        self.switch.as_ref().is_some_and(|switch| switch.allows(false)) || (self.link.is_some() && lightcraft_engine::classic_agents::allowed())
     }
 
     /// The agent settings of Settings › AI Agents.

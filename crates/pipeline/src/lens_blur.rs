@@ -198,7 +198,7 @@ fn focus_with(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&
             let shape = MaskShape::Radial { center: area.center, rx: area.rx, ry: area.ry, angle: 0.0, feather: SHAPE_FEATHER, invert: false };
             masks::shape_alpha(&shape, frame, w, h, img, &log_l, 0.0, mattes)
         }
-        (None, None) if let Some(est) = subject => est.sample(frame, w, h),
+        (None, None) if let Some(est) = subject.filter(|e| e.estimated) => est.sample(frame, w, h),
         (None, None) => {
             let mut a = masks::shape_alpha(&MaskShape::Subject, frame, w, h, img, &log_l, 0.0, mattes);
             // the saliency heuristic gives a flat centre about 0.5: in focus too (person mattes
@@ -236,6 +236,53 @@ const ESTIMATE_EDGE: usize = 384;
 pub struct SubjectEstimate {
     plane: Plane,
     frame: Frame,
+    /// Whether `plane` is the saliency estimate renders sample (false: only [`SubjectEstimate::focus_depth`] is used).
+    estimated: bool,
+    /// LightCraft Classic: the depths (0 far .. 1 near, farthest and nearest) of what is in focus, with a depth map
+    /// ([`lightcraft_develop::LensBlur::depth`]): the span the whole photo's focus covers, its outliers aside.
+    focus_depth: Option<(f32, f32)>,
+}
+
+/// The in-focus band around the focus depth, and the least and most depth difference (of the map's 0..1) over
+/// which the blur grows to full (Transition 0 and 100). The map is relative inverse depth, in which a lens's
+/// circle of confusion grows linearly.
+const DEPTH_BAND: f32 = 0.025;
+const DEPTH_SPAN: (f32, f32) = (0.05, 0.6);
+
+/// `depth` (`side × side` over the whole photo) at each pixel of a `w × h` output of `frame` (bilinear).
+fn sample_depth(depth: &[f32], side: usize, frame: &Frame, w: usize, h: usize) -> Vec<f32> {
+    let to_norm = frame.out_to_norm(w, h);
+    let at = |x: usize, y: usize| depth[y.min(side - 1) * side + x.min(side - 1)];
+    (0..w * h)
+        .map(|i| {
+            let n = to_norm.apply(lightcraft_geom::Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5));
+            let (fx, fy) = ((n.x * side as f64 - 0.5).clamp(0.0, (side - 1) as f64), (n.y * side as f64 - 0.5).clamp(0.0, (side - 1) as f64));
+            if !(fx.is_finite() && fy.is_finite()) {
+                return 0.0;
+            }
+            let (x0, y0) = (fx as usize, fy as usize);
+            let (tx, ty) = ((fx - x0 as f64) as f32, (fy - y0 as f64) as f32);
+            let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * tx;
+            let bot = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * tx;
+            top + (bot - top) * ty
+        })
+        .collect()
+}
+
+/// The photo's stored depth map, when it is usable.
+fn depth_of(s: &DevelopSettings) -> Option<(usize, Vec<f32>)> {
+    let d = s.lens_blur.depth.as_ref()?;
+    let side = d.side as usize;
+    let z = d.depth()?;
+    (side > 1 && z.len() == side * side).then_some((side, z))
+}
+
+/// How far out of focus each pixel is by its depth (0..1), for a focus over the depths `zf`.
+fn depth_coc(s: &DevelopSettings, frame: &Frame, w: usize, h: usize, zf: (f32, f32)) -> Option<Vec<f32>> {
+    let (side, z) = depth_of(s)?;
+    let t = if s.lens_blur.transition.is_finite() { (s.lens_blur.transition / 100.0).clamp(0.0, 1.0) as f32 } else { 0.5 };
+    let span = DEPTH_SPAN.0 + (DEPTH_SPAN.1 - DEPTH_SPAN.0) * t * t;
+    Some(sample_depth(&z, side, frame, w, h).into_iter().map(|d| (((zf.0 - d).max(d - zf.1).max(0.0) - DEPTH_BAND) / span).clamp(0.0, 1.0)).collect())
 }
 
 impl SubjectEstimate {
@@ -270,7 +317,12 @@ impl SubjectEstimate {
 /// subject estimate (switched on, no focus mask, no fixed shape) of a photo without a person
 /// matte; `None` otherwise (the focus then needs no whole-photo data).
 pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<SubjectEstimate> {
-    if !active(s) || focus_mask(s).is_some() || s.lens_blur.focus_area(s.crop_center()).is_some() || mattes.is_some_and(Mattes::selects_subject) {
+    if !active(s) {
+        return None;
+    }
+    let estimated = focus_mask(s).is_none() && s.lens_blur.focus_area(s.crop_center()).is_none() && !mattes.is_some_and(Mattes::selects_subject);
+    let depth = depth_of(s);
+    if !estimated && depth.is_none() {
         return None;
     }
     if src.width == 0 || src.height == 0 || src.data.len() != src.width.saturating_mul(src.height) {
@@ -282,11 +334,25 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
         return None;
     }
     let img = frame.sample(src, w, h);
-    let log_l = img.map(crate::local::log_lum);
-    let mut plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
-    // the saliency heuristic gives a flat centre about 0.5: in focus too
-    plane.data.iter_mut().for_each(|v| *v = smooth(0.25, 0.55, *v));
-    Some(SubjectEstimate { plane, frame })
+    let mut plane = Plane::new(0, 0);
+    if estimated {
+        let log_l = img.map(crate::local::log_lum);
+        plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
+        // the saliency heuristic gives a flat centre about 0.5: in focus too
+        plane.data.iter_mut().for_each(|v| *v = smooth(0.25, 0.55, *v));
+    }
+    let mut est = SubjectEstimate { plane, frame, estimated, focus_depth: None };
+    if let Some((side, z)) = depth {
+        // the depth of what is in focus: the median over the whole photo's focus
+        let focus = focus_with(&img, s, &est.frame, mattes, Some(&est));
+        let zs = sample_depth(&z, side, &est.frame, w, h);
+        let mut inside: Vec<f32> = focus.data.iter().zip(&zs).filter(|(f, _)| **f > 0.5).map(|(_, z)| *z).collect();
+        if inside.len() * 2000 > w * h {
+            inside.sort_by(f32::total_cmp);
+            est.focus_depth = Some((inside[inside.len() * 15 / 100], inside[(inside.len() * 85 / 100).min(inside.len() - 1)]));
+        }
+    }
+    (est.estimated || est.focus_depth.is_some()).then_some(est)
 }
 
 /// Where the photo's subject most likely is, for a photo whose camera recorded no focus point: the
@@ -338,7 +404,12 @@ pub fn apply_with(
         if focus.data.len() == img.data.len() {
             // the blur grows with the distance from what is in focus, as with depth
             let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, transition_px(s, px_per_long), px_per_long, origin));
-            let coc: Vec<f32> = focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect();
+            // with a depth map the blur grows with the distance in depth from the focus instead
+            let by_depth = subject.and_then(|e| e.focus_depth).and_then(|zf| depth_coc(s, frame, w, h, zf));
+            let coc: Vec<f32> = match by_depth {
+                Some(d) => focus.data.iter().zip(&d).map(|(f, d)| (1.0 - f) * d).collect(),
+                None => focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect(),
+            };
             blur(img, &coc, r, boost_of(s.lens_blur.boost), origin);
         }
     }

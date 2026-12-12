@@ -43,7 +43,7 @@ impl ToolResult {
         Self { is_error: true, ..Self::text(msg) }
     }
 
-    fn from(r: Result<Value, String>) -> Self {
+    pub(crate) fn from(r: Result<Value, String>) -> Self {
         match r {
             Ok(v) => Self::json(v),
             Err(e) => Self::error(e),
@@ -64,7 +64,7 @@ impl ToolResult {
     }
 }
 
-fn tool(name: &str, title: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+pub(crate) fn tool(name: &str, title: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "name": name,
         "title": title,
@@ -290,6 +290,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             &[],
         ),
     ];
+    v.extend(crate::classic::tools());
     if has_ui {
         v.extend([
             tool("ui_inspect", "Inspect UI", "UI state: view, open panel, window and image rects, active photo, selection, active mask, status.", json!({}), &[]),
@@ -483,6 +484,8 @@ fn annotations(name: &str, title: &str) -> Value {
             | "list_widgets"
             | "ui_inspect"
             | "ui_screenshot"
+            | "classic_status"
+            | "editing_style"
     );
     hints(title, read_only, read_only || matches!(name, "render_photo" | "screenshot"))
 }
@@ -631,12 +634,12 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
     (v, unlisted)
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     b.call("engine.execute", json!({"command": command, "params": params}))
 }
 
 /// Make `args.id` (if any) the active photo.
-fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
+pub(crate) fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
     if let Some(id) = args.get("id").and_then(Value::as_u64) {
         exec(b, "library.select", json!({"ids": [id], "active": id}))?;
     }
@@ -848,6 +851,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     if let Some(rest) = name.strip_prefix(COMMAND_TOOL_PREFIX) {
         // Command ids never contain `_`, so the mapping is reversible.
         return ToolResult::from(exec(b, &rest.replace('_', "."), args.clone()));
+    }
+    if let Some(r) = crate::classic::call(b, name, args) {
+        return r;
     }
     match name {
         #[cfg(not(target_arch = "wasm32"))]

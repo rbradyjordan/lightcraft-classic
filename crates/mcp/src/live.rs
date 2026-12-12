@@ -34,6 +34,8 @@ pub const LAUNCHER_APP_ID: &str = "lightcraft";
 pub const APP_NAME: &str = "LightCraft";
 /// The desktop app's file name beside the CLI (without `.exe`).
 const APP_EXE: &str = "lightcraft";
+/// LightCraft Classic's program beside the CLI in its bundle.
+const CLASSIC_EXE: &str = "LightCraft Classic";
 
 /// Makes the session a headless call works in (the CLI's files, `--demo`, `--library`).
 pub type OpenHeadlessFn = Box<dyn Fn() -> Result<Headless, String> + Send + Sync>;
@@ -42,13 +44,16 @@ pub type OpenHeadlessFn = Box<dyn Fn() -> Result<Headless, String> + Send + Sync
 /// Launcher's switch. LightCraft had no consent of its own before the switch, so without the flag
 /// agents get no window.
 pub fn agents_allowed_now() -> bool {
-    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), false)
+    // LightCraft Classic: or its own switch (Help ▸ Setup Assistant…), since it is installed without the launcher
+    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), false) || lightcraft_engine::classic_agents::allowed()
 }
 
 /// How to start the desktop app that ships with the CLI at `cli` (detached, with no standard
 /// streams: the CLI's carry the MCP protocol, and the app must outlive the MCP client).
 pub fn launcher(cli: &Path) -> Option<LaunchFn> {
-    agents::launcher(cli, APP_EXE)
+    // LightCraft Classic's bundle names its program differently
+    let classic = cli.parent().is_some_and(|d| d.join(CLASSIC_EXE).exists());
+    agents::launcher(cli, if classic { CLASSIC_EXE } else { APP_EXE })
 }
 
 /// The `agent_folders` tool's answer: Settings › AI Agents' folders in the settings folder `dir`,
@@ -261,7 +266,11 @@ impl Backend for Live {
     }
 
     fn describe(&self) -> String {
-        "the open LightCraft window while it accepts agents, otherwise headless".into()
+        if lightcraft_engine::classic_agents::classic_program() {
+            "the open LightCraft Classic window while its Claude connector switch is on (Help ▸ Setup Assistant…), otherwise the same library without a window".into()
+        } else {
+            "the open LightCraft window while it accepts agents, otherwise headless".into()
+        }
     }
 
     fn set_progress(&mut self, hook: Option<ProgressHook>) {

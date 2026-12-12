@@ -46,6 +46,17 @@ impl SegMask {
         SegMask { side: side as u32, data: base64_encode(&z), rect: None, grid: None }
     }
 
+    /// LightCraft Classic: a depth map (`side × side` over the whole image, 0 far .. 1 near) stored like a selection.
+    pub fn from_depth(side: usize, depth: &[f32]) -> SegMask {
+        let logits: Vec<f32> = depth.iter().map(|d| (d.clamp(0.0, 1.0) * 2.0 - 1.0) * 127.0 / SCALE).collect();
+        SegMask::from_logits(side, &logits)
+    }
+
+    /// The depth map [`SegMask::from_depth`] stored (0 far .. 1 near), or `None` when damaged.
+    pub fn depth(&self) -> Option<Vec<f32>> {
+        Some(self.logits()?.iter().map(|l| ((l * SCALE / 127.0) + 1.0) / 2.0).collect())
+    }
+
     /// From `side × side` logits over the part `rect` of the image.
     pub fn from_logits_in(side: usize, logits: &[f32], rect: [f64; 4]) -> SegMask {
         SegMask { rect: Some(rect), ..SegMask::from_logits(side, logits) }

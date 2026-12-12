@@ -404,7 +404,10 @@ fn mcp(args: &[String]) -> Result<(), String> {
     }
     // A session with files or a library of its own works without a window, as --headless does.
     let headless = headless || !files.is_empty() || demo || library.is_some();
-    let live = connect.is_none() && !headless && lightcraft_mcp::live::mcp_flag();
+    // LightCraft Classic: its own switch lets the open window in, and without a window the session is the app's library
+    let classic = lightcraft_engine::classic_agents::classic_program();
+    let classic_library = if classic && files.is_empty() && !demo && library.is_none() { lightcraft_engine::classic_agents::library() } else { None };
+    let live = connect.is_none() && !headless && (lightcraft_mcp::live::mcp_flag() || (classic && lightcraft_engine::classic_agents::allowed()));
     // the open window is found through the settings folder; without one, work without a window as before
     let live_dir = if live { lightcraft_engine::config::config_dir() } else { None };
     if live && live_dir.is_none() {
@@ -432,7 +435,14 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
         (None, Some(dir)) => {
             use lightcraft_mcp::live;
-            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            let closed_library = classic_library.clone();
+            let mut config = live::LiveConfig::new(
+                dir,
+                Box::new(move || match &closed_library {
+                    Some(lib) => open_classic_library(lib),
+                    None => Ok(Headless::default()),
+                }),
+            );
             config.when_closed = when_closed;
             config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
             Box::new(live::Live::new(config))
@@ -447,7 +457,10 @@ fn mcp(args: &[String]) -> Result<(), String> {
                     h
                 }
                 None if demo => Headless::demo(),
-                None => Headless::default(),
+                None => match &classic_library {
+                    Some(lib) => open_classic_library(lib)?,
+                    None => Headless::default(),
+                },
             };
             if !files.is_empty() {
                 let paths = expand_paths(&files);
@@ -460,6 +473,24 @@ fn mcp(args: &[String]) -> Result<(), String> {
     eprintln!("lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
     let mut server = Server::new(backend).with_command_tools(command_tools);
     server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
+}
+
+/// LightCraft Classic: the app's own library for a session without a window. While the app has it open the
+/// library is locked; the message says how to let the connector use the window instead.
+fn open_classic_library(dir: &std::path::Path) -> Result<Headless, String> {
+    let mut h = Headless::default();
+    let shown = dir.display().to_string();
+    match h.session.open_library(dir, false) {
+        Ok(r) => {
+            eprintln!("lightcraft-cli mcp: opened library {shown} ({r:?})");
+            library_warnings(&mut h.session, "lightcraft-cli mcp");
+            Ok(h)
+        }
+        Err(e) => Err(format!(
+            "{}\nLightCraft Classic has this library open. To work in its window, turn on Help ▸ Setup Assistant… ▸ Claude connector in LightCraft Classic and call the tool again; or quit LightCraft Classic to work on the library without a window.",
+            library_error(&shown, e)
+        )),
+    }
 }
 
 fn merge(args: &[String]) -> Result<(), String> {

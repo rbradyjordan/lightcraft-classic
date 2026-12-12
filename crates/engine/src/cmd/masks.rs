@@ -32,6 +32,15 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
             invert: bool_or(p, "invert", false),
         },
         "sky" => MaskShape::Sky,
+        // LightCraft Classic: the Landscape masks: {kind: "landscape", class: "mountains" | "architecture" | "vegetation" | "water" | "natural ground" | "artificial ground" | "sky"}
+        "landscape" => {
+            let class = str_param(p, "class").unwrap_or_default();
+            let Some(k) = crate::classic_scene::SceneKind::parse(&class) else { return Err(bad(c, format!("unknown landscape class `{class}`"))) };
+            if !crate::classic_scene::scene_installed() {
+                return Err(bad(c, "Landscape masks need the scene model (Help ▸ Setup Assistant… ▸ Intelligent features)"));
+            }
+            MaskShape::Prompt { text: k.text().into(), seg: seg_param(p), detail: vec![], edge: 0.0 }
+        }
         "subject" => MaskShape::Subject,
         "background" => MaskShape::Background,
         // LightCraft Classic: Select People (macOS Vision)
@@ -111,9 +120,11 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
         let kind = match shape {
             MaskShape::Subject => Some(VisionKind::Subject),
             MaskShape::Background => Some(VisionKind::Background),
+            MaskShape::Sky => Some(VisionKind::Scene(crate::classic_scene::SceneKind::Sky)),
             MaskShape::Prompt { text, seg: None, .. } => VisionKind::parse(text),
             _ => None,
-        };
+        }
+        .filter(|k| k.ready());
         if let Some(kind) = kind {
             match s.vision_shape(id, kind).map_err(ai_err)? {
                 Some(found) => {

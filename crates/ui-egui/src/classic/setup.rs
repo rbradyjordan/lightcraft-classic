@@ -1,7 +1,9 @@
 //! LightCraft Classic: the first-run setup. It fills the window over the shell with a slow colour field (the launch
-//! window's blues and magentas) and walks four pages whose lines fade in one after another: a welcome, the pieces
-//! that are fetched only when asked for (the lens database, the SAM 3 model), what to bring over from Lightroom
-//! Classic, and a way in. Nothing is downloaded without its button. Help ▸ Setup Assistant… shows it again.
+//! window's blues and magentas) and walks four pages whose lines fade in one after another: a welcome, the
+//! intelligent features (the models behind the AI masks and Lens Blur, fetched only when asked for, with what they
+//! take on disk and why), an import assistant that finds what Lightroom Classic and Camera Raw left on this
+//! computer (catalogs, presets, profiles, curves) and offers the lens database, and a way in. Nothing is downloaded
+//! or imported without its button. Help ▸ Setup Assistant… shows it again.
 
 use egui::{Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_engine::lensfun_download;
@@ -12,6 +14,8 @@ use crate::theme::Tokens;
 
 /// The pages, in order.
 pub const PAGES: usize = 4;
+/// The Connector Home: a page of its own, outside the walk (Help ▸ Connector Home…).
+pub const HOME: usize = 4;
 /// Seconds a page takes to fade away before the next one starts.
 const LEAVE: f64 = 0.28;
 
@@ -25,11 +29,17 @@ pub struct Setup {
     leaving: Option<(usize, f64)>,
     /// Why a download couldn't start.
     error: Option<String>,
+    /// What the import assistant found on this computer (looked for once, off the UI thread).
+    found: Option<std::sync::Arc<std::sync::Mutex<Option<Found>>>>,
+    /// What the last import said.
+    said: Option<String>,
+    /// The app's and the models' bytes on disk, and when they were measured.
+    sizes: Option<(u64, u64, f64)>,
 }
 
 impl Setup {
     pub fn at(page: usize) -> Self {
-        Setup { page: page.min(PAGES - 1), ..Default::default() }
+        Setup { page: page.min(HOME), ..Default::default() }
     }
 
     /// `page` with its lines already in (a picture of it).
@@ -38,14 +48,21 @@ impl Setup {
     }
 }
 
+use lightcraft_engine::classic_import::{Found, look};
+
 /// What a click on a page asks for (run once the page is drawn).
 enum Act {
     Go(usize),
     Close,
     Lens,
-    Sam,
-    SamCancel,
-    Licence,
+    Pack(&'static str),
+    PackCancel(&'static str),
+    AllPacks,
+    Catalog(std::path::PathBuf),
+    Presets,
+    Connector(bool),
+    Connect(lightcraft_engine::classic_connect::Client),
+    CopySetup,
     Run(&'static str),
 }
 
@@ -232,6 +249,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     let age = (now - st.since.unwrap_or(since)) as f32;
     // a dialog a page opened (a file chooser's answer, the import window) is used above this; the page waits
     let live = st.leaving.is_none() && app.ui.dialog.is_none();
+    if !app.session.segmenter.installed() && lightcraft_engine::classic_models::pack("objects").is_some_and(|p| p.installed()) {
+        app.session.segmenter.dir = lightcraft_engine::config::default_sam3_dir();
+    }
     let mut act = None;
     egui::Area::new(egui::Id::unique("classic-setup")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
@@ -250,10 +270,137 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 }
             }
             1 => {
-                l.y = (r.center().y - 230.0).max(r.top() + 70.0);
-                l.text("STEP 1 OF 2", t.semibold(11.0), 0.70, 12.0);
-                l.text("Optional pieces", t.font(32.0), 1.0, 10.0);
-                l.text("Everything works without these. Each is fetched only when you press its button, and Settings has them later.", t.font(14.0), 0.80, 24.0);
+                use lightcraft_engine::classic_models::{self as models, PACKS, State};
+                l.y = (r.center().y - 318.0).max(r.top() + 46.0);
+                l.text("STEP 1 OF 2", t.semibold(11.0), 0.70, 10.0);
+                l.text("Intelligent features", t.font(30.0), 1.0, 8.0);
+                l.text(
+                    "The models behind one-click masks and Lens Blur live on this Mac and run on this Mac. No photo, mask or edit is ever uploaded, and they work with no internet. Select Subject, People and Background already use what macOS has; these three add the rest.",
+                    t.font(13.0),
+                    0.80,
+                    16.0,
+                );
+                let mut missing = 0u64;
+                let mut any_running = false;
+                for pack in &PACKS {
+                    let st = models::state(pack.id);
+                    let installed = pack.installed() || (pack.id == "objects" && app.session.segmenter.installed());
+                    let running = matches!(st, State::Running { .. });
+                    any_running |= running;
+                    if !installed {
+                        missing += pack.bytes();
+                    }
+                    let (state, button, progress) = match &st {
+                        State::Running { done, total } => (None, Some("Cancel"), Some(if *total > 0 { *done as f32 / *total as f32 } else { 0.0 })),
+                        _ if installed => (Some("Installed  ✓"), None, None),
+                        State::Failed(_) => (None, Some("Try Again"), None),
+                        State::Idle => (None, Some("Download"), None),
+                    };
+                    let about = format!("{} {}, {}.", pack.gives, megabytes(pack.bytes()), pack.terms);
+                    if l.card(pack.id, pack.title, &about, state, button, progress) {
+                        act = Some(if running { Act::PackCancel(pack.id) } else { Act::Pack(pack.id) });
+                    }
+                    if let State::Failed(e) = &st {
+                        l.text(e, t.font(11.5), 0.85, 6.0);
+                    }
+                }
+                if let Some(e) = st.error.as_deref() {
+                    l.text(e, t.font(12.0), 0.85, 6.0);
+                }
+                // what it costs on disk, and why it may be worth it
+                let (app_b, models_b) = match st.sizes {
+                    Some((a, m, at)) if now - at < 2.0 => (a, m),
+                    _ => {
+                        let a = st.sizes.map_or_else(models::app_bytes, |s| s.0);
+                        let m = lightcraft_engine::config::config_dir().map_or(0, |d| models::folder_bytes(&d.join("models")));
+                        st.sizes = Some((a, m, now));
+                        (a, m)
+                    }
+                };
+                let all: u64 = PACKS.iter().map(|p| p.bytes()).sum();
+                l.space(2.0);
+                l.text(
+                    &format!(
+                        "On disk now: the app {}, models {}. All three models come to {}, about what {} raw photos take.",
+                        megabytes(app_b),
+                        megabytes(models_b),
+                        megabytes(all),
+                        (all / 30_000_000).max(1)
+                    ),
+                    t.semibold(12.5),
+                    0.92,
+                    6.0,
+                );
+                l.text(
+                    "Why it may be worth it: a sky, a person or a building is selected in one click instead of minutes of brushing, Lens Blur falls off with real distance like a fast lens, and there is no subscription, no upload and no waiting on a server.",
+                    t.font(12.5),
+                    0.74,
+                    14.0,
+                );
+                let mut pills: Vec<(&str, &str, bool)> = vec![("back", "Back", false)];
+                let get_all = format!("Download All  ·  {}", megabytes(missing));
+                if missing > 0 && !any_running {
+                    pills.push(("all", &get_all, false));
+                }
+                pills.push(("next", "Continue", true));
+                match l.pills(&pills).map(|i| pills[i].0) {
+                    Some("back") => act = Some(Act::Go(0)),
+                    Some("all") => act = Some(Act::AllPacks),
+                    Some("next") => act = Some(Act::Go(2)),
+                    _ => {}
+                }
+                l.space(10.0);
+                l.text("Downloads carry on in the background while you continue, and Settings has them later.", t.font(12.0), 0.60, 0.0);
+            }
+            2 => {
+                l.y = (r.center().y - 370.0).max(r.top() + 30.0);
+                l.text("STEP 2 OF 2", t.semibold(11.0), 0.70, 10.0);
+                l.text("Bring your work", t.font(30.0), 1.0, 8.0);
+                l.text("This Mac was searched for what Lightroom Classic and Camera Raw keep. Everything is only read: your catalogs and Adobe's folders are never changed.", t.font(13.0), 0.80, 16.0);
+                let slot = st.found.get_or_insert_with(|| {
+                    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let to = slot.clone();
+                    let _ = std::thread::Builder::new().name("classic-setup-look".into()).spawn(move || {
+                        let f = look();
+                        *to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f);
+                    });
+                    slot
+                });
+                let found = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                match &found {
+                    None => {
+                        l.card("looking", "Looking…", "Searching Pictures, Documents, the Desktop and Adobe's folders.", Some(""), None, None);
+                    }
+                    Some(f) => {
+                        // catalogs: the three most recently found, each opens the import window
+                        if f.catalogs.is_empty() {
+                            if l.card("catalog", "Lightroom catalog", "None was found in Pictures, Documents or on the Desktop. Choose one wherever it is.", None, Some("Choose…"), None) {
+                                act = Some(Act::Run("file.importLightroom"));
+                            }
+                        }
+                        for (i, c) in f.catalogs.iter().take(2).enumerate() {
+                            let name = c.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            let about = format!("{}\nPhotos, folders, collections, ratings, keywords and Develop settings.", c.parent().map(|p| p.display().to_string()).unwrap_or_default());
+                            if l.card(&format!("catalog{i}"), &name, &about, None, Some("Import…"), None) {
+                                act = Some(Act::Catalog(c.clone()));
+                            }
+                        }
+                        let about = if f.preset_files == 0 {
+                            "No Lightroom or Camera Raw presets were found. Choose .xmp, .lrtemplate, .dcp or .cube files or a folder of them.".to_string()
+                        } else {
+                            format!(
+                                "{} preset and profile files in {} of Adobe's folders: your Develop presets, imported packs, and camera and creative profiles{}.",
+                                f.preset_files,
+                                f.preset_dirs.len(),
+                                if f.lens_profiles > 0 { " (Adobe's own .lcp lens profiles aren't read; the lens database below covers lenses)" } else { "" }
+                            )
+                        };
+                        let label = if f.preset_files == 0 { "Choose…" } else { "Import All" };
+                        if l.card("presets", "Presets and profiles", &about, st.said.as_deref().filter(|_| f.preset_files > 0), st.said.is_none().then_some(label).or(Some(label).filter(|_| f.preset_files == 0)), None) {
+                            act = Some(if f.preset_files == 0 { Act::Run("file.importPresets") } else { Act::Presets });
+                        }
+                    }
+                }
                 // the lens database
                 let lens_dir = lensfun_download::default_dir();
                 let lens_in = lens_dir.as_ref().is_some_and(|d| lensfun_download::installed(d));
@@ -269,62 +416,85 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 if l.card("lens", "Lens profiles", &about, state, button, progress) {
                     act = Some(Act::Lens);
                 }
-                // SAM 3
-                use lightcraft_engine::segment::{LICENSE_NAME, MODEL_BYTES};
-                let seg = &app.session.segmenter;
-                let d = seg.download_status();
-                let can = lightcraft_engine::segment::Segmenter::AVAILABLE && seg.dir.is_some() && !seg.mirrors().is_empty();
-                let (state, button, progress) = if seg.installed() {
-                    (Some("Installed  ✓"), None, None)
-                } else if d.running {
-                    (None, Some("Cancel"), Some(if d.total > 0 { d.done as f32 / d.total as f32 } else { 0.0 }))
-                } else if !can {
-                    (Some("Not in this build"), None, None)
-                } else if d.cancelled || d.done > 0 {
-                    (None, Some("Resume"), None)
-                } else {
-                    (None, Some("Download"), None)
-                };
-                let about = format!(
-                    "Select Subject, Sky, Object and Describe masks use SAM 3, Meta's segmentation model. A one-time download of about {}. It comes under Meta's terms ({LICENSE_NAME}); downloading it means accepting them.",
-                    megabytes(MODEL_BYTES)
-                );
-                let running = d.running;
-                if l.card("sam", "AI masks", &about, state, button, progress) {
-                    act = Some(if running { Act::SamCancel } else { Act::Sam });
-                }
-                if let Some(e) = st.error.as_deref().or(d.error.as_deref()).filter(|_| !running) {
-                    l.text(e, t.font(12.0), 0.85, 6.0);
-                }
-                l.space(10.0);
-                match l.pills(&[("licence", "Read the SAM License", false), ("back", "Back", false), ("next", "Continue", true)]) {
-                    Some(0) => act = Some(Act::Licence),
-                    Some(1) => act = Some(Act::Go(0)),
-                    Some(2) => act = Some(Act::Go(2)),
-                    _ => {}
-                }
-                l.space(14.0);
-                l.text("Downloads carry on in the background while you continue.", t.font(12.0), 0.60, 0.0);
-            }
-            2 => {
-                l.y = (r.center().y - 230.0).max(r.top() + 70.0);
-                l.text("STEP 2 OF 2", t.semibold(11.0), 0.70, 12.0);
-                l.text("Bring your work", t.font(32.0), 1.0, 10.0);
-                l.text("Coming from Lightroom Classic? Your catalog is only read, never changed.", t.font(14.0), 0.80, 24.0);
-                if l.card("catalog", "Lightroom catalog", "Photos, folders, collections, ratings, keywords and Develop settings from a .lrcat.", None, Some("Import…"), None) {
-                    act = Some(Act::Run("file.importLightroom"));
-                }
-                if l.card("presets", "Presets and profiles", "Your .xmp and .lrtemplate presets, and camera or creative profiles (.dcp, .xmp, .cube).", None, Some("Import…"), None) {
-                    act = Some(Act::Run("file.importPresets"));
-                }
                 if l.card("photos", "Photos", "Add a folder or a card of raw files, JPEGs or TIFFs where they are, or copy them in.", None, Some("Import…"), None) {
                     act = Some(Act::Run("file.addPhotos"));
                 }
-                l.space(10.0);
+                let on = lightcraft_engine::classic_agents::saved();
+                let about = if on {
+                    "Claude can see and edit this library through the LightCraft Classic connector, in this window while it is open. It learns your editing style from a summary kept on this Mac."
+                } else {
+                    "Let Claude (the LightCraft Classic connector) work in this window: make masks, edit, export, and learn your editing style from a summary kept on this Mac. Off until you turn it on."
+                };
+                let _ = on;
+                if l.card("connector", "Claude connector", about, None, Some("Open…"), None) {
+                    act = Some(Act::Go(HOME));
+                }
+                if let Some(e) = st.error.as_deref() {
+                    l.text(e, t.font(12.0), 0.85, 6.0);
+                }
+                l.space(8.0);
                 match l.pills(&[("back", "Back", false), ("next", "Continue", true)]) {
                     Some(0) => act = Some(Act::Go(1)),
                     Some(1) => act = Some(Act::Go(3)),
                     _ => {}
+                }
+            }
+            HOME => {
+                use lightcraft_engine::classic_connect::Client;
+                l.y = (r.center().y - 350.0).max(r.top() + 34.0);
+                l.text("CONNECTOR", t.semibold(11.0), 0.70, 10.0);
+                l.text("Connector Home", t.font(30.0), 1.0, 8.0);
+                l.text(
+                    "Let an assistant work in LightCraft Classic with you: make masks, edit in your style, cull, import and export. The connector runs on this Mac; an assistant sees a photo only when it asks this app for one.",
+                    t.font(13.0),
+                    0.80,
+                    16.0,
+                );
+                let on = lightcraft_engine::classic_agents::saved();
+                let about = if on {
+                    "On. A connected assistant works in this window while it is open, and on this library when it is closed."
+                } else {
+                    "Off. A connected assistant can't use this window. Connecting one below turns this on."
+                };
+                if l.card("switch", "Assistant access", about, None, Some(if on { "Turn Off" } else { "Turn On" }), None) {
+                    act = Some(Act::Connector(!on));
+                }
+                for client in Client::ALL {
+                    let id = if client == Client::ClaudeDesktop { "claude" } else { "claudeCode" };
+                    let (state, button) = match (client.present(), client.connected()) {
+                        (_, true) => (Some("Connected  ✓"), None),
+                        (true, false) => (None, Some("Connect")),
+                        (false, false) => (Some("Not installed"), None),
+                    };
+                    if l.card(id, client.title(), client.about(), state, button, None) {
+                        act = Some(Act::Connect(client));
+                    }
+                }
+                if l.card("other", "Another assistant", "Any app that speaks MCP (ChatGPT, Cursor, LM Studio, Gemini CLI and others): copy the setup and paste it into that app's MCP servers.", None, Some("Copy Setup"), None) {
+                    act = Some(Act::CopySetup);
+                }
+                // what an assistant is told about the owner's editing
+                let style = lightcraft_engine::classic_style::stored();
+                let knows = match &style {
+                    Some(v) if v["edited"].as_u64().unwrap_or(0) > 0 => {
+                        let top: Vec<String> = v["controls"].as_array().into_iter().flatten().take(4).filter_map(|c| c["control"].as_str().map(|s| s.rsplit('.').next().unwrap_or(s).replace('_', " "))).collect();
+                        format!(
+                            "Your editing style, as of {}: {} edited photos; you most often move {}. It is a summary of numbers kept on this Mac, refreshed daily while access is on.",
+                            v["date"].as_str().unwrap_or("today"),
+                            v["edited"],
+                            if top.is_empty() { "a few controls".to_string() } else { top.join(", ") }
+                        )
+                    }
+                    _ => "Your editing style is summed up once access is on and you have edited a few photos: which controls you move and by how much, kept as numbers on this Mac.".to_string(),
+                };
+                l.space(2.0);
+                l.text(&knows, t.font(12.5), 0.78, 8.0);
+                if let Some(e) = st.error.as_deref() {
+                    l.text(e, t.font(12.0), 0.90, 6.0);
+                }
+                l.space(6.0);
+                if l.pills(&[("done", "Done", true)]) == Some(0) {
+                    act = Some(Act::Close);
                 }
             }
             _ => {
@@ -342,7 +512,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         // where the walk is, and the way out
         let a = ease(age / 0.8);
         let dots_y = r.bottom() - 44.0;
-        for i in 0..PAGES {
+        for i in 0..if st.page < PAGES { PAGES } else { 0 } {
             let c = pos2(r.center().x + (i as f32 - (PAGES as f32 - 1.0) / 2.0) * 14.0, dots_y);
             ui.painter().circle_filled(c, if i == st.page { 3.0 } else { 2.0 }, white(a * if i == st.page { 0.95 } else { 0.40 }));
         }
@@ -368,12 +538,40 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         Some(Act::Go(to)) => st.leaving = Some((to, now)),
         Some(Act::Close) => keep = false,
         Some(Act::Lens) => st.error = crate::lens_db::download_default(app).err(),
-        Some(Act::Sam) => st.error = app.run("segment.model.download", json!({"acknowledged": true})).err(),
-        Some(Act::SamCancel) => {
-            app.session.segmenter.cancel_download();
+        Some(Act::Pack(id)) => st.error = lightcraft_engine::classic_models::start(id).err(),
+        Some(Act::PackCancel(id)) => lightcraft_engine::classic_models::cancel(id),
+        Some(Act::AllPacks) => {
+            st.error = None;
+            for pack in &lightcraft_engine::classic_models::PACKS {
+                let have = pack.installed() || (pack.id == "objects" && app.session.segmenter.installed());
+                if !have && let Err(e) = lightcraft_engine::classic_models::start(pack.id) {
+                    st.error = Some(e);
+                }
+            }
         }
-        Some(Act::Licence) => {
-            let _ = crate::links::open(app, lightcraft_engine::segment::LICENSE_URL);
+        Some(Act::Catalog(path)) => st.error = app.run("file.importLightroom", json!({"paths": [path.display().to_string()]})).err(),
+        Some(Act::Presets) => match app.run("classic.lightroom.importPresets", json!({})) {
+            Ok(v) => {
+                let n = |k: &str| v[k].as_u64().unwrap_or(0);
+                st.said = Some(match (n("profiles"), n("failedCount")) {
+                    (0, 0) => format!("{} imported  ✓", n("presets")),
+                    (p, 0) => format!("{} presets, {p} profiles  ✓", n("presets")),
+                    (_, f) => format!("{} imported, {f} not read", n("presets")),
+                });
+            }
+            Err(e) => st.error = Some(e),
+        },
+        Some(Act::Connector(on)) => st.error = lightcraft_engine::classic_agents::set(on).err(),
+        Some(Act::Connect(client)) => {
+            st.error = client.connect().err();
+            // connecting an assistant is asking for it to work: the window lets it in too
+            if st.error.is_none() && !lightcraft_engine::classic_agents::saved() {
+                st.error = lightcraft_engine::classic_agents::set(true).err();
+            }
+        }
+        Some(Act::CopySetup) => {
+            ctx.copy_text(lightcraft_engine::classic_connect::snippet());
+            app.toast(ctx, "Connector setup copied");
         }
         Some(Act::Run(id)) => {
             // the chooser or import window it opens is used over this page
