@@ -65,6 +65,8 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         _ => None,
     };
     let (size, feather) = ui.input(|i| i.events.iter().filter_map(ours).fold((0.0f32, 0.0f32), |a, b| (a.0 + b.0, a.1 + b.1)));
+    // LightCraft Classic: Lightroom's direction (scrolling down grows the brush)
+    let (size, feather) = if crate::classic::shell_on() { (-size, -feather) } else { (size, feather) };
     if size != 0.0 || feather != 0.0 {
         ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
         ui.data_mut(|d| d.insert_temp(id, true));

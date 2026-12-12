@@ -303,6 +303,14 @@ fn moved_shape(shape: &MaskShape, handle: u8, dn: Point, at: Point, map: &Canvas
                 }
                 MaskShape::Radial { center, rx: new_rx, ry: new_ry, angle, feather, invert }
             }
+            // (a new gradient being drawn out of its centre: both radii follow the pointer)
+            9 => {
+                let l = frame_long_norm(map);
+                let dx = (at.x - center.x) / l.0;
+                let dy = (at.y - center.y) / l.1;
+                let (s, co) = angle.to_radians().sin_cos();
+                MaskShape::Radial { center, rx: (dx * co + dy * s).abs().max(0.01), ry: (dx * (-s) + dy * co).abs().max(0.01), angle, feather, invert }
+            }
             5 => {
                 let l = frame_long_norm(map);
                 let dx = (at.x - center.x) / l.0;
@@ -984,7 +992,19 @@ fn grip_gestures(
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
         && press_in_clip(clip, Some(q))
     {
-        let grip = hit(q).map(|(m, c, h, _)| (m, c, h)).or_else(|| {
+        // LightCraft Classic: a gradient chosen in Create New Mask is drawn by this drag, as in Lightroom: a linear
+        // one runs from the press to the pointer, a radial one grows out of the press
+        let drawn = app.ui.pending_gradient.take().filter(|kind| *kind == app.ui.tool).and_then(|kind| {
+            let at = map.norm(q);
+            let params = if kind == "linear" {
+                json!({"kind": "linear", "start": [at.x, at.y], "end": [at.x, at.y + 0.002]})
+            } else {
+                json!({"kind": "radial", "center": [at.x, at.y], "rx": 0.01, "ry": 0.01})
+            };
+            app.run("mask.add", params).ok()?;
+            Some((app.session.active_mask?, 0usize, if kind == "linear" { 2u8 } else { 9u8 }))
+        });
+        let grip = drawn.or_else(|| hit(q).map(|(m, c, h, _)| (m, c, h))).or_else(|| {
             let m = d.masks.iter().find(|m| Some(m.id) == active)?;
             // Handles take precedence; otherwise grab the selected radial component under
             // the press, including components after the first in compound masks.

@@ -914,7 +914,12 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
         match module {
             Module::Develop => {
                 let id = app.session.active();
-                if header(app, ui, t, c, "presets", "Presets", true) {
+                // "Preset : name" and its Amount, in their own box over the Presets panel
+                panel_box(ui, c, |ui| crate::panels::presets::classic_amount(app, ui));
+                let presets_top = ui.cursor().min;
+                let presets_open = header(app, ui, t, c, "presets", "Presets", true);
+                presets_buttons(app, ui, Rect::from_min_size(presets_top, vec2(ui.available_width(), HEADER_H)));
+                if presets_open {
                     // the panel's height is the user's: drag the grip under it (kept between sessions)
                     let h_id = egui::Id::unique("classic-presets-height");
                     let room = (ui.available_height() - 2.0 * HEADER_H - 8.0).max(120.0);
@@ -993,6 +998,33 @@ fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, _c: &Chrome
             }
         }
     });
+}
+
+/// The − and + on the Presets header: delete the preset applied last (a user preset), and New Preset….
+fn presets_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, hr: Rect) {
+    let cy = hr.center().y;
+    for (k, key, tip) in [(0, "presetCreate", "New Preset…"), (1, "presetDelete", "Delete the selected preset")] {
+        let r = Rect::from_center_size(pos2(hr.right() - 16.0 - k as f32 * 24.0, cy), vec2(20.0, 20.0));
+        let resp = ui.interact(r, egui::Id::unique(("classic-presets-button", key)), Sense::click()).on_hover_text(crate::i18n::tr(tip));
+        register(ui, key, r);
+        let ink = if resp.hovered() { rgb(0xf0f0f0) } else { rgb(0xa8a8a8) };
+        let p = ui.painter();
+        p.line_segment([r.center() - vec2(5.5, 0.0), r.center() + vec2(5.5, 0.0)], Stroke::new(1.6, ink));
+        if k == 0 {
+            p.line_segment([r.center() - vec2(0.0, 5.5), r.center() + vec2(0.0, 5.5)], Stroke::new(1.6, ink));
+        }
+        if resp.clicked() {
+            if k == 0 {
+                if app.session.active().is_some() {
+                    app.ui.dialog = Some(crate::state::Dialog::create_preset());
+                }
+            } else if let Some(pid) = crate::panels::presets::marked(ui.ctx(), app)
+                && app.session.presets.iter().any(|p| p.id == pid && !p.builtin)
+            {
+                let _ = app.run("preset.delete", json!({"id": pid}));
+            }
+        }
+    }
 }
 
 /// Lightroom's zoom choices on the Navigator's header: FIT · FILL · 100%, the current one bright.
@@ -1215,9 +1247,18 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                 egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 0 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let active = app.ui.tool == "wbPicker";
-                        if icon_button(ui, "wbPicker", Icon::Picker, vec2(26.0, 24.0), active, true, crate::i18n::tr("White Balance Selector (W)"))
-                            .clicked()
-                        {
+                        // Lightroom's large dropper on its dark disc, when its picture is installed
+                        let clicked = if lrc::get(ui.ctx(), "wb_dropper").is_some() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 24.0), Sense::click());
+                            let resp = resp.on_hover_text(crate::i18n::tr("White Balance Selector (W)"));
+                            register(ui, "wbPicker", r);
+                            let lit = if active { Color32::from_gray(150) } else if resp.hovered() { Color32::WHITE } else { Color32::from_gray(225) };
+                            lrc::paint_tinted(&ui.painter().with_clip_rect(ui.clip_rect().expand2(vec2(0.0, 24.0))), "wb_dropper", r.center() + vec2(-5.0, 9.0), 1.0, lit);
+                            resp.clicked()
+                        } else {
+                            icon_button(ui, "wbPicker", Icon::Picker, vec2(26.0, 24.0), active, true, crate::i18n::tr("White Balance Selector (W)")).clicked()
+                        };
+                        if clicked {
                             if active {
                                 app.ui.tool.clear();
                             } else if let Err(e) = app.run("tool.wbPicker", json!({})) {

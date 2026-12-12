@@ -101,8 +101,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
         // under the Classic shell the panel's header names it; only the buttons remain
         let classic = crate::classic::compact_sliders(ui.ctx());
-        let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), if classic { 30.0 } else { 46.0 }), Sense::hover());
         if !classic {
+        let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+        {
             ui.painter().text(pos2(hr.left() + 24.0, hr.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr("Presets"), t.semibold(15.0), t.text);
         }
         let mut hdr = ui.new_child(
@@ -199,62 +200,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             });
         }
         divider(ui);
-        // amount slider (applies to the last applied preset)
-        let amt_id = egui::Id::unique("preset-amount");
-        let last: Option<AppliedPreset> = ui.data(|d| d.get_temp(amt_id));
-        let spec = ControlSpec {
-            id: "presetAmount",
-            label: "Amount",
-            section: Section::Profile,
-            min: 0.0,
-            max: 200.0,
-            default: 100.0,
-            step: 1.0,
-            decimals: 0,
-            track: Track::Plain,
-        };
-        if classic {
-            // Lightroom's box over the list: "Preset : <name>", then Amount (idle until a preset is applied)
-            let current = last.as_ref().filter(|last| last.is_current(&app.session));
-            let name = current.and_then(|last| app.session.presets.iter().find(|p| p.id == last.id).map(|p| p.name.clone()));
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            let y = r.center().y + 1.0;
-            let label = ui.painter().text(pos2(r.left() + 14.0, y), Align2::LEFT_CENTER, format!("{} :", crate::i18n::tr("Preset")), t.font(11.0), t.text_dim);
-            let room = r.right() - label.right() - 22.0;
-            let shown = name.unwrap_or_else(|| crate::i18n::tr("None").to_string());
-            ui.painter().with_clip_rect(Rect::from_min_max(pos2(label.right(), r.top()), pos2(label.right() + 8.0 + room, r.bottom())).intersect(ui.clip_rect())).text(
-                pos2(label.right() + 8.0, y),
-                Align2::LEFT_CENTER,
-                shown,
-                t.font(11.0),
-                t.text,
-            );
-            if current.is_none() {
-                slider(ui, &spec, 100.0, false, None);
-                divider(ui);
-            }
         }
-        if let Some(last) = last.clone().filter(|last| last.is_current(&app.session)) {
-            let out = slider(ui, &spec, last.amount, true, None);
-            if let Some(v) = out.value
-                && !measuring
-                && app.run("edit.undo", json!({})).is_ok()
-            {
-                // Only replace the most recent preset; never undo intervening edits.
-                if app.run("preset.apply", json!({"id": &last.id, "amount": v})).is_ok() {
-                    AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
-                    ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
-                } else {
-                    let _ = app.run("edit.redo", json!({}));
-                    ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
-                }
+        if !classic {
+            amount_box(app, ui, false);
+        } else {
+            // Lightroom's Filter Presets field over the list
+            let fid = egui::Id::unique("classic-preset-filter");
+            let mut text: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
+            let before = text.clone();
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 5, bottom: 5 }).show(ui, |ui| {
+                crate::text_field::TextField::singleline("presetFilter", &mut text).hint(crate::i18n::tr("Filter Presets")).width(f32::INFINITY).show(ui);
+            });
+            if text != before && !measuring {
+                ui.data_mut(|d| d.insert_temp(fid, text.clone()));
             }
             divider(ui);
-        } else if !measuring && last.is_some_and(|last| last.is_stale(&app.session)) {
-            // kept across a switch to another photo and back (the slider returns with it); gone once
-            // a later edit, undo or redo owns the step
-            ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
         }
+        let needle: String = if classic { ui.data(|d| d.get_temp::<String>(egui::Id::unique("classic-preset-filter"))).unwrap_or_default().trim().to_lowercase() } else { String::new() };
+        let amt_id = egui::Id::unique("preset-amount");
         let active = app.session.active();
         let marked = AppliedByPhoto::of(ui.ctx(), &app.session, active);
         let thumbs = app.ui.preset_thumbs && active.is_some();
@@ -265,6 +228,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // Only the rows in view are laid out, drawn and given thumbnails: a Lightroom collection
             // imported whole is 10 000+ presets, and building every row each frame took seconds.
             let visible = ui.clip_rect().expand(row_h);
+            let narrowed: Vec<Group>;
+            let groups: &[Group] = if needle.is_empty() {
+                &groups
+            } else {
+                narrowed = groups
+                    .iter()
+                    .filter_map(|g| {
+                        let items: Vec<usize> = g.items.iter().copied().filter(|&i| app.session.presets.get(i).is_some_and(|p| p.name.to_lowercase().contains(&needle))).collect();
+                        (!items.is_empty()).then(|| Group { name: g.name.clone(), builtin: g.builtin, user: g.user, favorites: g.favorites, items })
+                    })
+                    .collect();
+                &narrowed
+            };
             for grp in groups.iter() {
                 let (g, builtin, favorites) = (grp.name.clone(), grp.builtin, grp.favorites);
                 // the Favorites section opens and closes apart from a user group named "Favorites"
@@ -443,6 +419,79 @@ struct Group {
     favorites: bool,
     items: Vec<usize>,
 }
+
+/// "Preset : <name>" (under the Classic shell) and the Amount of the preset applied last.
+fn amount_box(app: &mut LightcraftApp, ui: &mut egui::Ui, classic: bool) {
+    let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    let t = Tokens::get(ui.ctx());
+        // amount slider (applies to the last applied preset)
+        let amt_id = egui::Id::unique("preset-amount");
+        let last: Option<AppliedPreset> = ui.data(|d| d.get_temp(amt_id));
+        let spec = ControlSpec {
+            id: "presetAmount",
+            label: "Amount",
+            section: Section::Profile,
+            min: 0.0,
+            max: 200.0,
+            default: 100.0,
+            step: 1.0,
+            decimals: 0,
+            track: Track::Plain,
+        };
+        if classic {
+            // Lightroom's box over the list: "Preset : <name>", then Amount (idle until a preset is applied)
+            let current = last.as_ref().filter(|last| last.is_current(&app.session));
+            let name = current.and_then(|last| app.session.presets.iter().find(|p| p.id == last.id).map(|p| p.name.clone()));
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            let y = r.center().y + 1.0;
+            let label = ui.painter().text(pos2(r.left() + 14.0, y), Align2::LEFT_CENTER, format!("{} :", crate::i18n::tr("Preset")), t.font(11.0), t.text_dim);
+            let room = r.right() - label.right() - 22.0;
+            let shown = name.unwrap_or_else(|| crate::i18n::tr("None").to_string());
+            ui.painter().with_clip_rect(Rect::from_min_max(pos2(label.right(), r.top()), pos2(label.right() + 8.0 + room, r.bottom())).intersect(ui.clip_rect())).text(
+                pos2(label.right() + 8.0, y),
+                Align2::LEFT_CENTER,
+                shown,
+                t.font(11.0),
+                t.text,
+            );
+            if current.is_none() {
+                slider(ui, &spec, 100.0, false, None);
+                divider(ui);
+            }
+        }
+        if let Some(last) = last.clone().filter(|last| last.is_current(&app.session)) {
+            let out = slider(ui, &spec, last.amount, true, None);
+            if let Some(v) = out.value
+                && !measuring
+                && app.run("edit.undo", json!({})).is_ok()
+            {
+                // Only replace the most recent preset; never undo intervening edits.
+                if app.run("preset.apply", json!({"id": &last.id, "amount": v})).is_ok() {
+                    AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
+                    ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
+                } else {
+                    let _ = app.run("edit.redo", json!({}));
+                    ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+                }
+            }
+            divider(ui);
+        } else if !measuring && last.is_some_and(|last| last.is_stale(&app.session)) {
+            // kept across a switch to another photo and back (the slider returns with it); gone once
+            // a later edit, undo or redo owns the step
+            ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+        }
+}
+
+/// The preset marked in the list for the active photo (the one applied last).
+pub fn marked(ctx: &egui::Context, app: &LightcraftApp) -> Option<String> {
+    AppliedByPhoto::of(ctx, &app.session, app.session.active())
+}
+
+/// LightCraft Classic: Lightroom's box between the Navigator and the Presets panel.
+pub fn classic_amount(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    amount_box(app, ui, true);
+}
+
 
 /// The presets by group (groups sorted by name, presets in list order), rebuilt only when the
 /// list changed (its generation).

@@ -693,6 +693,9 @@ pub struct UiState {
     /// The first-run lens database download was considered this run (`crate::lens_db`).
     #[serde(skip)]
     pub lens_download_checked: bool,
+    /// LightCraft Classic: the gradient (`linear` | `radial`) the next drag on the photo draws (`panels::masking`).
+    #[serde(skip)]
+    pub pending_gradient: Option<String>,
     /// LightCraft Classic's setup, while it fills the window (`crate::classic::setup`).
     #[serde(skip)]
     pub classic_setup: Option<crate::classic::setup::Setup>,
@@ -996,6 +999,7 @@ impl Default for UiState {
             seen_version: None,
             lens_download_checked: false,
             classic_setup: None,
+            pending_gradient: None,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
             status: String::new(),
