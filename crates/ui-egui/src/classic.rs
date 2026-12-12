@@ -36,8 +36,24 @@ pub(crate) fn shell_on() -> bool {
     SHELL_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn set_shell_on(on: bool) {
+pub(crate) fn set_shell_on(on: bool, develop: bool) {
     SHELL_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    DEVELOP.store(develop, std::sync::atomic::Ordering::Relaxed);
+}
+
+static DEVELOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lightroom Classic's menu bar for the module on screen, when the Classic shell is: Library has Library and
+/// Metadata menus, Develop has Develop, Settings and Tools.
+pub fn menu_titles() -> Option<&'static [&'static str]> {
+    if !shell_on() {
+        return None;
+    }
+    Some(if DEVELOP.load(std::sync::atomic::Ordering::Relaxed) {
+        &["File", "Edit", "Develop", "Photo", "Settings", "Tools", "View", "Window", "Help"]
+    } else {
+        &["File", "Edit", "Library", "Photo", "Metadata", "View", "Window", "Help"]
+    })
 }
 
 pub(crate) fn set_compact_sliders(ctx: &egui::Context, on: bool) {

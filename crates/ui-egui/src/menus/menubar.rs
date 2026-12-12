@@ -1113,8 +1113,117 @@ fn submenu_items(app: &LightcraftApp, entries: &[MenuEntry], used: &mut [bool], 
     children
 }
 
-/// The whole menu bar: (title, items) per menu in [`MENUS`] order.
+/// The titles of the bar on screen: [`MENUS`], or Lightroom Classic's under the Classic shell.
+pub fn titles() -> &'static [&'static str] {
+    crate::classic::menu_titles().unwrap_or(MENUS)
+}
+
+/// The whole menu bar: (title, items) per menu, [`MENUS`] or Lightroom Classic's under the Classic shell.
 pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
+    let bar = stock_bar(app);
+    match crate::classic::menu_titles() {
+        Some(titles) if crate::classic::layout::on(app) => classic_bar(bar, titles),
+        _ => bar,
+    }
+}
+
+/// Take the items `ids` name (a command id, or `@Submenu`) out of menu `from`, in that order, `---` a separator.
+fn lift(bar: &mut [(String, Vec<MenuNode>)], from: &str, ids: &[&str]) -> Vec<MenuNode> {
+    let mut out = Vec::new();
+    let Some((_, items)) = bar.iter_mut().find(|(t, _)| t == from) else {
+        return out;
+    };
+    for want in ids {
+        if *want == "---" {
+            out.push(MenuNode::Separator);
+            continue;
+        }
+        let at = items.iter().position(|n| match n {
+            MenuNode::Item { id, .. } => id == want,
+            MenuNode::Submenu { label, .. } => want.strip_prefix('@') == Some(label.as_str()),
+            MenuNode::Separator => false,
+        });
+        if let Some(at) = at {
+            out.push(items.remove(at));
+        }
+    }
+    out
+}
+
+/// The stock bar's items under Lightroom Classic's menus (`titles`): the same commands, moved to where Lightroom
+/// keeps theirs.
+fn classic_bar(mut bar: Vec<(String, Vec<MenuNode>)>, titles: &[&str]) -> Vec<(String, Vec<MenuNode>)> {
+    let mut made: Vec<(&str, Vec<MenuNode>)> = Vec::new();
+    if titles.contains(&"Develop") {
+        let mut develop = lift(&mut bar, "Photo", &["dialog.createPreset", "version.create", "photo.virtualCopy", "---"]);
+        develop.extend(lift(&mut bar, "View", &["@Before/After", "view.softProof", "view.clipping"]));
+        made.push(("Develop", develop));
+        let mut settings = lift(&mut bar, "Photo", &["develop.reset", "---"]);
+        settings.extend(lift(&mut bar, "Edit", &["develop.copy", "dialog.copySettings", "develop.paste", "dialog.pasteSettings", "develop.pastePrevious", "develop.sync", "develop.autoSync", "---"]));
+        settings.extend(lift(&mut bar, "Photo", &["develop.auto", "develop.treatment", "develop.matchExposure", "develop.updateProcess"]));
+        made.push(("Settings", settings));
+        let mut tools = lift(&mut bar, "Window", &["panel.crop", "panel.remove", "panel.redeye", "panel.masking", "---"]);
+        tools.extend(lift(&mut bar, "Photo", &["tool.enablePainting"]));
+        tools.extend(lift(&mut bar, "View", &["view.visualizeSpots", "---", "@Tool Overlay", "@Crop Overlay", "@Mask Overlay"]));
+        tools.extend(lift(&mut bar, "Window", &["---", "@Tools"]));
+        made.push(("Tools", tools));
+    } else {
+        let mut library = lift(&mut bar, "View", &["view.filterBar", "library.toggleFilters", "library.clearFilter", "---"]);
+        library.extend(lift(&mut bar, "Photo", &["library.findSimilar", "dialog.cull", "---", "@Add to Album"]));
+        library.extend(lift(&mut bar, "View", &["---", "@Sort", "@Stacks", "view.people"]));
+        made.push(("Library", library));
+        let mut metadata = Vec::new();
+        for node in lift(&mut bar, "Photo", &["@Metadata"]) {
+            match node {
+                MenuNode::Submenu { children, .. } => metadata.extend(children),
+                other => metadata.push(other),
+            }
+        }
+        metadata.extend(lift(&mut bar, "Photo", &["---", "photo.showInMap", "photo.removeGps", "dialog.rename"]));
+        metadata.extend(lift(&mut bar, "Window", &["---", "panel.info", "panel.keywords"]));
+        made.push(("Metadata", metadata));
+    }
+    titles
+        .iter()
+        .map(|title| {
+            let items = match made.iter().position(|(t, _)| t == title) {
+                Some(i) => std::mem::take(&mut made[i].1),
+                None => bar.iter_mut().find(|(t, _)| t == title).map(|(_, v)| std::mem::take(v)).unwrap_or_default(),
+            };
+            (title.to_string(), tidy(items.into_iter().map(classic_name).collect()))
+        })
+        .collect()
+}
+
+/// Lightroom Classic's name for a command that has one there.
+fn classic_name(node: MenuNode) -> MenuNode {
+    match node {
+        MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
+            let named = match id.as_str() {
+                "dialog.createPreset" => Some("New Preset…"),
+                "version.create" => Some("New Snapshot…"),
+                "develop.reset" => Some("Reset All Settings"),
+                "develop.copy" => Some("Copy Settings"),
+                "dialog.copySettings" => Some("Copy Settings…"),
+                "develop.paste" => Some("Paste Settings"),
+                "develop.sync" => Some("Sync Settings…"),
+                "develop.auto" => Some("Auto Settings"),
+                "develop.updateProcess" => Some("Update to Current Process Version"),
+                "panel.crop" => Some("Crop"),
+                "panel.remove" => Some("Healing"),
+                "panel.redeye" => Some("Red Eye Correction"),
+                "view.clipping" => Some("Show Clipping"),
+                "library.toggleFilters" => Some("Enable Filters"),
+                "app.settings" => Some("Preferences…"),
+                _ => None,
+            };
+            MenuNode::Item { id, params, label: named.map_or(label, |n| crate::i18n::tr(n).to_string()), shortcut, enabled, checked }
+        }
+        other => other,
+    }
+}
+
+fn stock_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
     let entries: Vec<MenuEntry> =
         crate::menus::menu_entries(app).into_iter().filter(|e| !HIDDEN.contains(&e.id.as_str()) && host_supports(app, &e.id)).collect();
     let mut used = vec![false; entries.len()];
@@ -1290,7 +1399,7 @@ const MENU_MIN: f32 = 48.0;
 /// Width of the in-window menu bar's titles.
 pub fn bar_width(ui: &egui::Ui) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
-    MENUS.iter().map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP).sum::<f32>()
+    titles().iter().map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP).sum::<f32>()
 }
 
 /// The command a clicked menu row asked for: its id and parameters.
@@ -1361,7 +1470,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
             response.id = element.id;
             response.rect = element.rect;
             response.interact_rect = hit;
-            match MENUS.iter().find(|title| crate::i18n::tr(title) == name) {
+            match titles().iter().find(|title| crate::i18n::tr(title) == name) {
                 Some(title) => {
                     shown_titles += 1;
                     crate::widgets::register_response(format!("menu:{title}"), element.rect, &response);

@@ -349,8 +349,9 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
                 let mut row = ui.new_child(
                     egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(menus_right, full.top()), pos2(full.right() - 520.0, full.bottom()))),
                 );
-                row.horizontal_centered(|ui| crate::menubar::show_in_window(app, ui, full.width() * 0.3));
-                menus_right += full.width() * 0.3;
+                let room = (crate::menubar::bar_width(ui) + 8.0).max(full.width() * 0.3).min(full.right() - 540.0 - menus_right);
+                row.horizontal_centered(|ui| crate::menubar::show_in_window(app, ui, room));
+                menus_right += room;
             }
             module_picker(app, ui, t, full, menus_right + 20.0);
         });
