@@ -320,6 +320,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
             folder_header(app, ui, &b, &ids, local, &cnt);
         }
+        // LightCraft Classic: Lightroom's Library Filter bar stands where the title does
+        None if crate::classic::layout::on(app) => crate::classic::shell::library_filter_bar(app, ui),
         None => {
             library_header(app, ui, &cnt);
         }
@@ -366,7 +368,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     }
     let ppp = ui.ctx().pixels_per_point();
-    let square = app.ui.view == ViewMode::SquareGrid;
+    // LightCraft Classic: Lightroom's grid, flush square cells in one run without date headers
+    let classic = crate::classic::layout::on(app);
+    let square = classic || app.ui.view == ViewMode::SquareGrid;
     let target = app.ui.thumb_size;
     let avail_w = ui.available_width() - 8.0;
     let by = resolve_group(app.session.sort.group, target);
@@ -380,7 +384,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
     // the layout only changes with the photos (and their shapes), the grouping, the width and
     // the thumbnail size
-    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), square);
+    let lay_key = (runs_key, if classic { -avail_w } else { avail_w }.to_bits(), target.to_bits(), square);
     let lay = match &app.caches.grid.layout {
         Some((k, l)) if *k == lay_key => l.clone(),
         _ => {
@@ -393,7 +397,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 app.caches.grid.shapes()
             };
             let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
-            let l = Arc::new(layout(shapes, &spans, avail_w, target, square));
+            let l = Arc::new(if classic { layout_flush(ids.len(), avail_w + 8.0, target) } else { layout(shapes, &spans, avail_w, target, square) });
             app.caches.grid.layout = Some((lay_key, l.clone()));
             l
         }
@@ -439,7 +443,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 visible_ids.insert(id);
                 let r = rect.translate(origin.to_vec2());
                 let onscreen = rect.intersects(viewport);
-                cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
+                cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied(), classic: classic.then_some(i) });
             }
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
@@ -669,6 +673,25 @@ pub fn layout(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: 
     out
 }
 
+/// LightCraft Classic's grid: `n` square cells side by side with nothing between them, `width` wide, about
+/// `target` across, in one run without headers.
+pub fn layout_flush(n: usize, width: f32, target: f32) -> GridLayout {
+    let cols = (width / target.max(1.0)).floor().max(1.0);
+    let cw = width / cols;
+    let per_row = cols as usize;
+    let mut out = GridLayout { cells: Vec::with_capacity(n), headers: Vec::new(), rows: Vec::new(), height: 0.0 };
+    for i in 0..n {
+        let (c, r) = ((i % per_row) as f32, (i / per_row) as f32);
+        out.cells.push(Rect::from_min_size(pos2(c * cw, r * cw), vec2(cw, cw)));
+    }
+    for (r, start) in (0..n).step_by(per_row).enumerate() {
+        let top = r as f32 * cw;
+        out.rows.push(GridRow { top, bottom: top + cw, start, end: (start + per_row).min(n) });
+    }
+    out.height = n.div_ceil(per_row) as f32 * cw;
+    out
+}
+
 /// The ring round a selected photo, drawn outside `photo`. The active one is 3 pt in
 /// [`Tokens::ring_active`] with a 1 pt line in [`Tokens::ring_inner`] over its inner edge, against
 /// the photo (so the ring reads on a white photo and on a black one). The others are a single 1.5 pt line in
@@ -799,7 +822,7 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
 fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: CellView) {
-    let CellView { square, onscreen, ppp, stack } = view;
+    let CellView { square, onscreen, ppp, stack, classic } = view;
     let t = Tokens::get(ui.ctx());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let state = app.session.selection.state_of(id);
@@ -812,15 +835,22 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
     let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
-    let img_rect = if square {
+    let img_rect = if let Some(index) = classic {
+        crate::classic::shell::grid_cell(p, &t, r, index, state)
+    } else if square {
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
         Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0))
     } else {
         r
     };
-    let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
+    let ring = if classic.is_some() { lightcraft_engine::SelectionState::NotSelected } else { state };
+    let flags = ThumbFlags { state: ring, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
     let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
+    if classic.is_some() {
+        crate::classic::shell::grid_thumb_frame(p, photo_rect, state);
+    }
+    let square = square && classic.is_none();
     // labels and badges
     paint_cell_caption(app, p, &t, &photo, r, square);
     // Stars on hover: the decision marks (flag, colour label) always show; the stars and the edited
@@ -985,6 +1015,8 @@ struct CellView {
     onscreen: bool,
     ppp: f32,
     stack: Option<(lightcraft_catalog::StackId, usize)>,
+    /// LightCraft Classic: the photo's place in the grid, for Lightroom's cell
+    classic: Option<usize>,
 }
 
 /// The header of a library view (All Photos, an album, a library folder…): the source's title and

@@ -487,7 +487,7 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
 }
 
 /// The Sort menu hanging from the Sort button `opener`.
-fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response, enabled: bool) {
+pub(crate) fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response, enabled: bool) {
     // A measuring or sizing run shows no layer: its rows would claim the menu's ids a second time in the pass.
     if measuring(ui) {
         return;

@@ -33,6 +33,10 @@ use crate::state::{RightPanel, ViewMode};
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
+#[path = "library.rs"]
+mod library;
+pub(crate) use library::{filter_bar as library_filter_bar, grid_cell, grid_thumb_frame};
+
 // Measured on Lightroom Classic 15 (macOS, 1× points): a 286-pt left group and 280-pt right
 // group with 18-pt edge strips, a 55-pt top bar, 27-pt panel headers, 18-pt slider rows, a 36-pt
 // toolbar, a 25-pt status strip and a 98-pt filmstrip.
@@ -40,12 +44,12 @@ use crate::widgets::{icon_button, register};
 // group 301, plate and picker 47 under a 10-pt edge, status strip 30, toolbar 41, filmstrip 105, side edges 15)
 const LEFT_W: f32 = 291.0;
 const RIGHT_W: f32 = 301.0;
-const TOP_H: f32 = 47.0;
+const TOP_H: f32 = 44.0;
 const HEADER_H: f32 = 27.0;
 const STATUS_H: f32 = 30.0;
 const TOOLBAR_H: f32 = 41.0;
 const EDGE: f32 = 15.0;
-const EDGE_TOP: f32 = 10.0;
+const EDGE_TOP: f32 = 15.0;
 const FILM_H: f32 = 105.0;
 
 fn rgb(v: u32) -> Color32 {
@@ -188,7 +192,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// Lightroom's type: light on a one-pixel dark shadow, which is what makes it read as set into the panel.
 fn text_shadowed(p: &egui::Painter, pos: egui::Pos2, align: Align2, text: impl ToString, font: egui::FontId, col: Color32) {
     let text = text.to_string();
-    p.text(pos + vec2(0.0, 1.0), align, &text, font.clone(), Color32::from_black_alpha(150));
+    p.text(pos + vec2(1.0, 1.0), align, &text, font.clone(), Color32::from_black_alpha(150));
     p.text(pos, align, text, font, col);
 }
 
@@ -288,7 +292,7 @@ fn edge(ui: &mut egui::Ui, side: &str, c: &Chrome) {
     let id = format!("classic_edge_{side}");
     let panel = match side {
         "top" => egui::Panel::top(id).exact_size(EDGE_TOP),
-        "bottom" => egui::Panel::bottom(id).exact_size(EDGE_TOP + 2.0),
+        "bottom" => egui::Panel::bottom(id).exact_size(12.0),
         "left" => egui::Panel::left(id).exact_size(EDGE).resizable(false),
         _ => egui::Panel::right(id).exact_size(EDGE).resizable(false),
     };
@@ -297,9 +301,9 @@ fn edge(ui: &mut egui::Ui, side: &str, c: &Chrome) {
         let resp = ui.interact(r, egui::Id::unique(("classic-edge", side)), Sense::click());
         crate::widgets::announce(&resp, crate::i18n::tr_format!("Show or hide the {side} panels", side = side));
         let shown = !hidden(ui.ctx(), side);
-        let col = if resp.hovered() { Color32::from_gray(0xd0) } else { Color32::from_gray(0x6e) };
+        let col = if resp.hovered() { Color32::from_gray(0xe0) } else { Color32::from_gray(0x9a) };
         let cx = r.center();
-        let s = if matches!(side, "top" | "bottom") { 3.5 } else { 4.5 };
+        let s = if matches!(side, "top" | "bottom") { 4.5 } else { 5.0 };
         let tri: Vec<egui::Pos2> = match (side, shown) {
             ("top", true) | ("bottom", false) => vec![pos2(cx.x - s, cx.y + s * 0.6), pos2(cx.x + s, cx.y + s * 0.6), pos2(cx.x, cx.y - s * 0.6)],
             ("top", false) | ("bottom", true) => vec![pos2(cx.x - s, cx.y - s * 0.6), pos2(cx.x + s, cx.y - s * 0.6), pos2(cx.x, cx.y + s * 0.6)],
@@ -410,10 +414,17 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, mo
         if module == Module::Develop {
             develop_toolbar(app, ui, t, c);
         } else {
-            crate::panels::bottombar::show(app, ui);
+            library::toolbar(app, ui, t, c);
         }
     }
-    let bg = if matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Survey | ViewMode::Reference) { t.canvas } else { t.grid_bg };
+    let bg = if matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Survey | ViewMode::Reference) {
+        t.canvas
+    } else if matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+        // Lightroom's grid stands on the grey of its cells
+        rgb(0x868686)
+    } else {
+        t.grid_bg
+    };
     crate::panels::compare::prepare(app);
     let film = std::mem::replace(&mut app.ui.filmstrip, false);
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
@@ -799,7 +810,39 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
 
 /// A Lightroom Classic panel header: flat, the title bold with the fold triangle on the group's
 /// outer side (left group: left; right group: right). Says whether the panel is open.
+/// A panel body that is sliding open or closed under its header: where it starts, how far open it is, and the
+/// clip the rail had before.
+#[derive(Clone, Copy)]
+struct Sliding {
+    top: f32,
+    open: f32,
+    clip: Rect,
+    height: egui::Id,
+}
+
+fn sliding_id(ui: &egui::Ui) -> egui::Id {
+    ui.scope_id().with("classic-section-sliding")
+}
+
+/// Ends the slide of the panel body drawn since the last header of this rail: the rail's clip comes back and what
+/// follows moves up over the part still hidden.
+fn end_sliding(ui: &mut egui::Ui) {
+    let id = sliding_id(ui);
+    let Some(s) = ui.data_mut(|d| {
+        let s = d.get_temp::<Sliding>(id);
+        d.remove::<Sliding>(id);
+        s
+    }) else {
+        return;
+    };
+    ui.set_clip_rect(s.clip);
+    let h = (ui.cursor().top() - s.top).max(0.0);
+    ui.data_mut(|d| d.insert_temp(s.height, h));
+    ui.add_space(-h * (1.0 - s.open));
+}
+
 fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: &str, title: &str, left: bool) -> bool {
+    end_sliding(ui);
     let key = format!("classic.{id}");
     let open = !app.ui.section_folded(&key);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::click());
@@ -807,7 +850,10 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
     crate::widgets::announce_disclosure(&resp, true, open, title);
     register(ui, format!("section:{key}"), r);
     let p = ui.painter();
-    let (top, bottom) = if resp.hovered() { (rgb(0x363636), rgb(0x343434)) } else { (rgb(0x2e2e2e), rgb(0x2e2e2e)) };
+    // the header warms up under the pointer instead of switching
+    let warm = ui.ctx().animate_bool_with_time(resp.id.with("warm"), resp.hovered(), 0.12);
+    let grey = |a: u8, b: u8| Color32::from_gray((a as f32 + (b as f32 - a as f32) * warm).round() as u8);
+    let (top, bottom) = (grey(0x2e, 0x36), grey(0x2e, 0x34));
     let _ = c;
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(r.left_top(), top);
@@ -842,7 +888,21 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
     if resp.clicked() {
         app.ui.toggle_folded(&key);
     }
-    open
+    // the body slides: drawn while it is on its way, clipped to the part that is open
+    let linear = ui.ctx().animate_bool_with_time(resp.id.with("slide"), open, 0.18);
+    let eased = 1.0 - (1.0 - linear).powi(3);
+    if linear > 0.0 && linear < 1.0 {
+        let height = resp.id.with("height");
+        let full = ui.data_mut(|d| d.get_temp::<f32>(height)).unwrap_or(240.0);
+        let clip = ui.clip_rect();
+        let top = ui.cursor().top();
+        let mut cut = clip;
+        cut.max.y = cut.max.y.min(top + full * eased);
+        ui.set_clip_rect(cut);
+        let sid = sliding_id(ui);
+        ui.data_mut(|d| d.insert_temp(sid, Sliding { top, open: eased, clip, height }));
+    }
+    linear > 0.0
 }
 
 /// An open panel's body: Lightroom's lighter field, the group's full width. Upstream widgets
@@ -969,52 +1029,20 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
                 let presets_open = header(app, ui, t, c, "presets", "Presets", true);
                 presets_buttons(app, ui, Rect::from_min_size(presets_top, vec2(ui.available_width(), HEADER_H)));
                 if presets_open {
-                    // the panel's height is the user's: drag the grip under it (kept between sessions)
-                    let h_id = egui::Id::unique("classic-presets-height");
-                    let room = (ui.available_height() - 2.0 * HEADER_H - 8.0).max(120.0);
-                    let saved = ui.data_mut(|d| d.get_persisted::<f32>(h_id));
-                    let mut h = saved.unwrap_or(ui.available_height() * 0.5).clamp(120.0, room);
+                    // Presets has the rest of the rail: Snapshots and History live in their own window (the clock
+                    // on this header opens it)
+                    let h = (ui.available_height() - 6.0).max(120.0);
                     panel_box(ui, c, |ui| {
                         ui.allocate_ui(vec2(ui.available_width(), h), |ui| crate::panels::presets::show(app, ui));
                     });
-                    let (grip, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::drag());
-                    register(ui, "classic:presets-resize", grip);
-                    if resp.hovered() || resp.dragged() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                    }
-                    let hot = resp.hovered() || resp.dragged();
-                    let mid = grip.center();
-                    for dx in [-6.0, 0.0, 6.0] {
-                        ui.painter().circle_filled(pos2(mid.x + dx, mid.y), 1.2, if hot { rgb(0xb0b0b0) } else { rgb(0x5a5a5a) });
-                    }
-                    if resp.dragged() {
-                        h = (h + resp.drag_delta().y).clamp(120.0, room);
-                        ui.data_mut(|d| d.insert_persisted(h_id, h));
-                    }
-                    if resp.double_clicked() {
-                        ui.data_mut(|d| d.remove::<f32>(h_id));
-                    }
                 }
-                let out = rail_scroll(ui, "left", "classic-left-scroll").show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if header(app, ui, t, c, "snapshots", "Snapshots", true)
-                        && let Some(id) = id
-                    {
-                        panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Versions));
-                    }
-                    if header(app, ui, t, c, "history", "History", true)
-                        && let Some(id) = id
-                    {
-                        panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Activity));
-                    }
-                });
-                note_scroll(ui, "left", &out);
+                end_sliding(ui);
+                history_window(app, ui, t, c, id);
             }
             _ => {
-                // Catalog, Folders, Collections: the My Photos sidebar, with its own sections
-                panel_box(ui, c, |ui| {
-                    ui.allocate_ui(vec2(ui.available_width(), ui.available_height()), |ui| crate::panels::left::show(app, ui));
-                });
+                // Catalog, Folders, Collections at Lightroom's sizes
+                end_sliding(ui);
+                library::left_panels(app, ui, t, c);
             }
         }
     });
@@ -1049,9 +1077,66 @@ fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, _c: &Chrome
     });
 }
 
+/// Whether the Snapshots and History window is open (kept between sessions).
+fn history_open_id() -> egui::Id {
+    egui::Id::unique("classic-history-window-open")
+}
+
+/// Snapshots and History in a floating window of their own, off the left rail.
+fn history_window(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: Option<PhotoId>) {
+    let ctx = ui.ctx().clone();
+    let mut open = ctx.data_mut(|d| d.get_persisted::<bool>(history_open_id())).unwrap_or(false);
+    if !open {
+        return;
+    }
+    let was = open;
+    egui::Window::new(crate::i18n::tr("Snapshots and History"))
+        .id(egui::Id::unique("classic-history-window"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_size(vec2(300.0, 460.0))
+        .default_pos(pos2(360.0, 120.0))
+        .frame(egui::Frame::window(ui.style()).fill(rgb(0x3a3a3a)).inner_margin(egui::Margin::same(4)))
+        .show(&ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if header(app, ui, t, c, "snapshots", "Snapshots", true)
+                    && let Some(id) = id
+                {
+                    panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Versions));
+                }
+                if header(app, ui, t, c, "history", "History", true)
+                    && let Some(id) = id
+                {
+                    panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Activity));
+                }
+                end_sliding(ui);
+            });
+        });
+    if open != was {
+        ctx.data_mut(|d| d.insert_persisted(history_open_id(), open));
+    }
+}
+
 /// The − and + on the Presets header: delete the preset applied last (a user preset), and New Preset….
 fn presets_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, hr: Rect) {
     let cy = hr.center().y;
+    {
+        // the clock: Snapshots and History, in their own window
+        let r = Rect::from_center_size(pos2(hr.right() - 16.0 - 2.0 * 24.0, cy), vec2(20.0, 20.0));
+        let resp = ui.interact(r, egui::Id::unique("classic-history-button"), Sense::click()).on_hover_text(crate::i18n::tr("Snapshots and History"));
+        register(ui, "classic:history-window", r);
+        let open = ui.data_mut(|d| d.get_persisted::<bool>(history_open_id())).unwrap_or(false);
+        let ink = if resp.hovered() || open { rgb(0xf0f0f0) } else { rgb(0xa8a8a8) };
+        let p = ui.painter();
+        p.circle_stroke(r.center(), 6.0, Stroke::new(1.4, ink));
+        p.line_segment([r.center(), r.center() - vec2(0.0, 3.8)], Stroke::new(1.4, ink));
+        p.line_segment([r.center(), r.center() + vec2(2.8, 1.6)], Stroke::new(1.4, ink));
+        if resp.clicked() {
+            ui.data_mut(|d| d.insert_persisted(history_open_id(), !open));
+        }
+    }
     for (k, key, tip) in [(0, "presetCreate", "New Preset…"), (1, "presetDelete", "Delete the selected preset")] {
         let r = Rect::from_center_size(pos2(hr.right() - 16.0 - k as f32 * 24.0, cy), vec2(20.0, 20.0));
         let resp = ui.interact(r, egui::Id::unique(("classic-presets-button", key)), Sense::click()).on_hover_text(crate::i18n::tr(tip));
@@ -1125,6 +1210,7 @@ fn right_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrom
                 Module::Develop => develop_panels(app, ui, t, c, id),
                 _ => library_panels(app, ui, t, c, id),
             }
+            end_sliding(ui);
             // Lightroom's end mark under the last panel
             let (end, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
             lrc::paint(ui.painter(), "SmallFlourish", end.center(), 1.0);
@@ -1297,7 +1383,7 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                     ui.horizontal(|ui| {
                         let active = app.ui.tool == "wbPicker";
                         // Lightroom's large dropper on its dark disc, when its picture is installed
-                        let clicked = if lrc::get(ui.ctx(), "wb_dropper").is_some() {
+                        let clicked = if true {
                             let (r, resp) = ui.allocate_exact_size(vec2(30.0, 24.0), Sense::click_and_drag());
                             let resp = resp.on_hover_text(crate::i18n::tr("White Balance Selector (W)"));
                             register(ui, "wbPicker", r);
@@ -1307,8 +1393,7 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                                 dock.circle_filled(r.center() + vec2(-5.0, 9.0), 16.5, Color32::from_gray(0x3a));
                                 dock.circle_stroke(r.center() + vec2(-5.0, 9.0), 16.5, Stroke::new(1.0, Color32::from_gray(0x4a)));
                             } else {
-                                let lit = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(225) };
-                                lrc::paint_tinted(&dock, "wb_dropper", r.center() + vec2(-5.0, 9.0), 1.0, lit);
+                                wb_dropper(&dock, r.center() + vec2(-5.0, 9.0), resp.hovered());
                             }
                             // dragged out of the dock: it is carried to the photo and dropped where the button comes up
                             if resp.drag_started() && !active {
@@ -1691,6 +1776,37 @@ fn tool_row(app: &mut LightcraftApp, ui: &mut egui::Ui, _c: &Chrome) {
             }
         }
     });
+}
+
+/// The White Balance Selector in its dock, as Lightroom draws it: a faint disc, a black dropper across it from the
+/// lower left, white in the glass.
+fn wb_dropper(p: &egui::Painter, c: egui::Pos2, hot: bool) {
+    p.circle_filled(c, 15.5, Color32::from_gray(if hot { 0x40 } else { 0x48 }));
+    let tip = c + vec2(-14.5, 14.5);
+    let ax = vec2(1.0, -1.0) * std::f32::consts::FRAC_1_SQRT_2;
+    // a round-ended bar along the dropper, from `a` to `b` points up from its tip, `w` half-wide
+    let bar = |a: f32, b: f32, w: f32, col: Color32| {
+        let (from, to) = (tip + ax * (a + w), tip + ax * (b - w));
+        p.line_segment([from, to], Stroke::new(w * 2.0, col));
+        p.circle_filled(from, w, col);
+        p.circle_filled(to, w, col);
+    };
+    let black = Color32::from_gray(0x06);
+    let white = Color32::from_gray(if hot { 0xff } else { 0xf0 });
+    // outline: the tube, the glass, the collar across it, the bulb
+    bar(0.0, 8.0, 1.7, black);
+    bar(5.0, 22.5, 2.7, black);
+    bar(26.0, 40.0, 3.1, black);
+    let (a, b, n) = (tip + ax * 21.0, tip + ax * 27.0, vec2(1.0, 1.0) * std::f32::consts::FRAC_1_SQRT_2);
+    let collar = vec![a - n * 4.6, a + n * 4.6, b + n * 4.6, b - n * 4.6];
+    p.add(egui::Shape::convex_polygon(collar, black, Stroke::new(1.2, black)));
+    // white in the tube and the lower glass
+    bar(0.7, 7.5, 0.85, white);
+    bar(6.0, 15.0, 1.6, white);
+    // a little light along the upper side of the collar and the bulb
+    let lift = vec2(-1.0, -1.0) * std::f32::consts::FRAC_1_SQRT_2;
+    p.line_segment([tip + ax * 29.0 + lift * 1.6, tip + ax * 37.5 + lift * 1.6], Stroke::new(1.0, Color32::from_gray(0x3c)));
+    p.line_segment([tip + ax * 22.0 + lift * 3.0, tip + ax * 26.0 + lift * 3.0], Stroke::new(1.0, Color32::from_gray(0x34)));
 }
 
 /// Lightroom's White Balance Selector in the hand: its dropper follows the pointer, tip on the pixel it will read.

@@ -321,7 +321,11 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                             galley = ui.painter().layout_no_wrap(name.clone(), t.font(size), color);
                         }
                         let at = egui::pos2((room.left() + name_w - 8.0 - galley.size().x).max(room.left()), room.center().y - galley.size().y * 0.5);
-                        ui.painter().with_clip_rect(Rect::from_min_max(room.min, egui::pos2(room.left() + name_w - 4.0, room.bottom()))).galley(at, galley, color);
+                        let clip = ui.painter().with_clip_rect(Rect::from_min_max(room.min, egui::pos2(room.left() + name_w - 4.0, room.bottom())));
+                        // Lightroom's type sits on a soft dark shadow, down and to the right
+                        let shade = egui::Color32::from_black_alpha(150);
+                        clip.galley(at + egui::vec2(1.0, 1.0), ui.painter().layout_no_wrap(name.clone(), t.font(size), shade), shade);
+                        clip.galley(at, galley, color);
                     }
                     let room = Rect::from_min_max(egui::pos2(room.left() + name_w, room.top()), room.max);
                     field.show_at(ui, room)

@@ -73,6 +73,11 @@ pub(crate) fn paint_slider(ui: &egui::Ui, track: egui::Rect, kind: &lightcraft_d
     let p = ui.painter();
     let y = track.center().y.round() + 0.5;
     let (l, r) = (track.left() - 4.0, track.right() + 4.0);
+    // Lightroom's groove: a black channel four points tall with the fill inside it and a light line under it
+    let channel = egui::Rect::from_min_max(pos2(l, y - 2.5), pos2(r, y + 2.0));
+    p.rect_filled(channel, 2.0, rgb(0x1f1f1f));
+    p.line_segment([pos2(l + 1.5, y + 2.5), pos2(r - 1.5, y + 2.5)], Stroke::new(1.0, rgb(0x5c5c5c)));
+    let (fl, fr) = (l + 1.0, r - 1.0);
     if let Some(stops) = crate::widgets::track_stops(kind).filter(|_| enabled) {
         let n = stops.len().max(2) - 1;
         let steps = 48;
@@ -81,17 +86,15 @@ pub(crate) fn paint_slider(ui: &egui::Ui, track: egui::Rect, kind: &lightcraft_d
             let seg = ((a * n as f32).floor() as usize).min(n);
             let local = a * n as f32 - seg as f32;
             let c = stops[seg].lerp_to_gamma(stops[(seg + 1).min(n)], local);
-            p.rect_filled(egui::Rect::from_min_max(pos2(l + (r - l) * a, y - 1.0), pos2(l + (r - l) * b + 0.5, y + 0.5)), 0.0, c.gamma_multiply(0.8));
+            p.rect_filled(egui::Rect::from_min_max(pos2(fl + (fr - fl) * a, y - 1.5), pos2(fl + (fr - fl) * b + 0.5, y + 1.0)), 0.0, c);
         }
     } else {
-        // Lightroom's groove: a dark hairline with a light one under it, etched into the panel
-        p.rect_filled(egui::Rect::from_min_max(pos2(l, y - 1.0), pos2(r, y + 0.5)), 0.5, rgb(0x2f2f2f));
-        p.line_segment([pos2(l + 0.5, y + 1.0), pos2(r - 0.5, y + 1.0)], Stroke::new(1.0, rgb(0x626262)));
+        p.rect_filled(egui::Rect::from_min_max(pos2(fl, y - 1.5), pos2(fr, y + 1.0)), 1.0, rgb(if enabled { 0x3d3d3d } else { 0x343434 }));
     }
-    // Lightroom's ticks above the groove, at eighths
+    // Lightroom's ticks: short dark marks standing just over the groove, at eighths
     for i in 1..8 {
         let x = (track.left() + track.width() * i as f32 / 8.0).round() + 0.5;
-        p.line_segment([pos2(x, y - 5.0), pos2(x, y - 3.0)], Stroke::new(1.0, rgb(0x6c6c6c)));
+        p.line_segment([pos2(x, y - 7.0), pos2(x, y - 4.0)], Stroke::new(1.0, rgb(0x262626)));
     }
     // the thumb: Lightroom's own image where this Mac has it, else the drawn teardrop
     if enabled && lrc::paint(p, if hot { "DarkSliderThumbOver" } else { "DarkSliderThumb" }, pos2(thumb_x.round() + 0.5, y - 0.5), 1.0) {
@@ -178,12 +181,29 @@ pub(crate) fn paint_row(ui: &egui::Ui, g: RowGeometry, kind: &lightcraft_develop
     if let Some(v) = g.value.filter(|_| !g.typing) {
         ui.painter().rect_filled(v.expand(1.0), 0.0, body);
         let t = Tokens::get(ui.ctx());
-        ui.painter().text(pos2(v.right() - 4.0, v.center().y + 1.0), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(10.0), egui::Color32::from_black_alpha(150));
+        ui.painter().text(pos2(v.right() - 3.0, v.center().y + 1.0), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(10.0), egui::Color32::from_black_alpha(150));
         ui.painter().text(pos2(v.right() - 4.0, v.center().y), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(10.0), if enabled { rgb(0xc6c6c6) } else { rgb(0x7c7c7c) });
     }
     let half = (g.thumb.width() * 0.5).min(g.slider.width() * 0.5);
     let hot = enabled && ui.rect_contains_pointer(g.slider);
-    paint_slider(ui, g.slider.shrink2(egui::vec2(half, 0.0)), kind, enabled, g.thumb.center().x, hot);
+    // The handle glides to a value that changed under it (a reset, a preset, undo, a typed number), as Lightroom's
+    // does; under the pointer's own drag it follows at once
+    let target = g.thumb.center().x;
+    let key = egui::Id::unique(("classic-thumb-glide", g.slider.left().to_bits(), g.slider.top().to_bits(), g.slider.width().to_bits()));
+    let held = ui.input(|i| i.pointer.any_down());
+    let last = ui.data_mut(|d| d.get_temp::<f32>(key));
+    let x = match last {
+        Some(from) if !held && (from - target).abs() > 0.5 && (from - target).abs() <= g.slider.width() => {
+            // a critically eased step: about 110 ms to settle, whatever the frame rate
+            let dt = ui.input(|i| i.stable_dt).min(0.05);
+            let x = target + (from - target) * (-dt / 0.035).exp();
+            ui.ctx().request_repaint();
+            x
+        }
+        _ => target,
+    };
+    ui.data_mut(|d| d.insert_temp(key, x));
+    paint_slider(ui, g.slider.shrink2(egui::vec2(half, 0.0)), kind, enabled, x, hot);
 }
 
 /// The Classic theme's shape in the framework: an upright slider knob, as Lightroom Classic's.

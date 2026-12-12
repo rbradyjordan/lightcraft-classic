@@ -633,7 +633,8 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
                 opener_menu_at(ui, &more.response, more.clicked(), ("maskMore", m.id), "Mask options", |ui| mask_menu(app, ui, m.id, &m.name, m.visible, index, count));
             }
             if resp.clicked() {
-                let _ = app.run("mask.select", json!({"id": m.id}));
+                // a click on the chosen mask lets go of it
+                let _ = app.run("mask.select", if sel { json!({"id": null}) } else { json!({"id": m.id}) });
             }
             if resp.double_clicked() {
                 app.ui.renaming_mask = Some((m.id, m.name.clone()));
@@ -940,7 +941,8 @@ fn stock_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop:
                 }
             }
             if resp.clicked() {
-                let _ = app.run("mask.select", json!({"id": m.id}));
+                // a click on the chosen mask lets go of it
+                let _ = app.run("mask.select", if sel { json!({"id": null}) } else { json!({"id": m.id}) });
             }
             if resp.double_clicked() {
                 app.ui.renaming_mask = Some((m.id, m.name.clone()));

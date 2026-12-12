@@ -204,12 +204,25 @@ impl ParametricGraph {
     }
 }
 
-/// The fitted Whites curve at `amount`, or `None` at 0.
-fn whites(amount: f64) -> Option<Lut1> {
+/// LightCraft Classic: how much of the fitted Whites lift a raw gets. Camera Raw's Whites follows the picture's
+/// white point, so it reaches further once Exposure or Highlights have pulled the bright end down and less once
+/// Exposure has pushed it up. Measured on four raws against Camera Raw 18 (Dec 12 2026; Exposure -2 to +0.7,
+/// Whites +30 to +100, Highlights 0 and -100): the lift at mid grey is 0.66 of the fitted one at Exposure 0,
+/// doubles per stop of Exposure taken away, and is about twice as large again under Highlights -100.
+fn whites_gain(s: &DevelopSettings) -> f32 {
+    if s.wb.scale != lightcraft_develop::WbScale::Kelvin || s.light.whites <= 0.0 {
+        return 1.0;
+    }
+    let cut = (-s.light.highlights / 100.0).clamp(0.0, 1.0);
+    (0.66 * 2f64.powf(-s.light.exposure) * (1.0 + cut)).clamp(0.3, 3.2) as f32
+}
+
+/// The fitted Whites curve at `amount` with `gain` of its lift, or `None` at 0.
+fn whites(amount: f64, gain: f32) -> Option<Lut1> {
     if amount == 0.0 {
         return None;
     }
-    let mut lut = Lut1::from_fn(N, |x| (x + response(&m::WHITES, amount as f32, x)).clamp(0.0, 1.0));
+    let mut lut = Lut1::from_fn(N, |x| (x + gain * response(&m::WHITES, amount as f32, x)).clamp(0.0, 1.0));
     monotone(&mut lut);
     Some(lut)
 }
@@ -247,7 +260,7 @@ impl CurveStage {
         let parametric_on = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
         let master = !ToneCurve::point_curve_is_identity(&c.master);
         let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
-        let w = whites(s.light.whites);
+        let w = whites(s.light.whites, whites_gain(s));
         // LightCraft Classic: a raw's base tone is brought to Adobe Color's (fitted on six photos against Camera Raw)
         let classic_base = s.wb.scale == lightcraft_develop::WbScale::Kelvin;
         if w.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) && !classic_base {
@@ -369,6 +382,31 @@ mod tests {
             let s = DevelopSettings { process: p.version(), ..with_whites(-50.0) };
             assert!(CurveStage::new(&s).is_none(), "{p:?}");
         }
+    }
+
+    #[test]
+    fn a_raws_whites_follow_exposure_and_highlights() {
+        let lift = |exposure: f64, highlights: f64| {
+            let mut s = with_whites(60.0);
+            s.wb.scale = lightcraft_develop::WbScale::Kelvin;
+            s.light.exposure = exposure;
+            s.light.highlights = highlights;
+            let mut flat = s.clone();
+            flat.light.whites = 0.0;
+            let (with, without) = (CurveStage::new(&s).expect("Whites set"), CurveStage::new(&flat).expect("a raw's base curve"));
+            grey(&with, 0.5) - grey(&without, 0.5)
+        };
+        let (at_zero, darker, brighter, cut) = (lift(0.0, 0.0), lift(-1.3, 0.0), lift(0.7, 0.0), lift(0.0, -100.0));
+        assert!(at_zero > 0.0);
+        assert!(darker > 1.8 * at_zero, "Exposure down strengthens Whites: {darker} vs {at_zero}");
+        assert!(brighter < 0.8 * at_zero, "Exposure up weakens it: {brighter} vs {at_zero}");
+        assert!(cut > 1.5 * at_zero, "Highlights down strengthens it: {cut} vs {at_zero}");
+        // other photos keep the fitted curve as it was
+        let plain = with_whites(60.0);
+        let mut shifted = plain.clone();
+        shifted.light.exposure = -1.3;
+        let (a, b) = (CurveStage::new(&plain).expect("Whites set"), CurveStage::new(&shifted).expect("Whites set"));
+        assert_eq!(grey(&a, 0.5), grey(&b, 0.5));
     }
 
     #[test]
