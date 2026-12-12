@@ -343,42 +343,59 @@ impl ColorOps {
     }
 }
 
-/// Hue rotation (OkLCh radians) of a calibration primary at ±100.
-pub const CALIB_HUE: f32 = 0.5;
-/// Chroma scale of a calibration primary at ±100 (`1 ± CALIB_SAT`).
-pub const CALIB_SAT: f32 = 0.6;
+/// LightCraft Classic: what each Calibration slider does at 60, measured from Camera Raw renders of four
+/// photos — the change to a linear Rec.2020 colour (row-major, added to the identity; every row sums to
+/// zero so neutral stays neutral). Order: hue + R G B, hue − R G B, saturation + R G B, saturation − R G B.
+pub const CALIB_D: [[[f32; 3]; 3]; 12] = [
+    [[-0.0100, 0.0808, -0.0708], [0.1522, -0.1353, -0.0169], [-0.0376, -0.1328, 0.1704]],
+    [[0.1411, -0.2241, 0.0830], [-0.0014, -0.0319, 0.0333], [-0.0042, 0.1323, -0.1281]],
+    [[-0.2240, 0.0626, 0.1614], [-0.0116, 0.3410, -0.3294], [0.0169, -0.0251, 0.0082]],
+    [[-0.0080, -0.0400, 0.0480], [-0.0695, 0.0461, 0.0234], [0.0924, 0.0186, -0.1110]],
+    [[-0.1697, 0.2663, -0.0966], [0.0085, 0.0319, -0.0404], [0.0153, -0.1597, 0.1444]],
+    [[0.1790, 0.0735, -0.2525], [0.0223, -0.3061, 0.2838], [0.0028, -0.0289, 0.0261]],
+    [[0.0817, -0.0144, -0.0673], [-0.1079, 0.1477, -0.0398], [-0.0394, -0.1704, 0.2098]],
+    [[0.1975, -0.1709, -0.0266], [-0.0105, 0.0381, -0.0276], [0.0111, -0.1892, 0.1781]],
+    [[0.2024, 0.0005, -0.2029], [-0.0122, 0.1979, -0.1857], [-0.0023, -0.0673, 0.0696]],
+    [[-0.0962, 0.0428, 0.0534], [0.1313, -0.1799, 0.0486], [0.1117, 0.0706, -0.1823]],
+    [[-0.2102, 0.1806, 0.0296], [0.0280, -0.0607, 0.0327], [0.0239, 0.1695, -0.1934]],
+    [[-0.2213, 0.0383, 0.1830], [0.0190, -0.1986, 0.1796], [0.0133, 0.0619, -0.0752]],
+];
 
 /// The calibration panel's primaries as a white-preserving 3×3 matrix on linear Rec.2020 (row-major):
-/// each primary is rotated in OkLCh hue and scaled in chroma at constant OkLab lightness, then the
-/// columns are rescaled so that neutral (1, 1, 1) maps to itself. `None` when neutral.
+/// the sliders' measured changes ([`CALIB_D`]), each in proportion to its slider, applied one after
+/// another (hues first). `None` when neutral.
 pub fn calibration_matrix(c: &Calibration) -> Option<[[f32; 3]; 3]> {
     let prim = c.primaries();
     if prim.iter().all(|(h, s)| *h == 0.0 && *s == 0.0) {
         return None;
     }
-    let mut p = [[0.0f64; 3]; 3];
-    for (i, (hue, sat)) in prim.iter().enumerate() {
-        let mut e = [0.0f32; 3];
-        e[i] = 1.0;
-        let [l, ch, h] = lab_to_lch(oklab_from_2020(e));
-        let h2 = h + (hue.clamp(-100.0, 100.0) / 100.0) as f32 * CALIB_HUE;
-        let c2 = ch * (1.0 + (sat.clamp(-100.0, 100.0) / 100.0) as f32 * CALIB_SAT);
-        let q = oklab_to_2020(lch_to_lab([l, c2, h2]));
-        for (r, row) in p.iter_mut().enumerate() {
-            row[i] = q[r] as f64;
+    let mut m = Mat3::IDENTITY;
+    for sat in [false, true] {
+        for (i, (hue, s)) in prim.iter().enumerate() {
+            let v = (if sat { *s } else { *hue }).clamp(-100.0, 100.0);
+            if v == 0.0 {
+                continue;
+            }
+            let ix = usize::from(sat) * 6 + usize::from(v < 0.0) * 3 + i;
+            let w = v.abs() / 60.0;
+            let step = Mat3(std::array::from_fn(|r| std::array::from_fn(|col| f64::from(u8::from(r == col)) + w * f64::from(CALIB_D[ix][r][col]))));
+            m = step.mul(&m);
         }
     }
-    let m = Mat3(p);
-    let k = m.inverse()?.apply([1.0, 1.0, 1.0]);
-    Some(std::array::from_fn(|r| std::array::from_fn(|col| (p[r][col] * k[col]) as f32)))
+    // the rows are renormalised so that rounding never tints neutral
+    Some(std::array::from_fn(|r| {
+        let sum: f64 = m.0[r].iter().sum();
+        std::array::from_fn(|col| (m.0[r][col] / if sum.abs() > 1e-9 { sum } else { 1.0 }) as f32)
+    }))
 }
 
-/// Shadows-tint strength at ±100: the green channel's relative change in deep shadows.
-pub const SHADOW_TINT: f32 = 0.3;
+/// Shadows tint, as Camera Raw's behaves (fitted to its renders at ±60): towards magenta (+) green is lowered,
+/// towards green (−) red and blue are, each channel by `K · amount / (1 + value / C)` of itself — a fixed share
+/// in the shadows that fades as the channel gets brighter; brightness is not put back. `[K+, C+, K−, C−]`.
+pub const SHADOW_TINT: [f32; 4] = [0.388, 0.0306, 0.511, 0.0164];
 
 /// Calibration in scene-linear light (before tone mapping): the primaries matrix, then the shadows
-/// tint (green ↔ magenta, weighted towards dark tones, luminance kept). Skip tint when either
-/// luminance is nonpositive so negative scene-linear samples cannot be inverted or amplified.
+/// tint ([`SHADOW_TINT`]). Channels at or below zero are left alone.
 #[inline]
 pub fn calibrate(c: [f32; 3], m: Option<&[[f32; 3]; 3]>, shadow_tint: f32) -> [f32; 3] {
     let mut c = c;
@@ -386,14 +403,14 @@ pub fn calibrate(c: [f32; 3], m: Option<&[[f32; 3]; 3]>, shadow_tint: f32) -> [f
         c = std::array::from_fn(|r| (m[r][0] * c[0] + m[r][1] * c[1] + m[r][2] * c[2]).max(0.0));
     }
     if shadow_tint != 0.0 {
-        let y0 = luminance_2020(c);
-        if y0 > 0.0 {
-            let w = 1.0 - smooth(-5.0, -0.5, (y0.max(1e-7) / 0.18).log2());
-            let tinted = [c[0], c[1] * (1.0 - SHADOW_TINT * shadow_tint * w).max(0.0), c[2]];
-            let y1 = luminance_2020(tinted);
-            if y1 > 0.0 {
-                c = tinted.map(|v| v * y0 / y1.max(1e-9));
-            }
+        let k = SHADOW_TINT;
+        let a = shadow_tint.abs().min(1.0);
+        let dim = |v: f32, k: f32, c0: f32| if v > 0.0 { v * (1.0 - k * a / (1.0 + v / c0)).max(0.0) } else { v };
+        if shadow_tint > 0.0 {
+            c[1] = dim(c[1], k[0], k[1]);
+        } else {
+            c[0] = dim(c[0], k[2], k[3]);
+            c[2] = dim(c[2], k[2], k[3]);
         }
     }
     c
@@ -481,26 +498,24 @@ mod tests {
 
     #[test]
     fn shadow_tint_targets_shadows() {
+        // towards magenta green falls, most in the shadows; red and blue stay
         let dark = calibrate([0.01, 0.01, 0.01], None, 1.0);
         let bright = calibrate([0.8, 0.8, 0.8], None, 1.0);
         assert!(dark[1] < dark[0] * 0.85, "magenta shadows: {dark:?}");
-        assert!((bright[1] - bright[0]).abs() < 1e-3, "{bright:?}");
-        let y = |c: [f32; 3]| luminance_2020(c);
-        assert!((y(dark) - 0.01).abs() < 1e-5);
+        assert_eq!((dark[0], dark[2]), (0.01, 0.01));
+        assert!(bright[1] > 0.8 * 0.95, "{bright:?}");
+        // towards green red and blue fall, green stays
         let green = calibrate([0.01, 0.01, 0.01], None, -1.0);
-        assert!(green[1] > green[0]);
+        assert!(green[1] > green[0] && green[0] == green[2] && green[1] == 0.01, "{green:?}");
     }
 
     #[test]
-    fn shadow_tint_skips_nonpositive_luminance_before_or_after_tint() {
+    fn shadow_tint_leaves_nonpositive_channels_alone() {
         let negative = [-0.01; 3];
         assert_eq!(calibrate(negative, None, 1.0), negative);
-
-        // Positive before adjustment, negative after a full green reduction.
-        let mixed = [-0.006, 0.003, 0.0];
-        assert!(luminance_2020(mixed) > 0.0);
-        assert!(luminance_2020([mixed[0], mixed[1] * 0.7, mixed[2]]) < 0.0);
-        assert_eq!(calibrate(mixed, None, 1.0), mixed);
+        assert_eq!(calibrate(negative, None, -1.0), negative);
+        let mixed = calibrate([-0.006, 0.003, 0.0], None, -1.0);
+        assert_eq!(mixed, [-0.006, 0.003, 0.0]);
     }
 
     #[test]

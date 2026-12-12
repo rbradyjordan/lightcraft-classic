@@ -137,7 +137,31 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if classic {
         // Lightroom's mask panel: Tone, Color, Effects and Detail, each a heading over one-line rows
         for (title, keys) in CLASSIC_GROUPS {
-            if !classic_group_head(ui, &t, title) {
+            let (top, right) = (ui.cursor().top(), ui.cursor().left() + ui.available_width());
+            let open = classic_group_head(ui, &t, title);
+            // Lightroom's eye on a group that changes something: held down, the photo shows without the group
+            if keys.iter().any(|k| local_get(&m.adjust, k) != 0.0) {
+                let er = Rect::from_center_size(pos2(right - 16.0, top + 15.0), vec2(20.0, 20.0));
+                let hit_id = format!("maskGroupEye:{title}");
+                let eye = Hit::new(&hit_id, crate::i18n::tr("Hold to see the photo without these")).show_at(ui, er);
+                let held = eye.response.is_pointer_button_down_on();
+                paint(ui.painter(), er.shrink(3.0), if held { Icon::EyeOff } else { Icon::Eye }, egui::Color32::from_gray(if eye.hovered() { 0xf0 } else { 0xa8 }));
+                if held && let Some(d) = app.session.develop_of(id) {
+                    let mut without = (*d).clone();
+                    if let Some(mm) = without.masks.iter_mut().find(|x| x.id == m.id)
+                        && let Ok(mut v) = serde_json::to_value(mm.adjust)
+                    {
+                        for k in *keys {
+                            v[*k] = json!(0.0);
+                        }
+                        if let Ok(a) = serde_json::from_value(v) {
+                            mm.adjust = a;
+                            app.hover_preview = Some(crate::HoverPreview { label: crate::i18n::tr(title).to_string(), settings: without });
+                        }
+                    }
+                }
+            }
+            if !open {
                 continue;
             }
             for s in LOCAL.iter().filter(|s| keys.contains(&s.id)) {
@@ -171,9 +195,47 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     } else {
         mask_local_scalar(app, ui, (id, m.id), &refine, m.refine);
     }
-    divider(ui);
+    if !classic {
+        divider(ui);
+    }
     lens_blur_block(app, ui, &m);
     ui.add_space(30.0);
+}
+
+/// LightCraft Classic: a mask's picture for its row in the list — what it selects, white on black, as Lightroom
+/// shows it. `None` for a mask that reads the photo's own tones or colours (the ranges, the sky) or has no
+/// selection yet: its row keeps the kind's icon. Drawn once and kept until the mask's shapes change.
+fn classic_mask_thumb(ctx: &egui::Context, session: &lightcraft_engine::Session, photo: PhotoId, m: &lightcraft_develop::Mask) -> Option<egui::TextureHandle> {
+    type Kept = std::sync::Arc<(Vec<lightcraft_develop::MaskComponent>, bool, egui::TextureHandle)>;
+    let drawn = |s: &MaskShape| match s {
+        MaskShape::Brush { .. } | MaskShape::Linear { .. } | MaskShape::Radial { .. } => true,
+        MaskShape::Object { seg, .. } | MaskShape::Prompt { seg, .. } => seg.is_some(),
+        _ => false,
+    };
+    if m.components.is_empty() || !m.components.iter().all(|c| drawn(&c.shape)) {
+        return None;
+    }
+    let key = egui::Id::unique(("classic-mask-thumb", photo, m.id));
+    if let Some(k) = ctx.data(|d| d.get_temp::<Kept>(key))
+        && k.0 == m.components
+        && k.1 == m.invert
+    {
+        return Some(k.2.clone());
+    }
+    let p = session.catalog.photo(photo)?;
+    let (pw, ph) = (p.width.max(1) as f32, p.height.max(1) as f32);
+    let k = 64.0 / pw.max(ph);
+    let (w, h) = (((pw * k).round() as usize).max(8), ((ph * k).round() as usize).max(8));
+    let frame = lightcraft_pipeline::geometry::Frame::new(p.width.max(1) as usize, p.height.max(1) as usize, &lightcraft_develop::DevelopSettings::default(), false);
+    let mut whole = m.clone();
+    whole.adjust.amount = 100.0;
+    let blank = lightcraft_raster::Rgb32f::new(w, h);
+    let flat = lightcraft_raster::Plane::new(w, h);
+    let alpha = lightcraft_pipeline::masks::evaluate_one(&whole, &frame, w, h, &blank, &flat, 0.0, None);
+    let px: Vec<egui::Color32> = alpha.data.iter().map(|a| egui::Color32::from_gray((a.clamp(0.0, 1.0).sqrt() * 255.0) as u8)).collect();
+    let tex = ctx.load_texture(format!("mask-thumb-{}", m.id), egui::ColorImage::new([w, h], px), egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp::<Kept>(key, std::sync::Arc::new((m.components.clone(), m.invert, tex.clone()))));
+    Some(tex)
 }
 
 /// Lightroom's groups of a mask's sliders, in its order.
@@ -479,8 +541,16 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
             // the mask's picture: its kind, white on black in a light frame
             let thumb = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 16.0), vec2(32.0, 32.0));
             ui.painter().rect(thumb, 0.0, Color32::BLACK, Stroke::new(if sel { 1.5 } else { 1.0 }, g(if sel { 0xe8 } else { 0x98 })), egui::StrokeKind::Inside);
-            let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
-            paint(ui.painter(), thumb.shrink(7.0), icon, Color32::WHITE);
+            if let Some(tex) = app.session.active().and_then(|id| classic_mask_thumb(ui.ctx(), &app.session, id, m)) {
+                // Lightroom's: the selection itself, white on black
+                let inner = thumb.shrink(1.5);
+                let sz = tex.size_vec2();
+                let k = (inner.width() / sz.x).min(inner.height() / sz.y);
+                egui::Image::new(&tex).paint_at(ui, Rect::from_center_size(inner.center(), sz * k));
+            } else {
+                let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
+                paint(ui.painter(), thumb.shrink(7.0), icon, Color32::WHITE);
+            }
             let ink = if !m.visible { g(0x80) } else if sel { g(0xf0) } else { g(0xc4) };
             let name = one_line(ui.painter(), &m.name, t.font(11.0), ink, r.width() - 52.0 - 50.0);
             ui.painter().galley(pos2(r.left() + 52.0, r.center().y - name.size().y / 2.0), name, ink);
@@ -1237,6 +1307,48 @@ mod mask_local_track {
 /// then its Amount, Boost and Transition (`lens_blur*` local adjustments, `mask.adjust`).
 fn lens_blur_block(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
     let a = &m.adjust;
+    if crate::classic::compact_sliders(ui.ctx()) {
+        // Lightroom's group: the heading (its eye switches the blur off, the values kept), the side, three rows
+        let t = Tokens::get(ui.ctx());
+        let (top, left, width) = (ui.cursor().top(), ui.cursor().left(), ui.available_width());
+        let open = classic_group_head(ui, &t, "Lens Blur");
+        let er = Rect::from_center_size(pos2(left + width - 16.0, top + 15.0), vec2(20.0, 20.0));
+        let eye = Hit::new("maskLensBlurOn", crate::i18n::tr("Lens Blur")).selected(!a.lens_blur_off).show_at(ui, er);
+        let ink = egui::Color32::from_gray(if eye.hovered() { 0xf0 } else { 0xa8 });
+        paint(ui.painter(), er.shrink(3.0), if a.lens_blur_off { Icon::EyeOff } else { Icon::Eye }, ink);
+        if eye.clicked() {
+            let mut v = json!({"lens_blur_off": !a.lens_blur_off});
+            if a.lens_blur_off && a.lens_blur <= 0.0 {
+                v["lens_blur"] = json!(50.0);
+            }
+            let _ = app.run("mask.adjust", json!({"values": v}));
+        }
+        if !open {
+            return;
+        }
+        let target = app.session.active().map(|id| (id, m.id));
+        ui.add_enabled_ui(!a.lens_blur_off, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 30, right: 14, top: 0, bottom: 4 }).show(ui, |ui| {
+                let items = [("Selection", "inside"), ("Outside", "outside")];
+                let side = if a.lens_blur_outside { 1 } else { 0 };
+                if let Some(i) = crate::widgets::segmented(ui, "maskLensBlurSide", &items, Some(side), 2)
+                    && i != side
+                {
+                    let mut v = json!({"lens_blur_outside": i == 1});
+                    if a.lens_blur <= 0.0 {
+                        v["lens_blur"] = json!(50.0);
+                    }
+                    let _ = app.run("mask.adjust", json!({"values": v}));
+                }
+            });
+            if let Some(target) = target {
+                for s in LENS_BLUR {
+                    classic_local_row(app, ui, target, s, local_get(a, s.id));
+                }
+            }
+        });
+        return;
+    }
     let open = !app.ui.section_folded("maskLensBlur");
     let (resp, toggled) = crate::widgets::section_header(ui, "maskLensBlur", "Lens Blur", open, Some(!a.lens_blur_off));
     if let Some(on) = toggled {

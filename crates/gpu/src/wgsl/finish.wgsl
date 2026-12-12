@@ -481,11 +481,14 @@ fn calibrate(c0: vec3<f32>) -> vec3<f32> {
     }
     let st = pf(F_SHADOW_TINT);
     if (st != 0.0) {
-        let y0 = lum2020(c);
-        let w = 1.0 - sstep(-5.0, -0.5, log2(max(y0, 1e-7) / 0.18));
-        c.y *= max(1.0 - SHADOW_TINT_K * st * w, 0.0);
-        let y1 = max(lum2020(c), 1e-9);
-        c = c * y0 / y1;
+        // `colorops::calibrate`: green down towards magenta, red and blue down towards green
+        let a = min(abs(st), 1.0);
+        if (st > 0.0) {
+            if (c.y > 0.0) { c.y *= max(1.0 - ST_KP * a / (1.0 + c.y / ST_CP), 0.0); }
+        } else {
+            if (c.x > 0.0) { c.x *= max(1.0 - ST_KN * a / (1.0 + c.x / ST_CN), 0.0); }
+            if (c.z > 0.0) { c.z *= max(1.0 - ST_KN * a / (1.0 + c.z / ST_CN), 0.0); }
+        }
     }
     return c;
 }

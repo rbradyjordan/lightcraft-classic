@@ -6,7 +6,7 @@ use lightcraft_color::Mat3;
 use lightcraft_develop::{Calibration, ChannelMixer, DevelopSettings, MixRow, Process};
 
 pub use craft_develop::colorops::{
-    CALIB_HUE, CALIB_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
+    CALIB_D, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
 };
 
 /// The colour tools' parameters, resolved once per render (fields are read by the GPU kernel).
