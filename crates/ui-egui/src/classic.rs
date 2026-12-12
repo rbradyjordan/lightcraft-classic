@@ -350,3 +350,19 @@ mod tests {
         assert!(fresh.left_panel);
     }
 }
+
+/// Lightroom's mark before a preset's name in the Presets panel: a small framed list. Drawn only under the Classic
+/// shell.
+pub fn preset_mark(ui: &egui::Ui, row: egui::Rect, selected: bool) {
+    if !compact_sliders(ui.ctx()) || !ui.is_rect_visible(row) {
+        return;
+    }
+    let ink = if selected { rgb(0x202020) } else { rgb(0xa8a8a8) };
+    let r = egui::Rect::from_center_size(egui::pos2(row.left() + 22.0, row.center().y), egui::vec2(11.0, 9.0));
+    let p = ui.painter();
+    p.rect_stroke(r, egui::CornerRadius::ZERO, egui::Stroke::new(1.0, ink), egui::StrokeKind::Inside);
+    p.line_segment([egui::pos2(r.left() + 3.5, r.top()), egui::pos2(r.left() + 3.5, r.bottom())], egui::Stroke::new(1.0, ink));
+    for dy in [3.0, 5.5] {
+        p.line_segment([egui::pos2(r.left(), r.top() + dy), egui::pos2(r.right(), r.top() + dy)], egui::Stroke::new(1.0, ink));
+    }
+}

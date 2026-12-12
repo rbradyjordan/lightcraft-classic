@@ -295,6 +295,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let resp =
                         sdk::PresetRow { favorites, preset: &pid, label: &name, selected: is_last, favorite: fav, thumbnails: thumbs, texture }
                             .show_at(ui, r);
+                    // LightCraft Classic: Lightroom's small preset mark before the name
+                    crate::classic::preset_mark(ui, r, is_last);
                     // Keep the actual SDK hit owner and egui's exact clipped interaction rect.
                     if !measuring {
                         crate::widgets::register_response(
