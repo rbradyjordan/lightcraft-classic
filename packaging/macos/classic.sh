@@ -29,5 +29,8 @@ codesign --force --sign - "$APP/Contents/MacOS/lcc-splash"
 codesign --force --sign - --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict "$APP"
 STAGE="$WORK/stage"; mkdir -p "$STAGE"; ditto "$APP" "$STAGE/$NAME.app"; ln -s /Applications "$STAGE/Applications"
+# the window Finder opens: the gradient background with its glass card, the two icons centred on it (dmg/classic-dmg.py)
+mkdir -p "$STAGE/.background"; cp "$HERE/dmg/classic-background.tiff" "$STAGE/.background/background.tiff"
+cp "$HERE/dmg/classic-layout.DS_Store" "$STAGE/.DS_Store"
 rm -f "$DMG"; hdiutil create -srcfolder "$STAGE" -volname "$NAME" -fs HFS+ -format UDZO "$DMG" >/dev/null
 echo "$DMG"

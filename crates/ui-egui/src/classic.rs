@@ -12,6 +12,7 @@
 use egui::Color32;
 
 pub mod layout;
+pub mod lrc;
 pub mod shell;
 
 use crate::shortcuts::Keymap;
@@ -25,6 +26,17 @@ fn rgb(v: u32) -> Color32 {
 /// a frame (`shell::show` sets it), off everywhere else.
 pub fn compact_sliders(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(compact_id())).unwrap_or(false)
+}
+
+static SHELL_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the Classic shell is what the window shows (for code with no `Context` at hand).
+pub(crate) fn shell_on() -> bool {
+    SHELL_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_shell_on(on: bool) {
+    SHELL_ON.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn set_compact_sliders(ctx: &egui::Context, on: bool) {
@@ -62,7 +74,13 @@ pub(crate) fn paint_slider(ui: &egui::Ui, track: egui::Rect, kind: &lightcraft_d
         let x = (track.left() + track.width() * i as f32 / 8.0).round() + 0.5;
         p.line_segment([pos2(x, y - 5.0), pos2(x, y - 3.0)], Stroke::new(1.0, rgb(0x6c6c6c)));
     }
-    // the thumb: Lightroom's teardrop, a grey drop with its point up, outlined dark
+    // the thumb: Lightroom's own image where this Mac has it, else the drawn teardrop
+    if enabled && lrc::paint(p, if hot { "DarkSliderThumbOver" } else { "DarkSliderThumb" }, pos2(thumb_x.round() + 0.5, y - 0.5), 1.0) {
+        return;
+    }
+    if !enabled && lrc::paint_tinted(p, "DarkSliderThumb", pos2(thumb_x.round() + 0.5, y - 0.5), 1.0, egui::Color32::from_white_alpha(120)) {
+        return;
+    }
     let (top, mid, bottom) = if !enabled { (0x6a, 0x62, 0x58) } else if hot { (0xd8, 0xc0, 0xa0) } else { (0xb0, 0x98, 0x74) };
     let x = thumb_x.round() + 0.5;
     let drop = |grow: f32| -> Vec<egui::Pos2> {
@@ -355,6 +373,9 @@ mod tests {
 /// shell.
 pub fn preset_mark(ui: &egui::Ui, row: egui::Rect, selected: bool) {
     if !compact_sliders(ui.ctx()) || !ui.is_rect_visible(row) {
+        return;
+    }
+    if lrc::paint(ui.painter(), "presettemplate", egui::pos2(row.left() + 22.0, row.center().y), 0.68) {
         return;
     }
     let ink = if selected { rgb(0x202020) } else { rgb(0xa8a8a8) };

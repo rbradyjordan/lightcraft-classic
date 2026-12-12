@@ -293,6 +293,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
     (
         "Window",
         &[
+            "view.classicLayout",
+            "---",
             "panel.edit",
             "panel.profiles",
             "panel.crop",

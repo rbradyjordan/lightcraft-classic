@@ -204,7 +204,12 @@ fn library_row_scope(ctx: &egui::Context) -> ThemeScope {
 /// Reuse the app’s light grid selection fill, with a slightly darker selected-hover state.
 /// Dark themes retain the original quiet fills and both families keep the SDK’s square shape.
 fn library_selection(kind: crate::theme::ThemeKind, t: &Tokens) -> (craft::theme::Rgba, craft::theme::Rgba, craft::theme::Rgba) {
-    let (selected, hover) = if kind.is_dark() { (t.canvas, t.inset) } else { (t.cell_selected, t.cell_selected.lerp_to_gamma(t.text, 0.06)) };
+    // (LightCraft Classic's canvas is Lightroom's mid-grey surround: its rows take the selected cell's grey)
+    let (selected, hover) = if kind == crate::theme::ThemeKind::Classic {
+        (t.cell_selected, t.hover)
+    } else if kind.is_dark() {
+        (t.canvas, t.inset)
+    } else { (t.cell_selected, t.cell_selected.lerp_to_gamma(t.text, 0.06)) };
     (selected.into(), hover.into(), t.text.into())
 }
 

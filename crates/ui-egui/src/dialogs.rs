@@ -269,6 +269,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
+        Dialog::Export { .. } if crate::classic::shell_on() => 820.0,
         Dialog::Export { .. } => 599.2,
         _ => 380.0,
     }

@@ -133,7 +133,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
-    ("view.classicLayout", "Classic Layout", None, "View"),
+    ("view.classicLayout", "Classic Layout", None, "Window"),
     ("view.pixelValues", "Pixel Values", None, "Window"),
     ("view.vectorscope", "Vectorscope", None, "Window"),
     ("view.waveform", "Waveform", None, "Window"),

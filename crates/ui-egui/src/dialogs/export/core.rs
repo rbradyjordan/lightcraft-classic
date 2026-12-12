@@ -16,6 +16,8 @@ use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw
 use crate::dialogs::frame::trailing_button_row;
 use crate::state::Dialog;
 
+mod classic;
+
 /// Never publish automation hits from a speculative layout pass.
 fn register(id: impl Into<String>, response: &egui::Response) {
     if !craft::ui::runtime::measure::active(&response.ctx) {
@@ -174,6 +176,10 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    // LightCraft Classic: Lightroom's Export window
+    if crate::classic::shell_on() {
+        return classic::body(app, ui, t, dlg);
+    }
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }

@@ -527,6 +527,7 @@ impl LightcraftApp {
         }
         // The framework allocates the real title/search bar, tool rail and workspace regions.
         // The saved docking model still owns all panel placement inside that workspace.
+        classic::set_shell_on(classic::layout::on(self));
         if classic::layout::on(self) {
             // LightCraft Classic: Lightroom Classic's window, composed from the same panels
             classic::shell::show(self, background);

@@ -202,18 +202,39 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // amount slider (applies to the last applied preset)
         let amt_id = egui::Id::unique("preset-amount");
         let last: Option<AppliedPreset> = ui.data(|d| d.get_temp(amt_id));
+        let spec = ControlSpec {
+            id: "presetAmount",
+            label: "Amount",
+            section: Section::Profile,
+            min: 0.0,
+            max: 200.0,
+            default: 100.0,
+            step: 1.0,
+            decimals: 0,
+            track: Track::Plain,
+        };
+        if classic {
+            // Lightroom's box over the list: "Preset : <name>", then Amount (idle until a preset is applied)
+            let current = last.as_ref().filter(|last| last.is_current(&app.session));
+            let name = current.and_then(|last| app.session.presets.iter().find(|p| p.id == last.id).map(|p| p.name.clone()));
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            let y = r.center().y + 1.0;
+            let label = ui.painter().text(pos2(r.left() + 14.0, y), Align2::LEFT_CENTER, format!("{} :", crate::i18n::tr("Preset")), t.font(12.0), t.text_dim);
+            let room = r.right() - label.right() - 22.0;
+            let shown = name.unwrap_or_else(|| crate::i18n::tr("None").to_string());
+            ui.painter().with_clip_rect(Rect::from_min_max(pos2(label.right(), r.top()), pos2(label.right() + 8.0 + room, r.bottom())).intersect(ui.clip_rect())).text(
+                pos2(label.right() + 8.0, y),
+                Align2::LEFT_CENTER,
+                shown,
+                t.font(12.0),
+                t.text,
+            );
+            if current.is_none() {
+                slider(ui, &spec, 100.0, false, None);
+                divider(ui);
+            }
+        }
         if let Some(last) = last.clone().filter(|last| last.is_current(&app.session)) {
-            let spec = ControlSpec {
-                id: "presetAmount",
-                label: "Amount",
-                section: Section::Profile,
-                min: 0.0,
-                max: 200.0,
-                default: 100.0,
-                step: 1.0,
-                decimals: 0,
-                track: Track::Plain,
-            };
             let out = slider(ui, &spec, last.amount, true, None);
             if let Some(v) = out.value
                 && !measuring
@@ -237,7 +258,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let active = app.session.active();
         let marked = AppliedByPhoto::of(ui.ctx(), &app.session, active);
         let thumbs = app.ui.preset_thumbs && active.is_some();
-        let row_h = if thumbs { 54.0 } else { 26.0 };
+        let row_h = if thumbs { 54.0 } else if classic { 21.0 } else { 26.0 };
         let groups = grouped(ui.ctx(), &app.session.presets);
         let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -249,7 +270,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // the Favorites section opens and closes apart from a user group named "Favorites"
                 let open_id = egui::Id::unique(("preset-group", favorites, &g));
                 let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(true);
-                let (_, r) = ui.allocate_space(vec2(ui.available_width(), 32.0));
+                let (_, r) = ui.allocate_space(vec2(ui.available_width(), if classic { 23.0 } else { 32.0 }));
                 let shown = sdk::group_row(ui, r, favorites, &g, crate::i18n::builtin_label(&g, builtin), open);
                 let resp = shown.response;
                 // outside the `presetGroup:` ids, which a user group of any name can take
@@ -427,16 +448,20 @@ struct Group {
 /// list changed (its generation).
 fn grouped(ctx: &egui::Context, presets: &PresetList) -> Arc<Vec<Group>> {
     let id = egui::Id::unique("presets-grouped");
-    if let Some((generation, groups)) = ctx.data(|d| d.get_temp::<(u64, Arc<Vec<Group>>)>(id))
+    // LightCraft Classic lists presets as Lightroom does: see `classic_order`
+    let classic = crate::classic::compact_sliders(ctx);
+    if let Some((generation, was_classic, groups)) = ctx.data(|d| d.get_temp::<(u64, bool, Arc<Vec<Group>>)>(id))
         && generation == presets.generation()
+        && was_classic == classic
     {
         return groups;
     }
     let mut by_name: BTreeMap<&str, Group> = BTreeMap::new();
     // LightCraft Classic: a Look profile file is a profile (Profile Browser), not a preset
     for (i, p) in presets.iter().enumerate().filter(|(_, p)| !p.is_look_profile()) {
-        let g = by_name.entry(&p.group).or_insert_with(|| Group {
-            name: p.group.clone(),
+        let name = if classic && !p.builtin { classic_group(&p.group) } else { p.group.as_str() };
+        let g = by_name.entry(name).or_insert_with(|| Group {
+            name: name.to_string(),
             builtin: false,
             user: false,
             favorites: false,
@@ -449,9 +474,70 @@ fn grouped(ctx: &egui::Context, presets: &PresetList) -> Arc<Vec<Group>> {
     // starred presets first, in their own section, as Profiles does
     let starred: Vec<usize> = presets.iter().enumerate().filter(|(_, p)| p.favorite && !p.is_look_profile()).map(|(i, _)| i).collect();
     let favorites = (!starred.is_empty()).then(|| Group { name: "Favorites".into(), builtin: true, user: false, favorites: true, items: starred });
-    let groups = Arc::new(favorites.into_iter().chain(by_name.into_values()).collect::<Vec<_>>());
-    ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), groups.clone())));
+    let mut listed: Vec<Group> = by_name.into_values().collect();
+    if classic {
+        classic_order(&mut listed, presets);
+    } else {
+        // the stock Adaptive groups (LightCraft Classic's, first in Lightroom's list) follow the others here
+        listed.sort_by_key(|g| g.builtin && g.name.starts_with("Adaptive: "));
+    }
+    let groups = Arc::new(favorites.into_iter().chain(listed).collect::<Vec<_>>());
+    ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), classic, groups.clone())));
     groups
+}
+
+/// LightCraft Classic: the group a user preset is listed under. Presets that came in with no group of their own
+/// (Lightroom's "User Presets"; here the importer's catch-all names) are listed together under that name.
+fn classic_group(group: &str) -> &str {
+    match group {
+        "" | "Imported Presets" | "ImportedSettings" | "Imported Settings" => "User Presets",
+        g => g,
+    }
+}
+
+/// LightCraft Classic: Lightroom's order. The user's groups first, by name, then the stock groups in their own
+/// order; a user group's presets by name. Names compare without case and with numbers as numbers
+/// ("Coffee 2" before "Coffee 10").
+fn classic_order(groups: &mut [Group], presets: &PresetList) {
+    let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+    for g in groups.iter_mut().filter(|g| !g.builtin) {
+        g.items.sort_by(|a, b| natural(names[*a], names[*b]));
+    }
+    groups.sort_by(|a, b| a.builtin.cmp(&b.builtin).then_with(|| if a.builtin { std::cmp::Ordering::Equal } else { natural(&a.name, &b.name) }));
+}
+
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.trim().chars().peekable(), b.trim().chars().peekable());
+    let number = |it: &mut std::iter::Peekable<std::str::Chars>| {
+        let mut n = 0u64;
+        while let Some(d) = it.peek().and_then(|c| c.to_digit(10)) {
+            n = n.saturating_mul(10).saturating_add(d as u64);
+            it.next();
+        }
+        n
+    };
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let o = number(&mut x).cmp(&number(&mut y));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                let o = c.to_lowercase().cmp(d.to_lowercase());
+                if o != Ordering::Equal {
+                    return o;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
 }
 
 /// The part of a `size` image that covers `r` (centre crop), as texture coordinates.
