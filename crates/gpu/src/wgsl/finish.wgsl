@@ -394,10 +394,124 @@ fn point_color(k: u32, lch: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(l, c, h);
 }
 
+// `colorops::mix_curve`.
+fn mix_curve(x: f32) -> f32 {
+    if (x >= 1.0) {
+        return x;
+    }
+    let lx = log2(max(x, 1e-9));
+    if (lx <= -8.0) {
+        return exp2(lx + MIX_CURVE[0] + 8.0);
+    }
+    let t = (lx + 8.0) * 4.0;
+    let i = min(u32(t), 31u);
+    let f = t - f32(i);
+    return exp2(MIX_CURVE[i] + (MIX_CURVE[i + 1u] - MIX_CURVE[i]) * f);
+}
+
+// `colorops::mix_uncurve`.
+fn mix_uncurve(y: f32) -> f32 {
+    if (y >= 1.0) {
+        return y;
+    }
+    let ly = log2(max(y, 1e-9));
+    if (ly <= MIX_CURVE[0]) {
+        return exp2(ly - MIX_CURVE[0] - 8.0);
+    }
+    var lo = 0u;
+    var hi = 32u;
+    while (hi - lo > 1u) {
+        let mid = (lo + hi) / 2u;
+        if (MIX_CURVE[mid] <= ly) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let f = (ly - MIX_CURVE[lo]) / max(MIX_CURVE[hi] - MIX_CURVE[lo], 1e-6);
+    return exp2((f32(lo) + f) * 0.25 - 8.0);
+}
+
+// `colorops::classic_mix`: Camera Raw's colour mixer on linear ProPhoto.
+fn classic_mix(p0: vec3<f32>) -> vec3<f32> {
+    let p = max(p0, vec3<f32>(0.0));
+    let mx = max(p.x, max(p.y, p.z));
+    let mn = min(p.x, min(p.y, p.z));
+    let d = mx - mn;
+    if (mx <= 1e-7 || d <= 1e-7 * mx) {
+        return p;
+    }
+    var h = 0.0;
+    if (mx == p.x) {
+        h = rem_euclid((p.y - p.z) / d, 6.0);
+    } else if (mx == p.y) {
+        h = (p.z - p.x) / d + 2.0;
+    } else {
+        h = (p.x - p.y) / d + 4.0;
+    }
+    h *= 60.0;
+    var th = 0.0;
+    var ts = 0.0;
+    var tl = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let a = MIX_C[i];
+        let span = rem_euclid(MIX_C[(i + 1u) % 8u] - a, 360.0);
+        let dd = rem_euclid(h - a, 360.0);
+        if (dd <= span) {
+            let s = 0.5 - 0.5 * cos(dd / span * PI);
+            let j = (i + 1u) % 8u;
+            let hi = pf(F_UMIX_H + i);
+            let hj = pf(F_UMIX_H + j);
+            th = (1.0 - s) * hi * select(MIX_HN[i], MIX_HP[i], hi >= 0.0) + s * hj * select(MIX_HN[j], MIX_HP[j], hj >= 0.0);
+            ts = (1.0 - s) * pf(F_UMIX_S + i) + s * pf(F_UMIX_S + j);
+            tl = (1.0 - s) * pf(F_UMIX_L + i) + s * pf(F_UMIX_L + j);
+            break;
+        }
+    }
+    var v = mix_uncurve(mx);
+    var lo = mix_uncurve(mn);
+    if (ts < 0.0) {
+        let g = 0.5 * (v + lo);
+        let k = max(1.0 + ts, 0.0);
+        v = g + k * (v - g);
+        lo = g + k * (lo - g);
+    } else if (ts > 0.0) {
+        let s = 1.0 - lo / v;
+        lo *= clamp(1.0 - s * (MIX_SAT[0] * ts + MIX_SAT[1] * ts * ts) / (1.0 + MIX_SAT[2] * s * ts), 0.0, 1.0);
+    }
+    if (tl != 0.0) {
+        let s = max(1.0 - lo / max(v, 1e-9), 0.0);
+        let k = select(3u, 0u, tl > 0.0);
+        let vb = min(v, 1.0);
+        let s2 = clamp(s * (1.0 + tl * MIX_LUM[select(7u, 6u, tl > 0.0)] * pow(vb, MIX_LUM[8])), 0.0, 1.0);
+        v *= exp2(tl * MIX_LUM[k] * pow(s, MIX_LUM[k + 1u]) * pow(vb, MIX_LUM[k + 2u]));
+        lo = v * (1.0 - s2);
+    }
+    v = mix_curve(v);
+    lo = min(mix_curve(lo), v);
+    h = rem_euclid(h + th, 360.0) / 60.0;
+    let i = min(u32(h), 5u);
+    let f = h - f32(i);
+    let up = lo + (v - lo) * f;
+    let down = lo + (v - lo) * (1.0 - f);
+    switch i {
+        case 0u { return vec3<f32>(v, up, lo); }
+        case 1u { return vec3<f32>(down, v, lo); }
+        case 2u { return vec3<f32>(lo, v, up); }
+        case 3u { return vec3<f32>(lo, down, v); }
+        case 4u { return vec3<f32>(up, lo, v); }
+        default { return vec3<f32>(v, lo, down); }
+    }
+}
+
 // `ColorOps::apply`.
-fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
+fn color_ops(rgb_in: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     if (pu(F_OPS_IDENTITY) != 0u && local_sat == 0.0 && local_hue == 0.0) {
-        return rgb;
+        return rgb_in;
+    }
+    var rgb = rgb_in;
+    if (pu(F_UMIX) != 0u) {
+        rgb = mul3(PRO_TO_2020, classic_mix(mul3(PRO_FROM_2020, rgb)));
     }
     let lab0 = oklab(rgb);
     var l = lab0.x;

@@ -79,6 +79,143 @@ pub fn base_mix() -> &'static [f64; 24] {
     ]
 }
 
+/// LightCraft Classic: Camera Raw's colour mixer, as measured. A synthetic raw chart (every hue, saturation
+/// and value) was rendered through Camera Raw with one slider at ±50 / ±100; its tone curve was read from a
+/// grey ramp and undone. In scene-linear ProPhoto HSV the response is the same at every saturation and value:
+/// eight bands at fixed hues with raised-cosine weights between neighbours; Hue turns the hue by a fixed
+/// angle per band and direction; Saturation − blends towards (max + min) / 2, + lowers the smallest channel;
+/// Luminance is an exposure change that grows with saturation and value.
+pub const MIX_CENTRES: [f32; 8] = [0.0, 30.0, 55.0, 95.0, 160.0, 230.0, 275.0, 330.0];
+/// Degrees of ProPhoto hue at +100 and at −100, per band.
+pub const MIX_HUE: [[f32; 8]; 2] = [[29.36, 30.62, 37.68, 59.13, 63.31, 41.94, 49.57, 31.72], [28.96, 24.41, 30.86, 36.64, 57.73, 62.27, 38.50, 49.07]];
+/// Saturation +: the smallest channel times `1 − S·(a·t + b·t²) / (1 + c·S·t)`.
+pub const MIX_SAT: [f32; 3] = [0.7458, 0.4735, 0.2498];
+/// Luminance: stops = `t · k · S^q · V^r` with (k, q, r) for + and for −; the saturation follows by
+/// `1 + t · c · V^e` with [6] c for +, [7] c for −, [8] e.
+pub const MIX_LUM: [f32; 9] = [4.365, 0.7597, 0.5825, 7.9024, 0.8736, 0.7179, -0.2702, -0.347, 0.7516];
+/// Camera Raw's default tone curve, log2(out) at log2(in) = −8, −7.75 … 0: the mixer sees the picture after
+/// the tone stage here, so it works on the scene values this curve gives back.
+pub const MIX_CURVE: [f32; 33] = [
+    -8.4937, -8.2437, -7.9937, -7.7437, -7.5204, -7.1953, -6.9284, -6.5859, -6.2303, -5.908, -5.5121, -5.1386, -4.7756, -4.4012, -4.0408, -3.6904, -3.3637,
+    -2.9934, -2.648, -2.3202, -1.9885, -1.688, -1.4076, -1.1738, -0.9598, -0.7635, -0.5841, -0.4451, -0.3127, -0.1987, -0.1109, -0.0382, 0.0,
+];
+
+/// [`MIX_CURVE`] forwards: scene → display (identity from 1 up, a straight line below the table).
+#[inline]
+pub fn mix_curve(x: f32) -> f32 {
+    if x >= 1.0 {
+        return x;
+    }
+    let lx = x.max(1e-9).log2();
+    if lx <= -8.0 {
+        return (lx + MIX_CURVE[0] + 8.0).exp2();
+    }
+    let t = (lx + 8.0) * 4.0;
+    let i = (t as usize).min(31);
+    let f = t - i as f32;
+    (MIX_CURVE[i] + (MIX_CURVE[i + 1] - MIX_CURVE[i]) * f).exp2()
+}
+
+/// [`MIX_CURVE`] backwards: display → scene.
+#[inline]
+pub fn mix_uncurve(y: f32) -> f32 {
+    if y >= 1.0 {
+        return y;
+    }
+    let ly = y.max(1e-9).log2();
+    if ly <= MIX_CURVE[0] {
+        return (ly - MIX_CURVE[0] - 8.0).exp2();
+    }
+    let (mut lo, mut hi) = (0usize, 32usize);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if MIX_CURVE[mid] <= ly {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let f = (ly - MIX_CURVE[lo]) / (MIX_CURVE[hi] - MIX_CURVE[lo]).max(1e-6);
+    ((lo as f32 + f) * 0.25 - 8.0).exp2()
+}
+
+/// Raised-cosine weights of ProPhoto hue `h` (degrees, 0..360) over [`MIX_CENTRES`].
+#[inline]
+pub fn mix_weights(h: f32) -> [f32; 8] {
+    let mut w = [0.0f32; 8];
+    for i in 0..8 {
+        let a = MIX_CENTRES[i];
+        let span = (MIX_CENTRES[(i + 1) % 8] - a).rem_euclid(360.0);
+        let d = (h - a).rem_euclid(360.0);
+        if d <= span {
+            let s = 0.5 - 0.5 * (d / span * PI).cos();
+            w[i] += 1.0 - s;
+            w[(i + 1) % 8] += s;
+            break;
+        }
+    }
+    w
+}
+
+/// The colour mixer's sliders (−1..1: hue, saturation, luminance per band) on linear ProPhoto `p` after the
+/// tone stage.
+#[inline]
+pub fn classic_mix(p: [f32; 3], m: &[[f32; 8]; 3]) -> [f32; 3] {
+    let p = p.map(|v| v.max(0.0));
+    let mx = p[0].max(p[1]).max(p[2]);
+    let mn = p[0].min(p[1]).min(p[2]);
+    let d = mx - mn;
+    if mx <= 1e-7 || d <= 1e-7 * mx {
+        return p;
+    }
+    let mut h = if mx == p[0] {
+        ((p[1] - p[2]) / d).rem_euclid(6.0)
+    } else if mx == p[1] {
+        (p[2] - p[0]) / d + 2.0
+    } else {
+        (p[0] - p[1]) / d + 4.0
+    } * 60.0;
+    let w = mix_weights(h);
+    let (mut th, mut ts, mut tl) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..8 {
+        th += w[i] * m[0][i] * if m[0][i] >= 0.0 { MIX_HUE[0][i] } else { MIX_HUE[1][i] };
+        ts += w[i] * m[1][i];
+        tl += w[i] * m[2][i];
+    }
+    let (mut v, mut lo) = (mix_uncurve(mx), mix_uncurve(mn));
+    if ts < 0.0 {
+        let g = 0.5 * (v + lo);
+        let k = (1.0 + ts).max(0.0);
+        v = g + k * (v - g);
+        lo = g + k * (lo - g);
+    } else if ts > 0.0 {
+        let s = 1.0 - lo / v;
+        lo *= (1.0 - s * (MIX_SAT[0] * ts + MIX_SAT[1] * ts * ts) / (1.0 + MIX_SAT[2] * s * ts)).clamp(0.0, 1.0);
+    }
+    if tl != 0.0 {
+        let s = (1.0 - lo / v.max(1e-9)).max(0.0);
+        let k = if tl > 0.0 { 0 } else { 3 };
+        let vb = v.min(1.0);
+        let s2 = (s * (1.0 + tl * MIX_LUM[if tl > 0.0 { 6 } else { 7 }] * vb.powf(MIX_LUM[8]))).clamp(0.0, 1.0);
+        v *= (tl * MIX_LUM[k] * s.powf(MIX_LUM[k + 1]) * vb.powf(MIX_LUM[k + 2])).exp2();
+        lo = v * (1.0 - s2);
+    }
+    let (v, lo) = (mix_curve(v), mix_curve(lo).min(mix_curve(v)));
+    h = (h + th).rem_euclid(360.0) / 60.0;
+    let i = (h as usize).min(5);
+    let f = h - i as f32;
+    let up = lo + (v - lo) * f;
+    let down = lo + (v - lo) * (1.0 - f);
+    match i {
+        0 => [v, up, lo],
+        1 => [down, v, lo],
+        2 => [lo, v, up],
+        3 => [lo, down, v],
+        4 => [up, lo, v],
+        _ => [v, lo, down],
+    }
+}
+
 /// OkLCh hue (radians) of each colour-mixer band centre.
 pub fn band_hues() -> &'static [f32; 8] {
     static H: OnceLock<[f32; 8]> = OnceLock::new();
@@ -207,6 +344,11 @@ pub struct ColorOps {
     pub sat: [f32; 8],
     pub lum: [f32; 8],
     pub mixer: bool,
+    /// LightCraft Classic: the mixer's own sliders (−1..1: hue, saturation, luminance), applied by
+    /// [`classic_mix`] ahead of everything else; `hue` / `sat` / `lum` above carry the raw base only.
+    pub user_mix: Option<[[f32; 8]; 3]>,
+    /// Linear Rec.2020 ↔ linear ProPhoto.
+    pub pro: ([[f32; 3]; 3], [[f32; 3]; 3]),
     /// Point Color samples that change something (applied after the mixer).
     pub points: Vec<PointK>,
     pub bw: Option<[f32; 8]>,
@@ -233,13 +375,16 @@ impl ColorOps {
         ColorOps {
             vibrance: (s.color.vibrance / 100.0) as f32,
             saturation: (s.color.saturation / 100.0) as f32,
-            hue: std::array::from_fn(|i| ((bands[i].hue + base[i]) / 100.0) as f32 * classic()[8]),
+            hue: std::array::from_fn(|i| (base[i] / 100.0) as f32 * classic()[8]),
             sat: std::array::from_fn(|i| {
-                let v = bands[i].sat + base[8 + i];
+                let v = base[8 + i];
                 (v / 100.0) as f32 * if v >= 0.0 { classic()[9] } else { classic()[10] }
             }),
-            lum: std::array::from_fn(|i| ((bands[i].lum + base[16 + i]) / 100.0) as f32 * classic()[11]),
-            mixer: !s.mixer.is_neutral() || raw,
+            lum: std::array::from_fn(|i| (base[16 + i] / 100.0) as f32 * classic()[11]),
+            mixer: raw,
+            user_mix: (!s.mixer.is_neutral() && !is_bw(s))
+                .then(|| [bands.map(|b| (b.hue / 100.0) as f32), bands.map(|b| (b.sat / 100.0) as f32), bands.map(|b| (b.lum / 100.0) as f32)]),
+            pro: crate::light_v3::prophoto_matrices(),
             points: if is_bw(s) {
                 Vec::new()
             } else {
@@ -258,7 +403,7 @@ impl ColorOps {
     }
 
     pub fn is_identity(&self) -> bool {
-        self.vibrance == 0.0 && self.saturation == 0.0 && !self.mixer && self.points.is_empty() && self.bw.is_none() && self.grading.is_none()
+        self.vibrance == 0.0 && self.saturation == 0.0 && !self.mixer && self.user_mix.is_none() && self.points.is_empty() && self.bw.is_none() && self.grading.is_none()
     }
 
     /// `local_sat` (−1..1) and `local_hue` (radians) come from masks.
@@ -267,6 +412,13 @@ impl ColorOps {
         if self.is_identity() && local_sat == 0.0 && local_hue == 0.0 {
             return rgb;
         }
+        let rgb = match &self.user_mix {
+            Some(m) => {
+                let mul = |a: &[[f32; 3]; 3], c: [f32; 3]| a.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2]);
+                mul(&self.pro.1, classic_mix(mul(&self.pro.0, rgb), m))
+            }
+            None => rgb,
+        };
         let lab = oklab_from_2020(rgb);
         // only chroma changes (vibrance / saturation, maybe grading): scale a, b directly — the same
         // result as the OkLCh round trip without its sin / cos (and atan2 unless vibrance needs the hue)
@@ -476,6 +628,45 @@ mod tests {
         // (LightCraft Classic: −100 leaves the trace of colour Camera Raw's does)
         assert!(cb < 0.035, "{cb}");
         assert!((cr - cr0).abs() < 0.01);
+    }
+
+    #[test]
+    fn classic_mix_follows_camera_raw() {
+        let mut m = [[0.0f32; 8]; 3];
+        let red = [0.4f32, 0.1, 0.1];
+        let grey = [0.3f32; 3];
+        let blue = [0.1f32, 0.15, 0.5];
+        // nothing set: the picture comes back (to the precision of the tone table)
+        for c in [red, grey, blue] {
+            let o = classic_mix(c, &m);
+            assert!((0..3).all(|i| (o[i] - c[i]).abs() < 2e-4), "{o:?}");
+        }
+        // Red hue +100 turns red towards orange by its measured angle, and leaves grey and blue alone
+        m[0][0] = 1.0;
+        let o = classic_mix(red, &m);
+        let hue = (o[1] - o[2]) / (o[0] - o[2]) * 60.0;
+        assert!((hue - MIX_HUE[0][0]).abs() < 0.5, "{hue}");
+        assert_eq!(classic_mix(grey, &m), grey);
+        let o = classic_mix(blue, &m);
+        assert!((0..3).all(|i| (o[i] - blue[i]).abs() < 2e-4));
+        // Red saturation −100 leaves a grey; +100 lowers only the smallest channels
+        m = [[0.0; 8]; 3];
+        m[1][0] = -1.0;
+        let o = classic_mix(red, &m);
+        assert!((o[0] - o[1]).abs() < 1e-4 && o[0] > 0.1 && o[0] < 0.4, "{o:?}");
+        m[1][0] = 1.0;
+        let o = classic_mix(red, &m);
+        assert!((o[0] - 0.4).abs() < 2e-4 && o[1] < 0.09, "{o:?}");
+        // Red luminance: brighter up, darker down
+        m = [[0.0; 8]; 3];
+        m[2][0] = 1.0;
+        assert!(classic_mix(red, &m)[0] > 0.45);
+        m[2][0] = -1.0;
+        assert!(classic_mix(red, &m)[0] < 0.35);
+        // the curve and its inverse agree
+        for x in [0.001f32, 0.02, 0.18, 0.6, 0.99, 1.5] {
+            assert!((mix_uncurve(mix_curve(x)) / x - 1.0).abs() < 1e-3, "{x}");
+        }
     }
 
     #[test]

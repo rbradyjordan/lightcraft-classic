@@ -57,6 +57,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("MIX_HUE", 8),
     ("MIX_SAT", 8),
     ("MIX_LUM", 8),
+    ("UMIX", 1),
+    ("UMIX_H", 8),
+    ("UMIX_S", 8),
+    ("UMIX_L", 8),
     ("NPC", 1),
     ("PC", 8 * POINT_WORDS),
     ("BW", 1),
@@ -404,6 +408,12 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.fs("MIX_HUE", &ops.hue);
     p.fs("MIX_SAT", &ops.sat);
     p.fs("MIX_LUM", &ops.lum);
+    if let Some(m) = &ops.user_mix {
+        p.b("UMIX", true);
+        p.fs("UMIX_H", &m[0]);
+        p.fs("UMIX_S", &m[1]);
+        p.fs("UMIX_L", &m[2]);
+    }
     p.u("NPC", ops.points.len().min(8) as u32);
     let pc: Vec<f32> = ops.points.iter().take(8).flat_map(|k| k.words()).collect();
     p.fs("PC", &pc);

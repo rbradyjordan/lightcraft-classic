@@ -448,6 +448,16 @@ fn constants() -> String {
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     let st = lightcraft_pipeline::colorops::SHADOW_TINT;
     s += &format!("const ST_KP: f32 = {:?};\nconst ST_CP: f32 = {:?};\nconst ST_KN: f32 = {:?};\nconst ST_CN: f32 = {:?};\n", st[0], st[1], st[2], st[3]);
+    {
+        use lightcraft_pipeline::colorops::{MIX_CENTRES, MIX_CURVE, MIX_HUE, MIX_LUM, MIX_SAT};
+        let arr = |name: &str, v: &[f32]| format!("const {name} = array<f32, {}>({});\n", v.len(), v.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(", "));
+        s += &arr("MIX_C", &MIX_CENTRES);
+        s += &arr("MIX_HP", &MIX_HUE[0]);
+        s += &arr("MIX_HN", &MIX_HUE[1]);
+        s += &arr("MIX_SAT", &MIX_SAT);
+        s += &arr("MIX_LUM", &MIX_LUM);
+        s += &arr("MIX_CURVE", &MIX_CURVE);
+    }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());
     use lightcraft_pipeline::output::{PROOF_DEST_WARNING, PROOF_DISPLAY_WARNING};
