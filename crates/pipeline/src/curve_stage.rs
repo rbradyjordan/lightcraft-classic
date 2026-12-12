@@ -223,6 +223,20 @@ fn monotone(lut: &mut Lut1) {
     }
 }
 
+/// The Classic base tone correction (sRGB-encoded in, out).
+const CLASSIC_BASE: [(f64, f64); 10] = [
+    (0.0, 0.0),
+    (0.03, 0.0238),
+    (0.08, 0.0553),
+    (0.16, 0.1304),
+    (0.28, 0.2658),
+    (0.42, 0.4215),
+    (0.58, 0.6023),
+    (0.74, 0.7753),
+    (0.88, 0.9165),
+    (1.0, 1.0),
+];
+
 impl CurveStage {
     /// The stage for `s`: `None` before V18, or when Whites, the parametric curve and every point curve are neutral.
     pub fn new(s: &DevelopSettings) -> Option<CurveStage> {
@@ -234,7 +248,9 @@ impl CurveStage {
         let master = !ToneCurve::point_curve_is_identity(&c.master);
         let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
         let w = whites(s.light.whites);
-        if w.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) {
+        // LightCraft Classic: a raw's base tone is brought to Adobe Color's (fitted on six photos against Camera Raw)
+        let classic_base = s.wb.scale == lightcraft_develop::WbScale::Kelvin;
+        if w.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) && !classic_base {
             return None;
         }
         let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
@@ -244,6 +260,9 @@ impl CurveStage {
         }
         if master {
             base = MonotoneCurve::new(&to_pts(&c.master)).to_lut(N).compose_len(&base, N);
+        }
+        if classic_base {
+            base = MonotoneCurve::new(&CLASSIC_BASE).to_lut(N).compose_len(&base, N);
         }
         let per = [&c.red, &c.green, &c.blue];
         let chan = std::array::from_fn(|i| match per.get(i) {

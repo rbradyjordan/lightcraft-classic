@@ -628,7 +628,10 @@ impl Photo {
         if self.develops_raw() && !relative {
             d.wb.scale = lightcraft_develop::WbScale::Kelvin;
         }
-        if self.embedded_lens.is_some() {
+        // LightCraft Classic: like Lightroom, the file's own lens data is applied by default only for lenses
+        // whose corrections are built in (native mirrorless lenses), not for adapted SLR lenses (Canon EF / EF-S)
+        let adapted = self.meta.lens.starts_with("EF") && !self.meta.lens.starts_with("EF-M");
+        if self.embedded_lens.is_some() && !adapted {
             d.optics.lens_profile = true;
         }
         if self.proraw_local_tone && self.develops_raw() {

@@ -934,15 +934,22 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
 /// [hl from, hl to, hl −, hl +, sh from, sh to, sh +, sh −, sh power]
 const HS_FIT: [f32; 9] = [-7.11, 8.56, 0.669, 0.695, -7.76, 3.65, 3.686, 2.758, 1.864];
 
+/// Negative Shadows: [from, to, gain, power] of its own weight (it reaches further into the midtones).
+const SH_NEG_FIT: [f32; 4] = [-7.76, 3.65, 2.758, 1.864];
+fn sh_neg() -> &'static [f32; 4] {
+    &SH_NEG_FIT
+}
+
 fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
         let k = HS_FIT;
-        let shadow_weight = 1.0 - smooth(k[4], k[5], base);
+        let n = sh_neg();
+        let shadow_weight = if shadows >= 0.0 { (1.0 - smooth(k[4], k[5], base)).powf(k[8]) * k[6] } else { (1.0 - smooth(n[0], n[1], base)).powf(n[3]) * n[2] };
         let highlight_weight = smooth(k[0], k[1], base);
-        delta += shadows * (if shadows >= 0.0 { k[6] } else { k[7] }) * shadow_weight.powf(k[8])
+        delta += shadows * shadow_weight
             + highlights * (if highlights >= 0.0 { k[3] } else { k[2] }) * highlight_weight;
     }
     if l_wh != 0.0 {
