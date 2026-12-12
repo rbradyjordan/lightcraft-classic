@@ -712,7 +712,7 @@ enum OnScreen {
 fn develop_on_screen(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> OnScreen {
     // (LightCraft Classic: Glow is laid over pixels, so a photo with it is not handed over as a texture)
     #[cfg(not(target_arch = "wasm32"))]
-    if crate::classic_glow::active(s).is_some() {
+    if crate::classic_glow::any(s) {
         return OnScreen::Pixels(develop(src, info, s, req, stages, true));
     }
     #[cfg(not(target_arch = "wasm32"))]

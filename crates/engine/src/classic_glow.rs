@@ -262,10 +262,51 @@ pub fn active(s: &DevelopSettings) -> Option<Glow> {
     (!s.glow.is_off() && s.section_enabled("effects")).then_some(s.glow)
 }
 
+/// The Glows inside masks that draw: the mask is there, shown and selects something.
+pub fn active_in_masks(s: &DevelopSettings) -> Vec<(u32, Glow)> {
+    s.mask_glow
+        .iter()
+        .filter(|g| !g.glow.is_off() && s.masks.iter().any(|m| m.id == g.mask && m.visible && !m.components.is_empty()))
+        .map(|g| (g.mask, g.glow))
+        .collect()
+}
+
+/// Whether any Glow draws (the photo's or a mask's): such a photo is finished on the CPU.
+pub fn any(s: &DevelopSettings) -> bool {
+    active(s).is_some() || !active_in_masks(s).is_empty()
+}
+
+/// One Glow laid over the photo: everywhere, or by a mask's selection (one channel, 0..1, the whole frame).
+struct Pass {
+    layers: Layers,
+    alpha: Option<Img>,
+}
+
+/// Every pass at (`u`, `v`) of the frame over the linear pixel `px`.
+#[inline]
+fn over_all(passes: &[Pass], u: f32, v: f32, px: &mut [f32; 3]) {
+    for p in passes {
+        match &p.alpha {
+            None => p.layers.over(u, v, px),
+            Some(a) => {
+                let mut al = [0.0f32];
+                a.at(u * a.w as f32 - 0.5, v * a.h as f32 - 0.5, &mut al);
+                if al[0] > 0.002 {
+                    let mut lit = *px;
+                    p.layers.over(u, v, &mut lit);
+                    for c in 0..3 {
+                        px[c] += (lit[c] - px[c]) * al[0].min(1.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 type Key = (usize, usize, usize, u64);
 
 /// The whole-frame renders and glows made last (a zoomed view asks for the same one for every window).
-static MADE: Mutex<Vec<(Key, u64, Arc<Img>, Option<Arc<Layers>>)>> = Mutex::new(Vec::new());
+static MADE: Mutex<Vec<(Key, u64, Arc<Img>, Option<Arc<Vec<Pass>>>)>> = Mutex::new(Vec::new());
 
 fn hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -276,7 +317,10 @@ fn hash(text: &str) -> u64 {
 
 /// Lay `s`'s Glow over `rendered` (made for `req` without it). `plain` renders the photo without Glow.
 pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, rendered: &mut Rendered, plain: impl Fn(&RenderRequest) -> Rendered) {
-    let Some(glow) = active(s) else { return };
+    let (glow, in_masks) = (active(s), active_in_masks(s));
+    if glow.is_none() && in_masks.is_empty() {
+        return;
+    }
     // a diagnostic view (a mask's overlay, a range's preview) shows its own picture
     if !matches!(req.overlay, lightcraft_pipeline::Overlay::None) {
         return;
@@ -292,13 +336,14 @@ pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, render
     let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
     let mut without = s.clone();
     without.glow = Glow::default();
+    without.mask_glow.clear();
     let key: Key = (
         Arc::as_ptr(src) as usize,
         pw,
         ph,
         hash(&format!("{}|{}|{:?}|{:?}", serde_json::to_string(&without).unwrap_or_default(), req.apply_crop, req.space, src.data.len())),
     );
-    let glow_key = hash(&serde_json::to_string(&glow).unwrap_or_default());
+    let glow_key = hash(&format!("{}|{}", serde_json::to_string(&glow).unwrap_or_default(), serde_json::to_string(&in_masks).unwrap_or_default()));
     let held = MADE.lock().ok().and_then(|m| m.iter().find(|e| e.0 == key).map(|e| (e.1, e.2.clone(), e.3.clone())));
     let (base, made) = match held {
         Some((gk, base, made)) => (base, made.filter(|_| gk == glow_key)),
@@ -316,7 +361,24 @@ pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, render
     if base.w == 0 || base.h == 0 {
         return;
     }
-    let made = made.unwrap_or_else(|| Arc::new(layers(&base, &glow)));
+    let made = made.unwrap_or_else(|| {
+        let mut passes: Vec<Pass> = glow.iter().map(|g| Pass { layers: layers(&base, g), alpha: None }).collect();
+        for (id, g) in &in_masks {
+            // the mask's selection over the whole frame, as the renderer evaluates it
+            let Ok(id16) = u16::try_from(*id) else { continue };
+            let overlay = lightcraft_pipeline::Overlay::Mask { id: id16, view: lightcraft_pipeline::MaskView::WhiteOnBlack, color: [255; 3], opacity: 100 };
+            let shown = plain(&RenderRequest { apply_crop: req.apply_crop, space: req.space, quality: req.quality, overlay, ..RenderRequest::fit(pw, ph) });
+            if shown.image.width == 0 || shown.image.height == 0 {
+                continue;
+            }
+            let mut alpha = Img::new(shown.image.width, shown.image.height, 1);
+            for (o, px) in alpha.d.iter_mut().zip(&shown.image.data) {
+                *o = f32::from(px[1]) / 255.0;
+            }
+            passes.push(Pass { layers: layers(&base, g), alpha: Some(alpha) });
+        }
+        Arc::new(passes)
+    });
     if let Ok(mut m) = MADE.lock() {
         m.retain(|e| e.0 != key);
         m.push((key, glow_key, base, Some(made.clone())));
@@ -339,7 +401,7 @@ pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, render
             let v = (y + oy) as f32 + 0.5;
             for (x, px) in row.iter_mut().enumerate() {
                 let mut lin = [decode[px[0] as usize], decode[px[1] as usize], decode[px[2] as usize]];
-                made.over(((x + ox) as f32 + 0.5) / fw, v / fh, &mut lin);
+                over_all(&made, ((x + ox) as f32 + 0.5) / fw, v / fh, &mut lin);
                 for c in 0..3 {
                     px[c] = encode[(lin[c].clamp(0.0, 1.0) * 4096.0 + 0.5) as usize];
                 }
@@ -353,7 +415,7 @@ pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, render
             DeepSamples::F32(d) => d.par_chunks_mut(dw * 3).enumerate().for_each(|(y, row)| {
                 for (x, px) in row.chunks_exact_mut(3).enumerate() {
                     let mut lin = [px[0], px[1], px[2]];
-                    made.over(((x + ox) as f32 + 0.5) / fw, ((y + oy) as f32 + 0.5) / fh, &mut lin);
+                    over_all(&made, ((x + ox) as f32 + 0.5) / fw, ((y + oy) as f32 + 0.5) / fh, &mut lin);
                     // (an HDR render keeps what is above SDR white)
                     for c in 0..3 {
                         px[c] = lin[c].max(0.0).min(px[c].max(1.0));
@@ -366,7 +428,7 @@ pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, render
                     for c in 0..3 {
                         lin[c] = trc.decode(f32::from(px[c]) / 65535.0);
                     }
-                    made.over(((x + ox) as f32 + 0.5) / fw, ((y + oy) as f32 + 0.5) / fh, &mut lin);
+                    over_all(&made, ((x + ox) as f32 + 0.5) / fw, ((y + oy) as f32 + 0.5) / fh, &mut lin);
                     for c in 0..3 {
                         px[c] = (trc.encode(lin[c].clamp(0.0, 1.0)) * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16;
                     }
@@ -412,6 +474,27 @@ mod tests {
             let far = lit(&img, &Glow { amount: 100.0, style, spread: 0.0, ..Glow::default() }, 2, 2)[1];
             assert!(far < high, "{style:?}: less far from the lamp ({far} vs {high})");
         }
+    }
+
+    #[test]
+    fn a_masks_glow_stays_inside_its_selection() {
+        let img = scene();
+        let g = Glow { amount: 100.0, spread: 100.0, range: 80.0, ..Glow::default() };
+        // the left half selected
+        let mut alpha = Img::new(img.w, img.h, 1);
+        for y in 0..img.h {
+            for x in 0..img.w / 2 {
+                alpha.d[y * img.w + x] = 1.0;
+            }
+        }
+        let passes = [Pass { layers: layers(&img, &g), alpha: Some(alpha) }];
+        let at = |x: usize| {
+            let mut px = [0.02f32; 3];
+            over_all(&passes, (x as f32 + 0.5) / img.w as f32, 0.5, &mut px);
+            px[1]
+        };
+        assert!(at(40) > 0.03, "lit beside the lamp, inside the mask: {}", at(40));
+        assert_eq!(at(56), 0.02, "untouched at the same distance outside it");
     }
 
     #[test]

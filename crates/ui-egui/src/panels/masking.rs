@@ -198,6 +198,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if !classic {
         divider(ui);
     }
+    if classic {
+        classic_mask_glow(app, ui, id, &m);
+    }
     lens_blur_block(app, ui, &m);
     ui.add_space(30.0);
 }
@@ -236,6 +239,67 @@ fn classic_mask_thumb(ctx: &egui::Context, session: &lightcraft_engine::Session,
     let tex = ctx.load_texture(format!("mask-thumb-{}", m.id), egui::ColorImage::new([w, h], px), egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp::<Kept>(key, std::sync::Arc::new((m.components.clone(), m.invert, tex.clone()))));
     Some(tex)
+}
+
+/// LightCraft Classic: Glow inside one mask — the Effects panel's Glow, drawn only where the mask selects
+/// (`mask_glow` in the settings, by mask id). The style, then Amount, Range, Spread and Warmth.
+fn classic_mask_glow(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &lightcraft_develop::Mask) {
+    let t = Tokens::get(ui.ctx());
+    if !classic_group_head(ui, &t, "Glow") {
+        return;
+    }
+    let Some(d) = app.session.develop_of(photo) else { return };
+    let current = d.mask_glow.iter().find(|g| g.mask == m.id).map(|g| g.glow).unwrap_or_default();
+    // the whole list with this mask's entry replaced (entries of masks that are gone are dropped)
+    let write = |app: &mut LightcraftApp, glow: lightcraft_develop::Glow, label: &str| {
+        let Some(d) = app.session.develop_of(photo) else { return };
+        let mut list: Vec<lightcraft_develop::MaskGlow> = d.mask_glow.iter().filter(|g| g.mask != m.id && d.masks.iter().any(|x| x.id == g.mask)).copied().collect();
+        list.push(lightcraft_develop::MaskGlow { mask: m.id, glow });
+        let _ = app.run("develop.merge", json!({"settings": {"mask_glow": list}, "label": label}));
+    };
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 30, right: 8, top: 0, bottom: 4 }).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for style in lightcraft_develop::GlowStyle::ALL {
+                if crate::classic::shell::pill_button(ui, &t, &format!("maskGlowStyle:{}", style.label()), style.label(), current.style == style).clicked() {
+                    write(app, lightcraft_develop::Glow { style, ..current }, "Mask Glow Style");
+                }
+            }
+        });
+    });
+    const ROWS: [ControlSpec; 4] = [
+        ControlSpec { id: "glowAmount", label: "Amount", section: Section::Effects, min: 0.0, max: 100.0, default: 0.0, step: 1.0, decimals: 0, track: Track::Plain },
+        ControlSpec { id: "glowRange", label: "Range", section: Section::Effects, min: 0.0, max: 100.0, default: 50.0, step: 1.0, decimals: 0, track: Track::Plain },
+        ControlSpec { id: "glowSpread", label: "Spread", section: Section::Effects, min: 0.0, max: 100.0, default: 50.0, step: 1.0, decimals: 0, track: Track::Plain },
+        ControlSpec { id: "glowWarmth", label: "Warmth", section: Section::Effects, min: -100.0, max: 100.0, default: 0.0, step: 1.0, decimals: 0, track: Track::Centered },
+    ];
+    for (i, spec) in ROWS.iter().enumerate() {
+        let value = [current.amount, current.range, current.spread, current.warmth][i];
+        let marker = format!("mask-glow:{}", spec.id);
+        let row = ui.add_enabled_ui(i == 0 || current.amount > 0.0, |ui| {
+            let rid = ui.scope_id().with(("classic-mask-glow", photo, m.id, spec.id));
+            classic_row(ui, rid, &[format!("slider:maskGlow:{}", spec.id)], spec, value)
+        });
+        let row = row.inner;
+        if row.started && app.run("develop.beginInteraction", json!({"label": "Mask Glow"})).is_ok() {
+            app.ui.dragging_control = Some(marker.clone());
+        }
+        if let Some(v) = row.value.filter(|v| (*v - value).abs() > 1e-12) {
+            let mut g = current;
+            match i {
+                0 => g.amount = v,
+                1 => g.range = v,
+                2 => g.spread = v,
+                _ => g.warmth = v,
+            }
+            write(app, g, "Mask Glow");
+        }
+        if row.stopped && app.ui.dragging_control.as_deref() == Some(marker.as_str()) {
+            let _ = app.run("develop.endInteraction", json!({}));
+            app.ui.dragging_control = None;
+        }
+    }
+    ui.add_space(4.0);
 }
 
 /// Lightroom's groups of a mask's sliders, in its order.

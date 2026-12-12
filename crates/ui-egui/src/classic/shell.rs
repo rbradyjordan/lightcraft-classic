@@ -1185,7 +1185,7 @@ fn treatment_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
 
 /// Lightroom's pill button (Auto · B&W · HDR): a stadium a step darker than the panel body,
 /// light when on.
-fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool) -> egui::Response {
+pub(crate) fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool) -> egui::Response {
     let text = crate::i18n::tr(label);
     let font = t.font(10.5);
     let w = ui.painter().layout_no_wrap(text.to_string(), font.clone(), t.text).size().x + 24.0;

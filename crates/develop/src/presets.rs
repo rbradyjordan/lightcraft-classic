@@ -131,7 +131,7 @@ impl SettingsGroup {
             SettingsGroup::Optics => &["optics"],
             SettingsGroup::Geometry => &["geometry"],
             SettingsGroup::Crop => &["crop", "orientation"],
-            SettingsGroup::Masks => &["masks"],
+            SettingsGroup::Masks => &["masks", "mask_glow"],
             SettingsGroup::Spots => &["spots"],
             SettingsGroup::RedEye => &["red_eye"],
             SettingsGroup::LensBlur => &["lens_blur"],

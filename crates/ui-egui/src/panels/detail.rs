@@ -1418,7 +1418,9 @@ pub(crate) fn overlay_mask<'a>(app: &LightcraftApp, d: &'a DevelopSettings) -> O
         return Some(m);
     }
     let m = app.session.active_mask.and_then(|id| d.masks.iter().find(|m| m.id == id))?;
-    overlay_shown(app, m).then_some(m)
+    // (LightCraft Classic: a mask whose only setting is its Glow has an effect to see)
+    let glows = d.mask_glow.iter().any(|g| g.mask == m.id && !g.glow.is_off());
+    (overlay_shown(app, m) && (app.ui.mask_overlay || !glows)).then_some(m)
 }
 
 /// Whether the selected mask `m`'s overlay shows (without hovering): O / Always, or Auto and `m`

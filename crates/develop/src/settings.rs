@@ -208,6 +208,9 @@ pub struct DevelopSettings {
     /// LightCraft Classic: Camera Raw's Glow (Effects).
     #[serde(default, skip_serializing_if = "Glow::is_off")]
     pub glow: Glow,
+    /// LightCraft Classic: Glow inside single masks (by mask id; an entry whose mask is gone draws nothing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_glow: Vec<MaskGlow>,
     pub detail: Detail,
     pub optics: Optics,
     pub geometry: Geometry,
@@ -249,6 +252,7 @@ impl Default for DevelopSettings {
             vignette: Vignette::default(),
             grain: Grain::default(),
             glow: Glow::default(),
+            mask_glow: Vec::new(),
             detail: Detail::default(),
             optics: Optics::default(),
             geometry: Geometry::default(),
@@ -841,6 +845,14 @@ impl Default for Glow {
     fn default() -> Self {
         Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, direction: 0.0, softness: 50.0 }
     }
+}
+
+/// LightCraft Classic: a [`Glow`] that draws only where mask `mask` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaskGlow {
+    pub mask: u32,
+    #[serde(default)]
+    pub glow: Glow,
 }
 
 impl Glow {
