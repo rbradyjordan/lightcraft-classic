@@ -219,14 +219,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let name = current.and_then(|last| app.session.presets.iter().find(|p| p.id == last.id).map(|p| p.name.clone()));
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
             let y = r.center().y + 1.0;
-            let label = ui.painter().text(pos2(r.left() + 14.0, y), Align2::LEFT_CENTER, format!("{} :", crate::i18n::tr("Preset")), t.font(12.0), t.text_dim);
+            let label = ui.painter().text(pos2(r.left() + 14.0, y), Align2::LEFT_CENTER, format!("{} :", crate::i18n::tr("Preset")), t.font(11.0), t.text_dim);
             let room = r.right() - label.right() - 22.0;
             let shown = name.unwrap_or_else(|| crate::i18n::tr("None").to_string());
             ui.painter().with_clip_rect(Rect::from_min_max(pos2(label.right(), r.top()), pos2(label.right() + 8.0 + room, r.bottom())).intersect(ui.clip_rect())).text(
                 pos2(label.right() + 8.0, y),
                 Align2::LEFT_CENTER,
                 shown,
-                t.font(12.0),
+                t.font(11.0),
                 t.text,
             );
             if current.is_none() {
@@ -258,7 +258,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let active = app.session.active();
         let marked = AppliedByPhoto::of(ui.ctx(), &app.session, active);
         let thumbs = app.ui.preset_thumbs && active.is_some();
-        let row_h = if thumbs { 54.0 } else if classic { 21.0 } else { 26.0 };
+        let row_h = if thumbs { 54.0 } else if classic { 20.0 } else { 26.0 };
         let groups = grouped(ui.ctx(), &app.session.presets);
         let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -270,7 +270,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // the Favorites section opens and closes apart from a user group named "Favorites"
                 let open_id = egui::Id::unique(("preset-group", favorites, &g));
                 let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(true);
-                let (_, r) = ui.allocate_space(vec2(ui.available_width(), if classic { 23.0 } else { 32.0 }));
+                let (_, r) = ui.allocate_space(vec2(ui.available_width(), if classic { 21.0 } else { 32.0 }));
                 let shown = sdk::group_row(ui, r, favorites, &g, crate::i18n::builtin_label(&g, builtin), open);
                 let resp = shown.response;
                 // outside the `presetGroup:` ids, which a user group of any name can take

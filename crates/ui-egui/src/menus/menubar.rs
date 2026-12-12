@@ -341,6 +341,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "app.help",
             "app.whatsNew",
+            "app.setup",
             "app.shortcuts",
             "app.systemInfo",
             "app.openLogFolder",

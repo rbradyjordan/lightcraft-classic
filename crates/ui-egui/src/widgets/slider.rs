@@ -314,9 +314,9 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                         let color = if enabled && ui.is_enabled() { t.text_label } else { t.text_disabled };
                         // a long name gets smaller type, then is cut at the row's left edge: it never spills
                         let room_w = name_w - 10.0;
-                        let mut size = 11.0;
+                        let mut size = 10.0;
                         let mut galley = ui.painter().layout_no_wrap(name.clone(), t.font(size), color);
-                        while galley.size().x > room_w && size > 9.0 {
+                        while galley.size().x > room_w && size > 8.5 {
                             size -= 0.5;
                             galley = ui.painter().layout_no_wrap(name.clone(), t.font(size), color);
                         }

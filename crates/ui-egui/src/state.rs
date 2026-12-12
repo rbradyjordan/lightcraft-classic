@@ -693,6 +693,9 @@ pub struct UiState {
     /// The first-run lens database download was considered this run (`crate::lens_db`).
     #[serde(skip)]
     pub lens_download_checked: bool,
+    /// LightCraft Classic's setup, while it fills the window (`crate::classic::setup`).
+    #[serde(skip)]
+    pub classic_setup: Option<crate::classic::setup::Setup>,
     /// The library, lens database generation and database replacement count whose raws were last looked up for a
     /// lens profile (`crate::lens_db::lookup_key`).
     #[serde(skip)]
@@ -992,6 +995,7 @@ impl Default for UiState {
             rechecked_library: None,
             seen_version: None,
             lens_download_checked: false,
+            classic_setup: None,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
             status: String::new(),

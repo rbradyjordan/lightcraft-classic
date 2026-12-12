@@ -339,9 +339,9 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
             p.rect(badge, CornerRadius::same(5), rgb(0x1f1f1f), Stroke::new(1.5, rgb(0xa8a8a8)), StrokeKind::Inside);
             p.text(badge.center(), Align2::CENTER_CENTER, "LcC", t.semibold(10.5), rgb(0xd0d0d0));
             let x = badge.right() + 11.0;
-            p.text(pos2(x, full.center().y - 9.0), Align2::LEFT_CENTER, "LightCraft Classic", t.font(10.0), rgb(0xb4b4b4));
+            p.text(pos2(x, full.center().y - 9.0), Align2::LEFT_CENTER, "LightCraft Classic", t.font(9.5), rgb(0xb4b4b4));
             let library = crate::panels::settings::open_library_name(app).unwrap_or_else(|| crate::i18n::tr("Library").to_string());
-            p.text(pos2(x, full.center().y + 7.0), Align2::LEFT_CENTER, library, t.font(16.0), rgb(0xc6c6c6));
+            p.text(pos2(x, full.center().y + 7.0), Align2::LEFT_CENTER, library, t.font(14.5), rgb(0xc6c6c6));
             register(ui, "label:identityPlate", Rect::from_min_max(badge.min, pos2(x + 220.0, full.bottom())));
             // in-window menus where there is no native menu bar
             let mut menus_right = x + 230.0;
@@ -359,7 +359,7 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
 /// Library | Develop | Map | Book | Slideshow | Print | Web, right-aligned, light type, the
 /// active module bright, the ones this fork lacks faint.
 fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect, left: f32) {
-    let font = egui::FontId::proportional(21.0);
+    let font = egui::FontId::proportional(19.0);
     let gap = 11.0;
     let names: Vec<String> = Module::ALL.iter().map(|m| crate::i18n::tr(m.label()).to_string()).collect();
     let widths: Vec<f32> = names.iter().map(|n| ui.painter().layout_no_wrap(n.clone(), font.clone(), t.text).size().x).collect();
@@ -506,7 +506,7 @@ fn develop_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &C
                     let _ = app.run("view.detail", json!({}));
                 }
                 ui.add_space(8.0);
-                if key(ui, "reference", 36.0, reference, "Reference View (Shift+R)", &halves("R", "A", t.font(10.5))).clicked() {
+                if key(ui, "reference", 36.0, reference, "Reference View (Shift+R)", &halves("R", "A", t.font(9.5))).clicked() {
                     let _ = app.run(if reference { "view.detail" } else { "view.reference" }, json!({}));
                 }
                 let more = arrow(ui);
@@ -519,7 +519,7 @@ fn develop_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &C
                     }
                 });
                 ui.add_space(4.0);
-                if key(ui, "beforeAfter", 36.0, ba.is_layout(), "Before / After (Y)", &halves("Y", "Y", t.font(10.5))).clicked() {
+                if key(ui, "beforeAfter", 36.0, ba.is_layout(), "Before / After (Y)", &halves("Y", "Y", t.font(9.5))).clicked() {
                     let _ = app.run("view.beforeAfter", json!({}));
                 }
                 let more = arrow(ui);
@@ -545,7 +545,7 @@ fn develop_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &C
                 };
                 let check = |ui: &mut egui::Ui, id: &str, label: &str, on: bool| -> bool {
                     let label = crate::i18n::tr(label);
-                    let font = t.font(13.5);
+                    let font = t.font(12.5);
                     let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
                     let (r, resp) = ui.allocate_exact_size(vec2(14.0 + 9.0 + w + 6.0, 24.0), Sense::click());
                     let b = Rect::from_min_size(pos2(r.left(), r.center().y - 6.5), vec2(13.0, 13.0));
@@ -628,7 +628,7 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
         child.painter().rect(b, CornerRadius::ZERO, rgb(0x000000), Stroke::new(1.0, edge), StrokeKind::Inside);
         // the bar under the number, as Lightroom draws a window
         child.painter().rect_filled(Rect::from_min_max(pos2(b.left(), b.bottom() - 3.0), b.right_bottom()), 0.0, edge);
-        child.painter().text(pos2(b.center().x, b.center().y - 1.5), Align2::CENTER_CENTER, n, t.semibold(11.0), edge);
+        child.painter().text(pos2(b.center().x, b.center().y - 1.5), Align2::CENTER_CENTER, n, t.semibold(10.0), edge);
         if resp.on_hover_text(crate::i18n::tr(tip)).clicked() && !cmd.is_empty() {
             let _ = app.run(cmd, json!({}));
         }
@@ -643,15 +643,15 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
     }
     icon_button(&mut child, "stripForward", Icon::Forward, vec2(20.0, 20.0), false, false, crate::i18n::tr("Forward"));
     divider(&mut child);
-    child.label(egui::RichText::new(source).font(t.font(12.5)).color(rgb(0x9a9a9a)));
+    child.label(egui::RichText::new(source).font(t.font(11.5)).color(rgb(0x9a9a9a)));
     child.add_space(14.0);
-    child.label(egui::RichText::new(text).font(t.font(12.5)).color(rgb(0x9a9a9a)));
+    child.label(egui::RichText::new(text).font(t.font(11.5)).color(rgb(0x9a9a9a)));
     let (dd, _) = child.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
     paint(child.painter(), Rect::from_center_size(dd.center() + vec2(0.0, 2.0), vec2(8.0, 8.0)), Icon::ChevronDown, rgb(0x9a9a9a));
     child.add_space(10.0);
     // the attribute filter, in Lightroom's order: flags, rating, colour labels; each is a switch on the filter
     let f = app.session.filter.clone();
-    child.label(egui::RichText::new(crate::i18n::tr("Filter :")).font(t.font(12.5)).color(rgb(0x9a9a9a)));
+    child.label(egui::RichText::new(crate::i18n::tr("Filter :")).font(t.font(11.5)).color(rgb(0x9a9a9a)));
     child.add_space(4.0);
     for (icon, flag, tip) in [(Icon::FlagPickFilled, "pick", "Flagged"), (Icon::FlagPick, "none", "Unflagged"), (Icon::FlagReject, "reject", "Rejected")] {
         let on = f.flag.is_some_and(|fl| serde_json::to_value(fl).ok().and_then(|v| v.as_str().map(str::to_owned)).as_deref() == Some(flag));
@@ -678,7 +678,7 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
         }
     }
     divider(&mut child);
-    child.label(egui::RichText::new("≥").font(t.font(13.0)).color(rgb(0x9a9a9a)));
+    child.label(egui::RichText::new("≥").font(t.font(12.0)).color(rgb(0x9a9a9a)));
     for n in 1..=5u8 {
         let on = f.rating >= n;
         let (sr, resp) = child.allocate_exact_size(vec2(17.0, 18.0), Sense::click());
@@ -729,7 +729,7 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
             pos2(dd.left() + 9.0, dd.center().y),
             Align2::LEFT_CENTER,
             crate::i18n::tr(if filtered { "Custom Filter" } else { "Filters Off" }),
-            t.font(12.0),
+            t.font(11.0),
             rgb(0xc8c8c8),
         );
         // the popup's up / down arrows
@@ -784,7 +784,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
         p.add(egui::Shape::convex_polygon(tri, rgb(0xb4b4b4), Stroke::NONE));
     }
     p.line_segment([pos2(r.left(), r.top() + 0.5), pos2(r.right(), r.top() + 0.5)], Stroke::new(1.0, rgb(0x3c3c3c)));
-    text_shadowed(p, pos2(text_x, cy), align, title, t.font(15.0), rgb(0xb8b8b8));
+    text_shadowed(p, pos2(text_x, cy), align, title, t.font(13.5), rgb(0xb8b8b8));
     if !left {
         // the panel's on / off eye, as Lightroom's (decorative here)
         paint(p, Rect::from_center_size(pos2(r.left() + 14.0, cy), vec2(13.0, 13.0)), Icon::Eye, rgb(0xb0b0b0));
@@ -854,7 +854,7 @@ fn group_title(ui: &mut egui::Ui, t: &Tokens, title: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     // over the start of the slider tracks, as Lightroom sets it
     let name_w = (r.width() * 0.24).clamp(56.0, 90.0);
-    text_shadowed(ui.painter(), pos2(r.left() + 6.0 + name_w + 10.0, r.center().y + 1.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.font(11.5), rgb(0xc8c8c8));
+    text_shadowed(ui.painter(), pos2(r.left() + 6.0 + name_w + 10.0, r.center().y + 1.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.font(10.5), rgb(0xc8c8c8));
 }
 
 /// Two wide buttons at the foot of a group ("Copy… Paste", "Previous Reset").
@@ -886,7 +886,7 @@ fn foot_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
             ui.painter().line_segment([pos2(b.left() + 1.0, b.top() + 1.5), pos2(b.right() - 1.0, b.top() + 1.5)], Stroke::new(1.0, rgb(0x5e5e5e)));
             ui.painter().rect_stroke(b, CornerRadius::same(2), Stroke::new(1.0, rgb(0x1a1a1a)), StrokeKind::Inside);
         }
-        text_shadowed(ui.painter(), b.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(13.5), rgb(0xc4c4c4));
+        text_shadowed(ui.painter(), b.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(12.5), rgb(0xc4c4c4));
         let _ = c;
         register(ui, format!("button:classic-{cmd}"), b);
         if resp.clicked() {
@@ -1105,7 +1105,7 @@ fn treatment_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
 /// light when on.
 fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool) -> egui::Response {
     let text = crate::i18n::tr(label);
-    let font = t.font(11.5);
+    let font = t.font(10.5);
     let w = ui.painter().layout_no_wrap(text.to_string(), font.clone(), t.text).size().x + 24.0;
     let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
     register(ui, format!("button:{id}"), r);
@@ -1169,14 +1169,14 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
             group_box(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 1, bottom: 1 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(crate::i18n::tr("Profile:")).font(t.font(11.5)).color(rgb(0xb4b4b4)));
+                        ui.label(egui::RichText::new(crate::i18n::tr("Profile:")).font(t.font(10.5)).color(rgb(0xb4b4b4)));
                         let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
                         let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
                         let r = crate::widgets::dropdown_within(
                             ui,
                             "profile",
                             crate::i18n::profile_label(&d.profile.id, name),
-                            t.font(12.5),
+                            t.font(11.5),
                             t.text_label,
                             max,
                         );
@@ -1224,10 +1224,10 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                             }
                         }
                         ui.add_space(14.0);
-                        ui.label(egui::RichText::new(crate::i18n::tr("WB:")).font(t.font(11.5)).color(rgb(0xb4b4b4)));
+                        ui.label(egui::RichText::new(crate::i18n::tr("WB:")).font(t.font(10.5)).color(rgb(0xb4b4b4)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
-                            let r = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(d.wb.mode.label()), t.font(12.5), t.text_label);
+                            let r = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(d.wb.mode.label()), t.font(11.5), t.text_label);
                             egui::Popup::menu(&r).show(|ui| {
                                 for m in WbMode::ALL {
                                     if m == WbMode::Custom {
@@ -1311,11 +1311,11 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
             let has_lens = app.session.catalog.photo(id).is_some_and(|p| p.embedded_lens.is_some());
             egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 2 }).show(ui, |ui| {
                 let mut ca = d.optics.remove_ca;
-                if ui.checkbox(&mut ca, egui::RichText::new(crate::i18n::tr("Remove Chromatic Aberration")).font(t.font(11.5))).changed() {
+                if ui.checkbox(&mut ca, egui::RichText::new(crate::i18n::tr("Remove Chromatic Aberration")).font(t.font(10.5))).changed() {
                     let _ = app.run("develop.merge", json!({"settings": {"optics": {"remove_ca": ca}}, "label": "Remove CA"}));
                 }
                 let mut lp = d.optics.lens_profile;
-                if ui.checkbox(&mut lp, egui::RichText::new(crate::i18n::tr("Enable Profile Corrections")).font(t.font(11.5))).changed() {
+                if ui.checkbox(&mut lp, egui::RichText::new(crate::i18n::tr("Enable Profile Corrections")).font(t.font(10.5))).changed() {
                     let ok = app.run("develop.merge", json!({"settings": {"optics": {"lens_profile": lp}}, "label": "Lens Corrections"})).is_ok();
                     if ok && lp {
                         let without = crate::lens_db::to_look_up(&app.session, id);
@@ -1403,16 +1403,16 @@ pub(crate) fn heal_header(app: &mut LightcraftApp, ui: &mut egui::Ui, interactiv
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 4 }).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Healing")).font(t.semibold(12.0)).color(rgb(0xd8d8d8)));
+            ui.label(egui::RichText::new(crate::i18n::tr("Healing")).font(t.semibold(11.0)).color(rgb(0xd8d8d8)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let n = if spots == 1 { crate::i18n::tr("1 spot").to_string() } else { crate::i18n::tr_format!("{} spots", spots) };
-                ui.label(egui::RichText::new(n).font(t.font(10.5)).color(t.text_dim));
+                ui.label(egui::RichText::new(n).font(t.font(9.5)).color(t.text_dim));
             });
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            ui.label(egui::RichText::new(crate::i18n::tr("Mode :")).font(t.font(11.0)).color(t.text_label));
+            ui.label(egui::RichText::new(crate::i18n::tr("Mode :")).font(t.font(10.0)).color(t.text_label));
             ui.add_space(4.0);
             for (tool, label, tip) in [
                 ("fill", "Content-Aware", "Content-Aware Remove: fills the area from its surroundings"),
@@ -1473,7 +1473,7 @@ pub(crate) fn heal_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, interactiv
 fn tool_glyph(p: &egui::Painter, id: &str, c: egui::Pos2, ink: Color32) {
     // the user's own glyph images where this Mac has them (`tool_<id>` in the Lightroom Icons folder: white, tinted
     // here), else the ones drawn below
-    if lrc::paint_tinted(p, &format!("tool_{id}"), c, 1.0, ink) {
+    if lrc::paint_tinted(p, &format!("tool_{id}"), c, 0.78, ink) {
         return;
     }
     let line = Stroke::new(1.5, ink);

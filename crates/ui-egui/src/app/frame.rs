@@ -52,7 +52,17 @@ impl LightcraftApp {
             && self.library_problem.as_ref().is_none_or(|p| p.dismissed)
             && let Some(dialog) = startup::open_at_startup(self.ui.seen_version.as_deref(), self.headless_host)
         {
-            self.ui.dialog = Some(dialog);
+            // LightCraft Classic greets a first run with its own setup, which fills the window
+            let dialog = if classic::layout::on(self) && matches!(dialog, crate::state::Dialog::Welcome { .. }) {
+                self.ui.classic_setup = Some(classic::setup::Setup::default());
+                self.ui.record_startup_dialog_seen();
+                // the lens database is offered on its page there, not in a window of its own
+                self.ui.lens_download_checked = true;
+                None
+            } else {
+                Some(dialog)
+            };
+            self.ui.dialog = dialog;
             // a drop queued on this same frame (a delivered file, a host drop on the first pass)
             // arrived before the dialog did: mark it, so it waits behind the dialog and imports
             // once it closes instead of taking the close-the-dialog refusal on the first UI pass
@@ -534,6 +544,7 @@ impl LightcraftApp {
         } else {
             super::shell::show(self, background);
         }
+        classic::setup::show(self, &ctx);
         self.lights_out(&ctx);
         panels::second::show(self, &ctx);
         panels::dialogs::show_root(self, ui, notice_blocks);

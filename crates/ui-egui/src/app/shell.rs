@@ -23,15 +23,24 @@ fn shell_sizes(ctx: &egui::Context) -> Arc<craft::theme::AppSizes> {
     let extent = crate::panels::strip::shell_extent(ctx);
     let key = egui::Id::unique("lightcraft-shell-sizes");
     ctx.data_mut(|data| {
-        if let Some((previous, sizes)) = data.get_temp::<(f32, Arc<craft::theme::AppSizes>)>(key)
+        // LightCraft Classic: Lightroom Classic's text is a size under LightCraft's (Inter also sets wider than
+        // Adobe Clean), so every type role there is scaled down
+        let classic = crate::classic::shell_on();
+        if let Some((previous, was_classic, sizes)) = data.get_temp::<(f32, bool, Arc<craft::theme::AppSizes>)>(key)
             && previous == extent
+            && was_classic == classic
         {
             return sizes;
         }
         let mut sizes = SIZES.as_ref().clone();
         sizes.all.insert("size.rail.width".into(), craft::theme::SizeValue::Number(extent));
+        if classic {
+            sizes.text_steps.factors = sizes.text_steps.factors.map(|f| f * crate::classic::TEXT_SCALE);
+            // and its slider rows stand 19 points apart
+            sizes.all.insert("size.control.sm".into(), craft::theme::SizeValue::Number(19.0));
+        }
         let sizes = Arc::new(sizes);
-        data.insert_temp(key, (extent, Arc::clone(&sizes)));
+        data.insert_temp(key, (extent, classic, Arc::clone(&sizes)));
         sizes
     })
 }

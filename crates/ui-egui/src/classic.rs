@@ -13,6 +13,7 @@ use egui::Color32;
 
 pub mod layout;
 pub mod lrc;
+pub mod setup;
 pub mod shell;
 
 use crate::shortcuts::Keymap;
@@ -159,8 +160,8 @@ pub(crate) fn paint_row(ui: &egui::Ui, g: RowGeometry, kind: &lightcraft_develop
     if let Some(v) = g.value.filter(|_| !g.typing) {
         ui.painter().rect_filled(v.expand(1.0), 0.0, body);
         let t = Tokens::get(ui.ctx());
-        ui.painter().text(pos2(v.right() - 4.0, v.center().y + 1.0), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(11.0), egui::Color32::from_black_alpha(150));
-        ui.painter().text(pos2(v.right() - 4.0, v.center().y), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(11.0), if enabled { rgb(0xc6c6c6) } else { rgb(0x7c7c7c) });
+        ui.painter().text(pos2(v.right() - 4.0, v.center().y + 1.0), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(10.0), egui::Color32::from_black_alpha(150));
+        ui.painter().text(pos2(v.right() - 4.0, v.center().y), egui::Align2::RIGHT_CENTER, value_text(shown), t.font(10.0), if enabled { rgb(0xc6c6c6) } else { rgb(0x7c7c7c) });
     }
     let half = (g.thumb.width() * 0.5).min(g.slider.width() * 0.5);
     let hot = enabled && ui.rect_contains_pointer(g.slider);
@@ -212,17 +213,21 @@ pub(crate) fn shape(theme: &mut craft::theme::ThemeDef) {
     }
 }
 
+/// How much smaller the widget library's type roles are set under the Classic shell (`app::shell::shell_sizes`).
+pub const TEXT_SCALE: f32 = 0.88;
+
 /// Lightroom Classic's text sizes: panel text is about 11 pt, captions 10, with tighter rows.
 pub(crate) fn text_scale(s: &mut egui::Style) {
     use egui::{FontId, TextStyle};
-    s.text_styles.insert(TextStyle::Body, FontId::proportional(11.5));
-    s.text_styles.insert(TextStyle::Button, FontId::proportional(11.5));
-    s.text_styles.insert(TextStyle::Small, FontId::proportional(10.0));
+    // Inter runs wider than Adobe Clean, so half a point under Lightroom's 11 sets lines of the same length
+    s.text_styles.insert(TextStyle::Body, FontId::proportional(10.5));
+    s.text_styles.insert(TextStyle::Button, FontId::proportional(10.5));
+    s.text_styles.insert(TextStyle::Small, FontId::proportional(9.5));
     if let Some(h) = s.text_styles.get_mut(&TextStyle::Heading) {
         h.size = 13.0;
     }
     s.spacing.item_spacing = egui::vec2(5.0, 3.0);
-    s.spacing.interact_size.y = 19.0;
+    s.spacing.interact_size.y = 18.0;
 }
 
 /// The Classic theme's tokens over `base` (the shared metrics).

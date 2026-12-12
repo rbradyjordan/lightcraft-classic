@@ -1705,6 +1705,17 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             });
             Ok(Value::Null)
         }
+        "app.setup" => {
+            // {page?, still?, close?}: LightCraft Classic's setup, from its first page or `page`
+            if p.get("close").and_then(Value::as_bool) == Some(true) {
+                app.ui.classic_setup = None;
+            } else {
+                let page = p.get("page").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let still = p.get("still").and_then(Value::as_bool) == Some(true);
+                app.ui.classic_setup = Some(if still { crate::classic::setup::Setup::still(page) } else { crate::classic::setup::Setup::at(page) });
+            }
+            Ok(json!({"open": app.ui.classic_setup.is_some()}))
+        }
         "app.whatsNew" => {
             app.ui.dialog = Some(Dialog::WhatsNew);
             Ok(json!({"text": crate::panels::dialogs::WHATS_NEW}))
