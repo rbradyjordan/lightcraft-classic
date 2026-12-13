@@ -491,6 +491,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let title = dialog_title(app, &dlg);
     // The import review can be resized (its photo grid takes the room).
     let import = matches!(dlg, Dialog::Import { .. });
+    // (LightCraft Classic: Lightroom Classic's import window, larger)
+    let import_size = crate::import::classic::window_size(app);
     // The Print dialog sizes itself to the window and scrolls its settings column on its own.
     let print = matches!(dlg, Dialog::Print);
     // Settings keeps its top edge, and the widest it has been, while tabs of different sizes are shown, so its tab
@@ -529,7 +531,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let widest = if settings { ctx.data(|d| d.get_temp::<f32>(widest_id)).unwrap_or(0.0).min(screen.width() * 0.9) } else { 0.0 };
     // (the body's width: the dialog's padding comes on top of it)
     let room = screen.width() - 2.0 * DIALOG_SCREEN_MARGIN - DIALOG_PADDING;
-    let width = dialog_width(&dlg).min(room).max(widest).max(1.0);
+    let width = if import { import_size[0] } else { dialog_width(&dlg) }.min(room).max(widest).max(1.0);
     // As the old window did, the dialog starts at its width and grows to what its content needs, never to the
     // window's: a field that fills the width it is given fills the dialog's.
     let grown_id = id.with("grown");
@@ -595,7 +597,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // field confirms from the field.
     dialog = dialog.close_on_enter(return_confirms(&dlg));
     if import {
-        dialog = dialog.resizable(true).overlay(|overlay| overlay.size(egui::vec2(crate::import::DIALOG_SIZE[0], crate::import::DIALOG_SIZE[1])));
+        dialog = dialog.resizable(true).overlay(|overlay| overlay.size(egui::vec2(import_size[0], import_size[1])));
     }
     if settings {
         dialog = dialog.first_place(egui::pos2(screen.center().x, screen.top() + top), egui::Align2::CENTER_TOP);
@@ -623,7 +625,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 // it, less the scroll bar's gutter while it scrolls; a width of its own would run under the clip.
                 // It sizes its photo grid to the room the window's body has, not to the endless height of a scrolling
                 // body; the body itself still scrolls what goes on below (an opened recipe).
-                let window_h = ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).unwrap_or(crate::import::DIALOG_SIZE[1]);
+                let window_h = ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).unwrap_or(import_size[1]);
                 let room = (window_h - chrome).min(body_max).max(DIALOG_MIN_BODY);
                 crate::import::note_body_room(ui, room);
             } else {
@@ -941,6 +943,8 @@ fn cancel_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 /// The label of a dialog's confirm button (empty: it has none).
 fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamState) -> String {
     match dlg {
+        // (LightCraft Classic: Lightroom's window says "Import"; its footer counts the photos)
+        Dialog::Import { .. } if crate::classic::layout::on(app) => crate::i18n::tr("Import").to_string(),
         Dialog::Import { opts } => import_ok_label(opts),
         Dialog::Export { .. } => photos_ok_label("Export", app.session.selection.ids.len().max(1)),
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),

@@ -2,6 +2,8 @@
 //! the plate's top line names it and a thin bar under it shows how far it is, with a small ✕ to stop it. Several
 //! tasks take turns every few seconds ("1 of 3"); a click on the name lists them all. With the top bar on show the
 //! floating activity card stays away ([`plate_took_tasks`]); with it folded away (F5, full screen) the card shows.
+//! With no task, the same place says for a few seconds that the library was backed up ([`crate::classic::backup`]),
+//! and otherwise holds a card put in, with Import… and ✕ ([`crate::classic::cards`]).
 
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
@@ -86,7 +88,13 @@ pub(super) fn plate_lines(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     let p = ui.painter().clone();
     let top_y = full.center().y - 9.0;
     if list.is_empty() {
-        p.text(pos2(x, top_y), Align2::LEFT_CENTER, "LightCraft Classic", t.font(9.5), rgb(0xb4b4b4));
+        // one status area: a task first (above), then "Library backed up · 14:02" passing, then a card waiting
+        let passing = crate::classic::backup::plate_line(app);
+        if passing.is_none() && crate::classic::cards::plate(app, ui, t, x, full) {
+            return;
+        }
+        let top = passing.unwrap_or_else(|| "LightCraft Classic".to_string());
+        p.text(pos2(x, top_y), Align2::LEFT_CENTER, top, t.font(9.5), rgb(0xb4b4b4));
         p.text(pos2(x, full.center().y + 7.0), Align2::LEFT_CENTER, library, t.font(14.5), rgb(0xc6c6c6));
         return;
     }

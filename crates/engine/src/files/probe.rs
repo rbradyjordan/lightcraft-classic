@@ -164,7 +164,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let (meta, captured) = meta_of(&m);
     let xmp = embedded_or_exif_xmp(bytes, &m);
     if lightcraft_raw::probe(bytes).is_some() {
-        let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
+        let mut raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
@@ -199,6 +199,13 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let (mut w, mut h) = (w.max(1) as u32, h.max(1) as u32);
         if raw.orientation.swaps_axes() {
             std::mem::swap(&mut w, &mut h);
+        }
+        // LightCraft Classic: a raw developed as Camera Raw develops it reads its white balance as Camera Raw does
+        if crate::camera_preview::file_local_look(raw.format)
+            && let Some(model) = raw.metadata.model.as_deref()
+            && super::camera_raw_base_covers(raw.metadata.make.as_deref(), model)
+        {
+            super::camera_raw_white(raw.format, raw.cpp, model, &mut raw.color, raw.wb_multipliers, bytes);
         }
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         let as_shot_wb = Some(scale.as_shot(lightcraft_raw::color::as_shot_white_xy_of(&raw)));

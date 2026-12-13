@@ -62,7 +62,7 @@ pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledR
 pub(crate) use scan::scan_files;
 pub use scan::{
     ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_spelling, scan,
-    scan_report, scan_with,
+    scan_report, scan_report_in, scan_with,
 };
 #[cfg(test)]
 use scan::{library_files, library_hashes};

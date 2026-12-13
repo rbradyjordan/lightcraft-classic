@@ -668,7 +668,7 @@ fn develop_image(
 ) -> (Rendered, Option<String>) {
     let (mut rendered, fallback) = develop_plain(src, info, s, req, stages, gpu);
     // LightCraft Classic: Glow lies over the finished render, the same from either renderer
-    crate::classic_glow::apply(src, s, req, &mut rendered, |small| develop_plain(src, info, s, small, None, gpu).0);
+    crate::classic_glow::apply(src, s, req, &mut rendered, |s, small| develop_plain(src, info, s, small, None, gpu).0);
     (rendered, fallback)
 }
 

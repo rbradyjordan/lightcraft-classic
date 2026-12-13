@@ -480,8 +480,12 @@ impl crate::Session {
     /// Only unedited raws answer `true`: any edit must be rendered, and `has_import_look` is what
     /// says the photo still looks the way it did at import. A photo the user edits re-renders
     /// through the ordinary path, because its thumbnail key (settings hash) changes.
+    ///
+    /// LightCraft Classic: nor does a raw developed as Camera Raw develops it ([`crate::files::camera_raw_base_covers`]):
+    /// its unedited look is Camera Raw's, not the camera's (a film simulation, a picture profile, S-Log), so the camera
+    /// JPEG only stands in until the render arrives.
     pub fn embedded_thumb_is_final(&self, p: &Photo) -> bool {
-        self.embedded_of(p).is_some()
+        self.embedded_of(p).is_some() && !crate::files::camera_raw_base_covers_photo(p)
     }
 
     /// The camera's embedded preview of a raw file, for the face scan. Faces are read from the unedited picture, so the

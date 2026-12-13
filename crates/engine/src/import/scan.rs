@@ -1,4 +1,4 @@
-use super::files::{BrowsedFile, Seen, browsed_files_changed, expand, expand_report_knowing, is_supported, probe_all, reusable_probes};
+use super::files::{BrowsedFile, Seen, browsed_files_changed, expand, expand_report_knowing, is_supported, is_xmp_sidecar, probe_all, reusable_probes};
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, PhotoId, ProbeInfo, Session, Source};
 
@@ -14,6 +14,9 @@ pub struct ScanInput {
     cache: HashMap<String, ProbeInfo>,
     /// The folders the scan listed, for the import that follows.
     listed: ListedFolders,
+    /// A folder is searched below its own files too (the default). Off, only the files a folder holds itself are
+    /// found: Lightroom Classic's Include Subfolders ([`ScanInput::with_subfolders`]).
+    subfolders: bool,
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -105,8 +108,16 @@ impl ScanInput {
             library,
             cache: std::mem::take(&mut s.import_probes),
             listed: ListedFolders::default(),
+            subfolders: true,
         };
         (input, paths.to_vec())
+    }
+
+    /// Whether a folder's subfolders are searched too (`true` unless set otherwise). Off, a scan finds the files a
+    /// folder holds itself and leaves its subfolders alone; a file named in the paths is found either way.
+    pub fn with_subfolders(mut self, on: bool) -> Self {
+        self.subfolders = on;
+        self
     }
 
     /// The library's folder, whose data folders a scan never enters ([`crate::walk::keeps_out`]).
@@ -304,8 +315,13 @@ pub fn scan(s: &mut Session, paths: &[String]) -> Vec<ImportCandidate> {
 /// [`scan`] keeping what the walks left out. The probes are already kept in the session for the
 /// import that follows, so `probes` of the output is empty.
 pub fn scan_report(s: &mut Session, paths: &[String]) -> ScanOutput {
+    scan_report_in(s, paths, true)
+}
+
+/// [`scan_report`] with or without the folders' subfolders ([`ScanInput::with_subfolders`]).
+pub fn scan_report_in(s: &mut Session, paths: &[String], subfolders: bool) -> ScanOutput {
     let (input, paths) = ScanInput::new(s, paths);
-    let mut out = scan_with(input, &paths, &ScanProgress::default());
+    let mut out = scan_with(input.with_subfolders(subfolders), &paths, &ScanProgress::default());
     s.import_probes = std::mem::take(&mut out.probes);
     out
 }
@@ -313,6 +329,13 @@ pub fn scan_report(s: &mut Session, paths: &[String]) -> ScanOutput {
 /// [`scan`] without the session, so it can run on a worker thread. Stops early (returning what it
 /// has) when `progress.cancel` is set.
 pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
+    if !input.subfolders {
+        let found = own_files(paths, input.skip.as_deref());
+        let mut out = scan_files(input, found.files, progress);
+        out.unreadable = found.unreadable;
+        out.unsupported = found.unsupported;
+        return out;
+    }
     let listed = &mut input.listed;
     let expansion = expand_report_knowing(
         paths,
@@ -331,6 +354,58 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
     out.unsupported = expansion.unsupported;
+    out
+}
+
+/// What [`own_files`] found: the photos the folders hold themselves, and what it left out.
+#[derive(Default)]
+struct OwnFiles {
+    files: Vec<String>,
+    unreadable: usize,
+    unsupported: usize,
+}
+
+/// The files `paths` name without their subfolders: a folder's own supported, non-hidden files (by name), a file as
+/// it is (a file named is always tried). Never a library data folder (as the walks keep out of them), nor a link
+/// into one. XMP sidecars are not counted as unsupported, as the walks don't count them.
+fn own_files(paths: &[String], library: Option<&Path>) -> OwnFiles {
+    let mut out = OwnFiles::default();
+    let keep_out = library.map(crate::walk::LibraryFolder::new);
+    for p in paths.iter().map(Path::new) {
+        if !p.is_dir() {
+            out.files.push(p.to_string_lossy().to_string());
+            continue;
+        }
+        if library.is_some_and(|lib| crate::walk::keeps_out(p, lib)) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(p) else {
+            out.unreadable = out.unreadable.saturating_add(1);
+            continue;
+        };
+        let mut files = Vec::new();
+        for entry in rd.flatten() {
+            if crate::walk::is_hidden_entry(&entry) {
+                continue;
+            }
+            let f = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) && keep_out.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
+                continue;
+            }
+            if !f.is_file() {
+                continue;
+            }
+            if is_supported(&f) {
+                files.push(f.to_string_lossy().to_string());
+            } else if !is_xmp_sidecar(&f) {
+                out.unsupported = out.unsupported.saturating_add(1);
+            }
+        }
+        files.sort();
+        out.files.extend(files);
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.files.retain(|f| seen.insert(f.clone()));
     out
 }
 

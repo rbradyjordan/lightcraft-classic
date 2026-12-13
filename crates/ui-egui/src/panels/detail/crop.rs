@@ -102,7 +102,8 @@ pub(super) fn crop_overlay(
     // (u, v) across / down the (rotated) crop frame
     let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
     let (cw, ch) = (pts[0].distance(pts[1]), pts[0].distance(pts[3]));
-    for line in crate::panels::crop_overlay::paths(app.ui.crop_overlay, app.ui.crop_overlay_orient, cw, ch) {
+    // (LightCraft Classic: Tool Overlay decides when they show, and Aspect Ratios is one of them)
+    for line in crate::classic::shell::crop_guides(app, cw, ch) {
         p.add(egui::Shape::line(line.into_iter().map(at).collect(), guide));
     }
     // handles: 0..3 corners, 4..7 edges (top, right, bottom, left)
@@ -200,7 +201,8 @@ impl CropView<'_> {
         let rotating = self.rotating();
         let near = held.or_else(|| self.handles.iter().position(|h| h.distance(q) < 12.0)).filter(|_| !rotating);
         let inside = self.inside(q);
-        let cursor = if matches!(self.app.gesture, Some(Gesture::CropNewBox { .. })) {
+        let frame_tool = self.lr && crate::classic::shell::crop_frame_armed(self.ui.ctx()) && self.on_photo(q);
+        let cursor = if frame_tool || matches!(self.app.gesture, Some(Gesture::CropNewBox { .. })) {
             egui::CursorIcon::Crosshair
         } else if let Some(handle) = near {
             handle_cursor(handle)
@@ -251,6 +253,11 @@ impl CropView<'_> {
             Gesture::CropRotate { start_angle: d.crop.geometry.angle, a0: (q - c).angle() }
         };
         let gesture = match self.handles.iter().position(|h| h.distance(q) < 12.0) {
+            // LightCraft Classic: Lightroom's Crop Frame tool, out of its well, draws a new box wherever the press is
+            _ if self.lr && crate::classic::shell::crop_frame_take(self.ui.ctx(), self.on_photo(q)) => {
+                let origin = self.ui.input(|i| i.pointer.press_origin()).unwrap_or(q);
+                Gesture::CropNewBox { a0: self.to_crop_space(origin, d.crop.geometry.angle), applied: false }
+            }
             Some(handle) => Gesture::CropHandle { handle: handle as u8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle },
             None if self.inside(q) => {
                 if self.lr {

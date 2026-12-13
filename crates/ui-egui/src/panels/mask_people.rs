@@ -3,11 +3,11 @@
 //! round picture of each person beside All People. Pointing at one shows them in the overlay colour on the photo;
 //! a click chooses them (more than one can be chosen), and the parts to mask are ticked under the pictures.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Rect, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
-use lightcraft_engine::classic_vision::{PEOPLE_SIDE, PEOPLE_THUMB};
+use lightcraft_engine::classic_vision::{PEOPLE_SIDE, PEOPLE_THUMB, PersonFound};
 use serde_json::json;
 
 use super::controls::{Fill, Hit};
@@ -57,20 +57,49 @@ fn close(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Pick>(key()));
 }
 
-/// Select People: find the people of the active photo and show them. `op`: `None` for a new mask.
+/// What the picker's search for people comes back with.
+type Found = Arc<Mutex<Option<Result<Vec<PersonFound>, String>>>>;
+
+/// The picker while Vision finds the people (a second or a few on a large group): the panel says so and stays usable.
+#[derive(Clone)]
+struct Finding {
+    photo: PhotoId,
+    op: Option<String>,
+    found: Found,
+}
+
+fn finding_key() -> egui::Id {
+    egui::Id::unique("classic-people-finding")
+}
+
+/// Select People: find the people of the active photo (on a thread of its own) and show them. `op`: `None` for a
+/// new mask.
 pub(super) fn open(app: &mut LightcraftApp, ctx: &egui::Context, op: Option<&str>) {
     let Some(photo) = app.session.active() else { return };
-    let people = match app.session.vision_people(photo) {
-        Ok(p) if !p.is_empty() => p,
-        Ok(_) => {
-            app.toast(ctx, crate::i18n::tr("No people found in this photo"));
-            return;
-        }
+    close(ctx);
+    let work = match app.session.vision_people_job(photo) {
+        Ok(w) => w,
         Err(e) => {
             app.toast(ctx, e);
             return;
         }
     };
+    let found: Found = Arc::new(Mutex::new(None));
+    let (to, repaint) = (found.clone(), ctx.clone());
+    let started = std::thread::Builder::new().name("lcc-people".into()).spawn(move || {
+        let r = work();
+        *to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+        repaint.request_repaint();
+    });
+    if let Err(e) = started {
+        app.toast(ctx, format!("{}: {e}", crate::i18n::tr("Couldn't start finding people")));
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(finding_key(), Finding { photo, op: op.map(str::to_string), found }));
+}
+
+/// The people are found: show them.
+fn ready(ctx: &egui::Context, photo: PhotoId, op: Option<String>, people: &[PersonFound]) {
     let thumbs = people
         .iter()
         .enumerate()
@@ -98,9 +127,59 @@ pub(super) fn open(app: &mut LightcraftApp, ctx: &egui::Context, op: Option<&str
         parts,
         separate: false,
         overlay: true,
-        op: op.map(str::to_string),
+        op,
     };
     ctx.data_mut(|d| d.insert_temp(key(), pick));
+}
+
+/// While the people are being found: the Masks bar, what is happening, and Cancel. Returns whether it was shown.
+fn finding(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
+    let ctx = ui.ctx().clone();
+    let Some(f) = ctx.data(|d| d.get_temp::<Finding>(finding_key())) else { return false };
+    if app.session.active() != Some(f.photo) {
+        ctx.data_mut(|d| d.remove::<Finding>(finding_key()));
+        return false;
+    }
+    let got = f.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(r) = got {
+        ctx.data_mut(|d| d.remove::<Finding>(finding_key()));
+        match r {
+            Ok(people) if !people.is_empty() => ready(&ctx, f.photo, f.op, &people),
+            Ok(_) => app.toast(&ctx, crate::i18n::tr("No people found in this photo")),
+            Err(e) => app.toast(&ctx, e),
+        }
+        return false;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    let g = Color32::from_gray;
+    let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 6 }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+        ui.painter().rect_filled(bar, 0.0, g(0x38));
+        paint(ui.painter(), Rect::from_center_size(pos2(bar.left() + 12.0, bar.center().y), vec2(12.0, 12.0)), Icon::Eye, g(0xc0));
+        ui.painter().text(pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Masks"), t.font(10.5), g(0xc0));
+        let (_, r) = ui.allocate_space(vec2(ui.available_width(), 34.0));
+        ui.painter().rect_filled(r, 0.0, g(0x5c));
+        let b = Rect::from_min_size(pos2(r.left() + 26.0, r.center().y - 10.0), vec2(20.0, 20.0));
+        ui.painter().rect(b, 0.0, Color32::TRANSPARENT, Stroke::new(1.5, g(0xe0)), egui::StrokeKind::Inside);
+        paint(ui.painter(), b.shrink(4.0), Icon::FaceBox, g(0xe0));
+        let line = italic(ui, crate::i18n::tr("Finding people…"), t, g(0xe4));
+        ui.painter().galley(pos2(r.left() + 52.0, r.center().y - line.size().y / 2.0), line, g(0xe4));
+        ui.add_space(8.0);
+        let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let w = (br.width() - 26.0) / 2.0;
+        let b = Rect::from_min_size(pos2(br.left() + 8.0, br.top() + 2.0), vec2(w, 22.0));
+        let hit = Hit::new("peopleCancel", crate::i18n::tr("Cancel")).fill(Fill::new(g(0x68), g(0x7a), 2.0)).show_at(ui, b);
+        ui.painter().rect_stroke(b, 2.0, Stroke::new(1.0, g(0x1a)), egui::StrokeKind::Inside);
+        ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, crate::i18n::tr("Cancel"), t.font(11.0), g(0xf0));
+        cancel |= hit.clicked();
+    });
+    if cancel {
+        // (the search goes on to its end: what it finds is kept for the next Select People on this photo)
+        ctx.data_mut(|d| d.remove::<Finding>(finding_key()));
+    }
+    true
 }
 
 pub(super) fn italic(ui: &egui::Ui, text: &str, t: &Tokens, ink: Color32) -> Arc<egui::Galley> {
@@ -111,6 +190,9 @@ pub(super) fn italic(ui: &egui::Ui, text: &str, t: &Tokens, ink: Color32) -> Arc
 
 /// The picker, in place of the mask list. Returns whether it was shown.
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
+    if finding(app, ui, t) {
+        return true;
+    }
     let ctx = ui.ctx().clone();
     let Some(mut pick) = get(&ctx) else { return false };
     if app.session.active() != Some(pick.photo) {

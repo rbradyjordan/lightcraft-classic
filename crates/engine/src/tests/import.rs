@@ -268,6 +268,36 @@ fn a_cancelled_import_does_not_promote_a_browsed_file_it_did_not_check() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// Lightroom Classic's Include Subfolders, off: a folder's own photos are found and its subfolders are left alone (not
+/// "stopped at the scan limit" either); on (the default) the subfolders' photos come too. A non-photo beside them is
+/// counted as skipped, an XMP sidecar is not.
+#[test]
+fn include_subfolders_off_finds_a_folders_own_photos_only() {
+    let src = temp_dir("own-files-only");
+    write_png(&src.join("a.png"), 11);
+    write_png(&src.join("b.png"), 12);
+    std::fs::write(src.join("a.xmp"), "<x:xmpmeta/>").unwrap();
+    std::fs::write(src.join("notes.txt"), "hello").unwrap();
+    std::fs::create_dir_all(src.join("day 2")).unwrap();
+    write_png(&src.join("day 2").join("c.png"), 13);
+    let mut s = Session::new().with_fs();
+    let names = |v: &Value| {
+        let mut n: Vec<String> = v["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
+        n.sort();
+        n
+    };
+    let own = s.execute("library.importPreview", &json!({"paths": [src], "subfolders": false})).unwrap();
+    assert_eq!(names(&own), ["a.png", "b.png"], "{own}");
+    assert_eq!(own["scanLimited"], false, "{own}");
+    assert_eq!(own["skipped"]["unsupported"], 1, "{own}");
+    let all = s.execute("library.importPreview", &json!({"paths": [src]})).unwrap();
+    assert_eq!(names(&all), ["a.png", "b.png", "c.png"], "{all}");
+    // a file named is found either way
+    let one = s.execute("library.importPreview", &json!({"paths": [src.join("day 2").join("c.png")], "subfolders": false})).unwrap();
+    assert_eq!(names(&one), ["c.png"], "{one}");
+    let _ = std::fs::remove_dir_all(src);
+}
+
 /// ✕ while a scan checks the sizes of browsed files: a file that wasn't checked is not offered as the record's own (it is
 /// one of the files the scan didn't reach, like the ones after it).
 #[test]

@@ -213,7 +213,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
         && real(ui)
         && let Some(geo) = ui.data(|data| data.get_temp::<crate::classic::RowGeometry>(id.with("classic-geo")))
     {
-        crate::classic::paint_row(ui, geo, &spec.track, row.enabled && ui.is_enabled(), &super::shown_value(spec, row.value));
+        crate::classic::paint_row(ui, geo, id, &spec.track, row.enabled && ui.is_enabled(), &super::shown_value(spec, row.value));
     }
     if real(ui)
         && let Some(value_id) = value_id

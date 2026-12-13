@@ -72,6 +72,13 @@ impl DevelopSettings {
             lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
             lens_blur.insert("shape".into(), serde_json::json!(b.shape));
             lens_blur.insert("area".into(), serde_json::json!(b.area));
+            // LightCraft Classic: the bokeh and focal range go along; the depth map and the subject's range found in
+            // it are the photo's own and stay with it (the target keeps its own, or makes one)
+            lens_blur.insert("focus_range".into(), serde_json::json!(b.focus_range));
+            lens_blur.insert("bokeh".into(), serde_json::json!(b.bokeh));
+            lens_blur.insert("cat_eye".into(), Value::from(b.cat_eye));
+            lens_blur.remove("depth");
+            lens_blur.remove("subject_range");
         }
         if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
             o.entry("channel_mixer").or_insert(m);

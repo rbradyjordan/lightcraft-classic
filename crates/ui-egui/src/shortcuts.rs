@@ -624,6 +624,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.dialog.is_some() || crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
         return;
     }
+    // LightCraft Classic's Setup Assistant covers the window and reads its own keys (Return, ← / →, Esc)
+    if app.ui.classic_setup.is_some() {
+        crate::classic::setup::take_keys(app, ctx);
+        return;
+    }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
     }

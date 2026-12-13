@@ -99,7 +99,7 @@ pub enum VisionKind {
     Background,
     /// A part of every face found (Vision face landmarks).
     Part(FacePart),
-    /// One person of the photo (1 = the leftmost of Vision's person instances): all of them, or a part of them.
+    /// One person of the photo (1 = the leftmost, [`crate::classic_people`]): all of them, or a part of them.
     Person(u8, Option<FacePart>),
     /// The writing in the photo: signs, labels, lettering (Vision text recognition; the letters themselves).
     Text,
@@ -228,8 +228,8 @@ impl VisionKind {
     }
 }
 
-/// The most people of one photo told apart (Vision's person instances give four).
-pub const MAX_PEOPLE: usize = 8;
+/// The most people of one photo told apart ([`crate::classic_people`]).
+pub const MAX_PEOPLE: usize = crate::classic_people::MAX_PEOPLE;
 
 /// "person 2", "person 2 face skin": the description stored with one person's selection.
 fn person_text(n: u8, part: Option<FacePart>) -> &'static str {
@@ -256,6 +256,30 @@ pub struct PersonFound {
     pub face: [f32; 4],
     /// Their face, [`PEOPLE_THUMB`] pixels square, RGBA.
     pub thumb: Vec<u8>,
+}
+
+/// `face` (x, y, width, height in 0..1 of the frame) of `rgb` (`width × height`), averaged down to the People panel's
+/// picture: [`PEOPLE_THUMB`] pixels square, RGBA.
+fn thumb(rgb: &[u8], width: usize, height: usize, face: [f32; 4]) -> Vec<u8> {
+    let (x0, y0) = (face[0] * width as f32, face[1] * height as f32);
+    let (fw, fh) = ((face[2] * width as f32).max(1.0), (face[3] * height as f32).max(1.0));
+    let mut thumb = Vec::with_capacity(PEOPLE_THUMB * PEOPLE_THUMB * 4);
+    for ty in 0..PEOPLE_THUMB {
+        for tx in 0..PEOPLE_THUMB {
+            let (mut r, mut g, mut bl, mut k) = (0u32, 0u32, 0u32, 0u32);
+            for (sy, sx) in [(0.25f32, 0.25f32), (0.25, 0.75), (0.75, 0.25), (0.75, 0.75)] {
+                let px = ((x0 + (tx as f32 + sx) / PEOPLE_THUMB as f32 * fw) as usize).min(width - 1);
+                let py = ((y0 + (ty as f32 + sy) / PEOPLE_THUMB as f32 * fh) as usize).min(height - 1);
+                let q = (py * width + px) * 3;
+                r += u32::from(rgb[q]);
+                g += u32::from(rgb[q + 1]);
+                bl += u32::from(rgb[q + 2]);
+                k += 1;
+            }
+            thumb.extend([(r / k) as u8, (g / k) as u8, (bl / k) as u8, 255]);
+        }
+    }
+    thumb
 }
 
 /// The grid the People panel's outlines are on.
@@ -412,22 +436,7 @@ pub(crate) fn note_failure(e: &str) {
 /// killed when it takes longer than [`HELPER_TIMEOUT`], so a stuck request can't hold the app.
 #[cfg(test)]
 fn run_helper(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, height: usize, id: PhotoId, attempt: usize) -> Result<Option<Vec<u8>>, String> {
-    run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE, None)
-}
-
-/// [`run_helper`] for person `person` of the photo only.
-#[allow(clippy::too_many_arguments)]
-fn run_helper_person(
-    helper: &std::path::Path,
-    mode: &str,
-    rgb: &[u8],
-    width: usize,
-    height: usize,
-    id: PhotoId,
-    attempt: usize,
-    person: Option<u8>,
-) -> Result<Option<Vec<u8>>, String> {
-    run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE, person)
+    run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE)
 }
 
 /// The depth map of `rgb` from the Core ML model at `model`: `SIDE × SIDE` bytes, 255 nearest.
@@ -435,7 +444,7 @@ pub(crate) fn run_depth(model: &std::path::Path, rgb: &[u8], width: usize, heigh
     let helper = helper().ok_or("the depth map needs the lcc-vision helper next to the app (macOS only)")?;
     let mut last = String::new();
     for attempt in 0..2 {
-        match run_helper_with(&helper, "depth", rgb, width, height, id, attempt, Some(model), SIDE, None) {
+        match run_helper_with(&helper, "depth", rgb, width, height, id, attempt, Some(model), SIDE) {
             Ok(Some(c)) => return Ok(c),
             Ok(None) => last = "the depth model gave no map".into(),
             Err(e) => last = e,
@@ -458,7 +467,6 @@ fn run_helper_with(
     attempt: usize,
     depth_model: Option<&std::path::Path>,
     side: usize,
-    person: Option<u8>,
 ) -> Result<Option<Vec<u8>>, String> {
     static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -473,9 +481,6 @@ fn run_helper_with(
     let mut command = std::process::Command::new(helper);
     if let Some(m) = depth_model {
         command.env("LCC_DEPTH_MODEL", m);
-    }
-    if let Some(n) = person {
-        command.env("LCC_PERSON", n.to_string());
     }
     let child = command
         .arg(mode)
@@ -524,8 +529,11 @@ fn run_helper_with(
             return Err(if said.is_empty() { format!("lcc-vision stopped ({})", code.map_or("by a signal".to_string(), |c| format!("exit {c}"))) } else { said });
         }
     }
-    // ("persons": every person's coverage one after the other, then four bytes each for their face)
-    found.filter(|c| c.len() == side * side || (mode == "persons" && !c.is_empty() && c.len() % (side * side + 4) == 0)).map(Some).ok_or_else(|| "lcc-vision wrote no selection".to_string())
+    // ("people": a report of its own, read by `PeopleRaw::parse`)
+    found
+        .filter(|c| c.len() == side * side || (mode == "people" && c.starts_with(b"LCPP")))
+        .map(Some)
+        .ok_or_else(|| "lcc-vision wrote no selection".to_string())
 }
 
 impl Session {
@@ -543,49 +551,52 @@ impl Session {
             return Ok(Box::new(move || Ok(work()?.pop().flatten())));
         }
         let helper = helper().ok_or("Select Subject needs the lcc-vision helper next to the app (macOS only)")?;
-        let (_, d) = self.segment_key(id).ok_or("no such photo")?;
+        let (key, d) = self.segment_key(id).ok_or("no such photo")?;
         let job = self.preview_job(id, FINE_EDGE, FINE_EDGE, false, &d).ok_or("no such photo")?;
-        Ok(Box::new(move || vision_work(job, helper, id, kind)))
+        Ok(Box::new(move || vision_work(job, helper, id, key, kind)))
     }
 }
 
 /// The part of a Vision selection that needs no session ([`Session::vision_job`]).
 pub type VisionWork = Box<dyn FnOnce() -> Result<Option<Selection>, String> + Send>;
 
-fn vision_work(job: crate::media::RenderJob, helper: std::path::PathBuf, id: PhotoId, kind: VisionKind) -> Result<Option<Selection>, String> {
+fn vision_work(job: crate::media::RenderJob, helper: std::path::PathBuf, id: PhotoId, key: u64, kind: VisionKind) -> Result<Option<Selection>, String> {
     {
         let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select Subject: {e}"))?.image;
         let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
             return Err("couldn't render the photo for Select Subject".into());
         }
-        let mode = match kind {
-            VisionKind::People | VisionKind::Person(_, None) => "person",
-            VisionKind::Part(p) | VisionKind::Person(_, Some(p)) => p.mode(),
-            VisionKind::Text => "text",
-            VisionKind::Subject | VisionKind::Background | VisionKind::Scene(_) => "subject",
-        };
-        // Vision now and then fails a first request (its model is still loading, the machine is busy): a failed
-        // run is tried once more before the error is the answer. "Nothing found" is an answer, not a failure.
-        let person = match kind {
-            VisionKind::Person(n, _) => Some(n),
+        // the people, told apart ([`crate::classic_people`]): one person, a part of one, or everyone
+        let people = match kind {
+            VisionKind::People | VisionKind::Person(..) => people_split_of(key, &helper, &rgb, img.width, img.height, id)?,
             _ => None,
         };
-        let mut last = String::new();
-        let mut cov = None;
-        for attempt in 0..2 {
-            match run_helper_person(&helper, mode, &rgb, img.width, img.height, id, attempt, person) {
-                Ok(Some(c)) => {
-                    cov = Some(c);
-                    break;
-                }
-                Ok(None) => return Ok(None),
-                Err(e) => last = e,
+        let cov: Vec<f32> = match (kind, &people) {
+            (VisionKind::Person(..), None) => return Ok(None),
+            (VisionKind::Person(n, _), Some(s)) if usize::from(n) > s.len() || n == 0 => return Ok(None),
+            (VisionKind::Person(n, None), Some(s)) => s.coverage(usize::from(n) - 1, FINE_SIDE),
+            (VisionKind::Person(n, Some(p)), Some(s)) => {
+                // the part over every face, kept to this person's own
+                let Some(part) = helper_coverage(&helper, p.mode(), &rgb, img.width, img.height, id)? else { return Ok(None) };
+                person_part(&part, &s.coverage(usize::from(n) - 1, FINE_SIDE))
             }
+            (VisionKind::People, Some(s)) if !s.is_empty() => s.union(FINE_SIDE),
+            _ => {
+                let mode = match kind {
+                    VisionKind::People | VisionKind::Person(_, None) => "person",
+                    VisionKind::Part(p) | VisionKind::Person(_, Some(p)) => p.mode(),
+                    VisionKind::Text => "text",
+                    VisionKind::Subject | VisionKind::Background | VisionKind::Scene(_) => "subject",
+                };
+                let Some(c) = helper_coverage(&helper, mode, &rgb, img.width, img.height, id)? else { return Ok(None) };
+                c
+            }
+        };
+        if !cov.iter().any(|v| *v >= 0.5) {
+            return Ok(None);
         }
-        let Some(cov) = cov else { return Err(if last.is_empty() { "Select Subject failed".into() } else { last }) };
         let sign = if kind == VisionKind::Background { -1.0 } else { 1.0 };
-        let cov: Vec<f32> = cov.iter().map(|&v| f32::from(v) / 255.0).collect();
         // Vision's matte fades over a wide band (about 1.5 % of the frame for a subject, whatever the picture's
         // size): the edge is fitted to the picture's own, which halves what spills past it. The small drawn parts
         // of a face are left as they are.
@@ -614,61 +625,130 @@ fn vision_work(job: crate::media::RenderJob, helper: std::path::PathBuf, id: Pho
     }
 }
 
-impl Session {
+/// One helper run for a coverage grid (`FINE_SIDE` square) as 0..1: `None` when Vision found nothing. Vision now and
+/// then fails a first request (its model is still loading, the machine is busy): a failed run is tried once more
+/// before the error is the answer. "Nothing found" is an answer, not a failure.
+pub(crate) fn helper_coverage(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, height: usize, id: PhotoId) -> Result<Option<Vec<f32>>, String> {
+    let mut last = String::new();
+    for attempt in 0..2 {
+        match run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE) {
+            Ok(Some(c)) => return Ok(Some(c.iter().map(|&v| f32::from(v) / 255.0).collect())),
+            Ok(None) => return Ok(None),
+            Err(e) => last = e,
+        }
+    }
+    Err(if last.is_empty() { "Select Subject failed".into() } else { last })
+}
 
+/// A face part of one person: the part over every face, where that person is (at half their coverage and up, all
+/// of it; the helper's own rule before people were told apart).
+fn person_part(part: &[f32], person: &[f32]) -> Vec<f32> {
+    part.iter().zip(person).map(|(p, o)| p * (2.0 * o).min(1.0)).collect()
+}
+
+/// The grid the people report's whole-frame planes are on.
+const PEOPLE_REPORT_SIDE: usize = 512;
+
+/// The last split, by the photo's model key ([`Session::segment_key`]): opening the picker, then making "Person 2 -
+/// Face Skin" and "Person 2 - Entire Person", asks Vision once.
+static PEOPLE: std::sync::Mutex<Option<(u64, std::sync::Arc<crate::classic_people::PeopleSplit>)>> = std::sync::Mutex::new(None);
+/// Held while the people of a photo are found, so selections asked for at once wait for one run.
+static FINDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// People pickers still finding their people ([`Session::vision_people_job`]).
+static PICKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a People picker is still finding its people.
+pub fn people_busy() -> bool {
+    PICKERS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// The people of the photo `rgb` (`width × height`, model key `key`) told apart: from the cache, else from the helper's
+/// `people` report. `None` when Vision finds no one.
+fn people_split_of(
+    key: u64,
+    helper: &std::path::Path,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    id: PhotoId,
+) -> Result<Option<std::sync::Arc<crate::classic_people::PeopleSplit>>, String> {
+    let cached = || PEOPLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone());
+    if let Some(s) = cached() {
+        return Ok(Some(s));
+    }
+    let _one = FINDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(s) = cached() {
+        return Ok(Some(s));
+    }
+    let mut last = String::new();
+    let mut report = None;
+    for attempt in 0..2 {
+        match run_helper_with(helper, "people", rgb, width, height, id, attempt, None, PEOPLE_REPORT_SIDE) {
+            Ok(Some(b)) => {
+                report = Some(b);
+                break;
+            }
+            Ok(None) => return Ok(None),
+            Err(e) => last = e,
+        }
+    }
+    let Some(report) = report else { return Err(if last.is_empty() { "Select People failed".into() } else { last }) };
+    let raw = crate::classic_people::PeopleRaw::parse(&report)?;
+    let split = std::sync::Arc::new(crate::classic_people::split(&raw, rgb, width, height));
+    *PEOPLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, split.clone()));
+    Ok(Some(split))
+}
+
+/// The People picker's work, off the session: render, find the people, their pictures ([`Session::vision_people_job`]).
+pub type PeopleWork = Box<dyn FnOnce() -> Result<Vec<PersonFound>, String> + Send>;
+
+/// Counts a picker at work from when its job is made until the job is done or dropped.
+struct Picking;
+
+impl Picking {
+    fn start() -> Picking {
+        PICKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Picking
+    }
+}
+
+impl Drop for Picking {
+    fn drop(&mut self) {
+        PICKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Session {
     /// The people of photo `id` one by one, from left to right, for the People panel: where each is and their face.
     /// Empty when Vision finds no one.
     pub fn vision_people(&mut self, id: PhotoId) -> Result<Vec<PersonFound>, String> {
+        self.vision_people_job(id)?()
+    }
+
+    /// [`Session::vision_people`] in two halves: the render job is taken now, the rest (the render, the helper, the
+    /// split) is the returned work, which can run on another thread so the panel doesn't wait for Vision.
+    /// [`people_busy`] holds from now until the work is done (or dropped).
+    pub fn vision_people_job(&mut self, id: PhotoId) -> Result<PeopleWork, String> {
         let helper = helper().ok_or("Select People needs the lcc-vision helper next to the app (macOS only)")?;
-        let (_, d) = self.segment_key(id).ok_or("no such photo")?;
+        let (key, d) = self.segment_key(id).ok_or("no such photo")?;
         let job = self.preview_job(id, FINE_EDGE, FINE_EDGE, false, &d).ok_or("no such photo")?;
-        let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select People: {e}"))?.image;
-        let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
-            return Err("couldn't render the photo for Select People".into());
-        }
-        let mut last = String::new();
-        let mut all = None;
-        for attempt in 0..2 {
-            match run_helper_with(&helper, "persons", &rgb, img.width, img.height, id, attempt, None, PEOPLE_SIDE, None) {
-                Ok(Some(c)) => {
-                    all = Some(c);
-                    break;
-                }
-                Ok(None) => return Ok(Vec::new()),
-                Err(e) => last = e,
+        let picking = Picking::start();
+        Ok(Box::new(move || {
+            let _picking = picking;
+            let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select People: {e}"))?.image;
+            let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
+                return Err("couldn't render the photo for Select People".into());
             }
-        }
-        let Some(all) = all else { return Err(if last.is_empty() { "Select People failed".into() } else { last }) };
-        let one = PEOPLE_SIDE * PEOPLE_SIDE;
-        let n = (all.len() / (one + 4)).min(MAX_PEOPLE);
-        let total = all.len() / (one + 4);
-        Ok((0..n)
-            .map(|i| {
-                let b = &all[total * one + i * 4..total * one + i * 4 + 4];
-                let face = [f32::from(b[0]) / 255.0, f32::from(b[1]) / 255.0, f32::from(b[2]) / 255.0, f32::from(b[3]) / 255.0];
-                // their face, averaged down to the panel's picture
-                let (x0, y0) = (face[0] * img.width as f32, face[1] * img.height as f32);
-                let (fw, fh) = ((face[2] * img.width as f32).max(1.0), (face[3] * img.height as f32).max(1.0));
-                let mut thumb = Vec::with_capacity(PEOPLE_THUMB * PEOPLE_THUMB * 4);
-                for ty in 0..PEOPLE_THUMB {
-                    for tx in 0..PEOPLE_THUMB {
-                        let (mut r, mut g, mut bl, mut k) = (0u32, 0u32, 0u32, 0u32);
-                        for (sy, sx) in [(0.25f32, 0.25f32), (0.25, 0.75), (0.75, 0.25), (0.75, 0.75)] {
-                            let px = ((x0 + (tx as f32 + sx) / PEOPLE_THUMB as f32 * fw) as usize).min(img.width - 1);
-                            let py = ((y0 + (ty as f32 + sy) / PEOPLE_THUMB as f32 * fh) as usize).min(img.height - 1);
-                            let q = (py * img.width + px) * 3;
-                            r += u32::from(rgb[q]);
-                            g += u32::from(rgb[q + 1]);
-                            bl += u32::from(rgb[q + 2]);
-                            k += 1;
-                        }
-                        thumb.extend([(r / k) as u8, (g / k) as u8, (bl / k) as u8, 255]);
-                    }
-                }
-                PersonFound { cover: all[i * one..(i + 1) * one].to_vec(), face, thumb }
-            })
-            .collect())
+            let Some(split) = people_split_of(key, &helper, &rgb, img.width, img.height, id)? else { return Ok(Vec::new()) };
+            Ok((0..split.len())
+                .map(|i| {
+                    let cover = split.coverage(i, PEOPLE_SIDE).iter().map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8).collect();
+                    let face = split.people[i].face;
+                    PersonFound { cover, face, thumb: thumb(&rgb, img.width, img.height, face) }
+                })
+                .collect())
+        }))
     }
 
     /// The mask shape of a Vision selection of photo `id`.
@@ -728,24 +808,75 @@ impl Session {
     }
 }
 
+/// The photo whose depth map failed last, and when.
+static DEPTH_FAILED: std::sync::Mutex<Option<(PhotoId, std::time::Instant)>> = std::sync::Mutex::new(None);
+
 impl Session {
-    /// Gives photo `id` its depth map when its Lens Blur renders and has none yet (the depth model installed).
-    /// Saved as one step. Returns whether anything changed.
+    /// Gives photo `id` its depth map when its Lens Blur renders and has none yet (the depth model installed), with
+    /// its subject's range in it. In background mode it is made on its own thread and stored by
+    /// [`Session::segment_poll`]; otherwise here. Saved as one step. Returns whether anything changed.
     pub fn depth_settle(&mut self, id: PhotoId) -> bool {
         let wants = self.develop_of(id).is_some_and(|d| d.lens_blur.depth.is_none() && lightcraft_pipeline::lens_blur::renders(&d));
         if !wants || !crate::classic_scene::depth_installed() {
             return false;
         }
-        let depth = match self.depth_map(id) {
-            Ok(d) => d,
+        if self.segmenter.depth.as_ref().is_some_and(|(p, _)| *p == id) {
+            return false;
+        }
+        // a map that just failed isn't tried again on every edit
+        if DEPTH_FAILED.lock().ok().and_then(|f| *f).is_some_and(|(p, at)| p == id && at.elapsed() < std::time::Duration::from_secs(30)) {
+            return false;
+        }
+        let work = match self.depth_job(id) {
+            Ok(w) => w,
             Err(e) => {
                 note_failure(&e);
                 return false;
             }
         };
-        let Some(d) = self.develop_of(id) else { return false };
+        if self.segmenter.background {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new().name("lcc-depth".into()).spawn(move || {
+                let _ = tx.send(work());
+            });
+            if spawned.is_ok() {
+                self.segmenter.depth = Some((id, rx));
+            }
+            return false;
+        }
+        self.depth_store(id, work())
+    }
+
+    /// Store a depth map made on its own thread ([`Session::depth_settle`]) once it is ready. Returns whether
+    /// anything changed.
+    pub(crate) fn depth_poll(&mut self) -> bool {
+        let Some((id, rx)) = self.segmenter.depth.take() else { return false };
+        match rx.try_recv() {
+            Ok(found) => self.depth_store(id, found),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.segmenter.depth = Some((id, rx));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        }
+    }
+
+    fn depth_store(&mut self, id: PhotoId, found: Result<crate::classic_scene::DepthFound, String>) -> bool {
+        let found = match found {
+            Ok(f) => f,
+            Err(e) => {
+                note_failure(&e);
+                if let Ok(mut f) = DEPTH_FAILED.lock() {
+                    *f = Some((id, std::time::Instant::now()));
+                }
+                return false;
+            }
+        };
+        // (Lens Blur switched off, or a map stored meanwhile: nothing to do)
+        let Some(d) = self.develop_of(id).filter(|d| d.lens_blur.depth.is_none() && lightcraft_pipeline::lens_blur::renders(d)) else { return false };
         let mut d = (*d).clone();
-        d.lens_blur.depth = Some(depth);
+        d.lens_blur.depth = Some(found.depth);
+        d.lens_blur.subject_range = found.subject_range;
         let Some(op) = self.develop_op(id, d, "Lens Blur Depth") else { return false };
         self.commit("Lens Blur Depth", op).is_ok()
     }
@@ -815,6 +946,34 @@ mod tests {
         for p in [none, bad, empty, good] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_people_report_comes_back_whole() {
+        let rgb = vec![0u8; 4 * 4 * 3];
+        let report = crate::classic_people::PeopleRaw { side: 2, seg: vec![0; 4], ..Default::default() }.to_bytes();
+        let path = std::env::temp_dir().join(format!("lcc-vision-test-{}-people.bin", std::process::id()));
+        std::fs::write(&path, &report).unwrap();
+        let people = script("people", &format!("cp '{}' \"$5\"", path.display()));
+        let got = run_helper_with(&people, "people", &rgb, 4, 4, PhotoId(1), 0, None, PEOPLE_REPORT_SIDE).unwrap().unwrap();
+        assert_eq!(crate::classic_people::PeopleRaw::parse(&got).map(|r| r.side), Ok(2));
+        // the same bytes are no selection for any other mode
+        assert!(run_helper(&people, "subject", &rgb, 4, 4, PhotoId(1), 0).is_err());
+        for p in [people, path] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn a_part_of_one_person_is_kept_to_them() {
+        // the part over two faces; the person covers the first fully, the second not at all, a third cell at a quarter
+        let part = [1.0, 1.0, 0.8];
+        let person = [1.0, 0.0, 0.25];
+        assert_eq!(person_part(&part, &person), vec![1.0, 0.0, 0.4]);
+        assert_eq!(VisionKind::parse("person 16 lips"), Some(VisionKind::Person(16, Some(FacePart::Lips))));
+        assert_eq!(VisionKind::parse("person 17"), None);
+        assert_eq!(VisionKind::Person(16, Some(FacePart::Hair)).text(), "person 16 hair");
     }
 
     #[test]

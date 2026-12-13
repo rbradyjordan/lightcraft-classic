@@ -20,7 +20,7 @@ fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> 
 }
 
 /// The aspect presets of the Crop panel: (menu label, `crop.aspect` value).
-const ASPECT_PRESETS: [(&str, &str); 10] = [
+pub(crate) const ASPECT_PRESETS: [(&str, &str); 10] = [
     ("Free", "free"),
     ("Original", "original"),
     ("1 × 1", "1x1"),
@@ -36,7 +36,7 @@ const ASPECT_PRESETS: [(&str, &str); 10] = [
 /// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
 /// a preset's name when the ratio matches one in either orientation, "Original" for the photo's own
 /// shape, otherwise the ratio as `1.37 : 1`.
-pub(super) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>) -> String {
+pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>) -> String {
     let Some((w, h)) = aspect else { return "Free".into() };
     if w == 0 || h == 0 {
         return "Free".into();
@@ -201,6 +201,10 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
 /// Overlay dropdown (with Flip Overlay for Triangle and Spiral) and the Upright dropdown, where
 /// Guided starts drawing guides on the photo and any other mode stops it.
 pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    // LightCraft Classic: Lightroom Classic's Crop & Straighten panel (Geometry is its Transform panel there)
+    if crate::classic::compact_sliders(ui.ctx()) {
+        return crate::classic::shell::crop_panel(app, ui, id);
+    }
     let d = app.session.develop_of(id).unwrap_or_default();
     header(ui, "Crop");
     padded(ui, |ui| {

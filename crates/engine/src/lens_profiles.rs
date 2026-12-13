@@ -170,7 +170,14 @@ pub fn stamp(db: &LensDb) -> String {
 /// Identity of exactly the database this process uses, not files that may have changed since it
 /// was loaded. The loader bounds file count/size and sorts paths; vector order is significant
 /// because equally good matches use the first profile. No directory path or timestamps enter it.
+///
+/// LightCraft Classic: Camera Raw's per-camera data in use is folded in (none: the key is the database's alone), so
+/// renders, sources and smart previews of a camera it newly covers are not the ones kept from before.
 pub(crate) fn cache_key() -> u64 {
+    crate::adobe_cameras::folded(database_key())
+}
+
+fn database_key() -> u64 {
     static KEY: RwLock<Option<(Arc<LensDb>, u64)>> = RwLock::new(None);
     let Some(db) = database() else { return 0 };
     let mut key = KEY.write().unwrap_or_else(PoisonError::into_inner);
@@ -274,7 +281,17 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
     };
     let crop = frame_crop_factor(camera.and_then(|c| c.crop_factor), focal, m.focal_length_35mm);
     let shot = Shot { focal, aperture: m.f_number, distance: None, crop_factor: crop, width: w, height: h };
-    let corr = lens.correction(&shot)?;
+    let mut corr = lens.correction(&shot)?;
+    // LightCraft Classic: a shot stopped down past the apertures the vignetting was measured at keeps the falloff of
+    // the most closed-down one (lensfun holds the last value), which over-corrects: one profile measured only at f/2.8
+    // brightened f/5.6 to f/14 corners by 0.3 to 1.4 EV against Camera Raw. Each stop past it halves the correction.
+    if let (Some(v), Some(n), Some(measured)) = (corr.vignette.as_mut(), m.f_number, lens.vignetting_max_aperture(focal))
+        && n > measured
+        && crate::files::camera_raw_base_covers(m.make.as_deref(), m.model.as_deref().unwrap_or_default())
+    {
+        let stops = 2.0 * (n / measured).log2();
+        crate::files::vignette_to_power(v, w.min(h) / w.max(h), 0.5f64.powf(stops));
+    }
     Some(EmbeddedLens { source: LensSource::Database, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
 }
 
@@ -292,11 +309,21 @@ fn frame_crop_factor(camera: Option<f64>, focal: f64, focal_35mm: Option<f64>) -
 }
 
 /// [`crate::files::embedded_lens`], else the database profile ([`lookup`]) for a raw with metadata `meta`.
+///
+/// LightCraft Classic: a Sony raw whose vignetting Camera Raw corrects from the raw's own shading table
+/// ([`crate::files::sony_shading`]: linear raws the camera has mostly corrected already) takes its vignetting from that
+/// table, and the rest (distortion, colour fringes) from the database profile; the whole is the file's correction then
+/// (applied as it is, and read again with every decode).
 pub fn for_raw(raw: &lightcraft_raw::RawInfo, meta: impl FnOnce() -> lightcraft_meta::Metadata) -> Option<EmbeddedLens> {
     crate::files::embedded_lens(raw).or_else(|| {
-        let db = database()?;
-        let (w, h) = raw.developed_size();
-        lookup(&db, &meta(), w as f64, h as f64, raw.orientation)
+        let looked_up = database().and_then(|db| {
+            let (w, h) = raw.developed_size();
+            lookup(&db, &meta(), w as f64, h as f64, raw.orientation)
+        });
+        match crate::files::sony_shading(raw) {
+            Some(v) => Some(EmbeddedLens { vignette: Some(v), source: LensSource::File, ..looked_up.unwrap_or_default() }),
+            None => looked_up,
+        }
     })
 }
 

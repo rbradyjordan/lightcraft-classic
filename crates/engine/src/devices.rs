@@ -28,7 +28,7 @@ pub const MAX_AGE: Duration = Duration::from_secs(2);
 
 /// Folders whose children are mounted volumes on this platform. `LIGHTCRAFT_DEVICE_ROOTS`
 /// (paths joined like `PATH`) replaces them (tests, unusual mounts).
-fn mount_parents() -> Vec<std::path::PathBuf> {
+pub(crate) fn mount_parents() -> Vec<std::path::PathBuf> {
     if let Some(v) = std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS") {
         return std::env::split_paths(&v).collect();
     }
@@ -176,7 +176,56 @@ pub fn on_change(f: impl Fn() + Send + Sync + 'static) {
     global().on_change(f);
 }
 
+/// LightCraft Classic's quieter polling ([`set_cheap_polling`]): the volumes are only looked through again when a
+/// mount folder changed (a volume came or went) or [`FULL_RESCAN`] has passed; otherwise the last list is served.
+static CHEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The longest a cheap poll serves the last list without looking (a camera that makes its `DCIM` after mounting).
+pub const FULL_RESCAN: Duration = Duration::from_secs(30);
+
+/// What the last full look saw: the mount folders' modification times, when, and the devices.
+#[cfg(not(target_arch = "wasm32"))]
+type LastLook = (Vec<Option<std::time::SystemTime>>, std::time::Instant, Vec<Device>);
+#[cfg(not(target_arch = "wasm32"))]
+static LAST_LOOK: Mutex<Option<LastLook>> = Mutex::new(None);
+
+/// Turn the cheap polling on (LightCraft Classic) or off (upstream's: every poll looks through every volume).
+pub fn set_cheap_polling(on: bool) {
+    CHEAP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many full looks through the volumes have been made (tests of the cheap polling).
+static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn full_looks() -> u64 {
+    LOOKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn scan() -> Vec<Device> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if CHEAP.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut last = LAST_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        return gated(&mount_parents(), &mut last, scan_all);
+    }
+    scan_all()
+}
+
+/// The cheap poll: `look` only when a folder of `parents` changed since `last` or [`FULL_RESCAN`] passed.
+#[cfg(not(target_arch = "wasm32"))]
+fn gated(parents: &[std::path::PathBuf], last: &mut Option<LastLook>, look: impl FnOnce() -> Vec<Device>) -> Vec<Device> {
+    let stamps: Vec<Option<std::time::SystemTime>> = parents.iter().map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).collect();
+    if let Some((seen, at, list)) = last.as_ref()
+        && *seen == stamps
+        && at.elapsed() < FULL_RESCAN
+    {
+        return list.clone();
+    }
+    let list = look();
+    *last = Some((stamps, std::time::Instant::now(), list.clone()));
+    list
+}
+
+fn scan_all() -> Vec<Device> {
+    LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut extra = Vec::new();
     if cfg!(windows) && std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS").is_none() {
         extra.extend((b'D'..=b'Z').map(|c| std::path::PathBuf::from(format!("{}:\\", c as char))));
@@ -302,6 +351,40 @@ mod tests {
         mounted.lock().unwrap().clear();
         assert!(watch.scan_now().is_empty());
         assert_eq!(changes.load(Ordering::SeqCst), 2);
+    }
+
+    /// LightCraft Classic's cheap polling looks through the volumes again only when one comes or goes.
+    #[test]
+    fn the_cheap_poll_looks_again_only_when_a_volume_comes_or_goes() {
+        let base = std::env::temp_dir().join(format!("lc-devices-cheap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Macintosh HD Data")).unwrap();
+        let parents = vec![base.clone()];
+        let looks = AtomicUsize::new(0);
+        let look = || {
+            looks.fetch_add(1, Ordering::SeqCst);
+            devices_in(&parents, Vec::new())
+        };
+        let mut last = None;
+        assert!(gated(&parents, &mut last, look).is_empty());
+        for _ in 0..5 {
+            assert!(gated(&parents, &mut last, look).is_empty());
+        }
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "nothing changed: no new look");
+        // a card is mounted: the folder changes, the next poll looks and finds it
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::create_dir_all(base.join("EOS_DIGITAL/DCIM/100CANON")).unwrap();
+        let found = gated(&parents, &mut last, look);
+        assert_eq!(found.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["EOS_DIGITAL"]);
+        assert_eq!(looks.load(Ordering::SeqCst), 2);
+        assert_eq!(gated(&parents, &mut last, look).len(), 1);
+        assert_eq!(looks.load(Ordering::SeqCst), 2);
+        // and ejected
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::remove_dir_all(base.join("EOS_DIGITAL")).unwrap();
+        assert!(gated(&parents, &mut last, look).is_empty());
+        assert_eq!(looks.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

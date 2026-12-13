@@ -3,7 +3,11 @@
 //! Glow is light spreading from the bright parts of the *finished* photo, far wider than a zoomed view's window, so
 //! it is built once from a small render of the whole frame ([`PROXY_EDGE`]) and laid over every render of the photo
 //! by its place in the frame: the whole photo, a zoomed window and an export get the same glow. The five styles'
-//! constants ([`STYLES`]) were fitted to Camera Raw 19's renders of six photographs (Dec 12 2026).
+//! constants ([`STYLES`]) were fitted to Camera Raw 19's renders of six photographs (Dec 12 2026). Bloom and Halation
+//! take their light from an HDR render of the frame (SDR white 1, highlights to 2^5): Camera Raw's glow keeps the
+//! colour of a light the finished photo clips to white, and a point light lights more than its clipped pixels say
+//! (refitted Dec 13 2026 on four photographs × 26 settings: Bloom 2.22 → 1.61, Halation 0.47 → 0.31, Diffusion
+//! 2.17 → 1.83, mean error per pixel in 8-bit steps at 256 px).
 
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +51,12 @@ struct Style {
     /// Motion and Streak: the sigma across the direction at Softness 50 and how Softness scales it.
     pp0: f32,
     ppk: f32,
+    /// The light comes from the HDR proxy (else the finished photo's own).
+    hdr: bool,
+    /// A soft cap on the light (`v (hc + 1) / (hc + v)`: 1 stays 1).
+    hc: f32,
+    /// Diffusion: the midtones' colour, lifted by `1 + sat2 · amount`.
+    sat2: f32,
 }
 
 /// By [`GlowStyle::code`].
@@ -182,10 +192,18 @@ struct Layers {
     add: Img,
     soft: Option<Img>,
     q: f32,
+    /// The midtones' colour lift (Diffusion), amount included.
+    chroma: f32,
 }
 
-/// The glow of `base` (the finished whole frame, linear, 0..1) for `g`.
-fn layers(base: &Img, g: &Glow) -> Layers {
+/// Whether Glow `g` takes its light from the HDR proxy.
+fn wants_hdr(g: &Glow) -> bool {
+    STYLES[g.style.code() as usize].hdr
+}
+
+/// The glow of `base` (the finished whole frame, linear, 0..1) for `g`; `hdr`: the same frame rendered HDR (SDR white
+/// 1), for the styles that take their light from it.
+fn layers(base: &Img, hdr: Option<&Img>, g: &Glow) -> Layers {
     let st = &STYLES[g.style.code() as usize];
     let scale = base.w.max(base.h) as f32 / FIT_EDGE;
     let (a, r, sp) = ((g.amount as f32 / 100.0).clamp(0.0, 1.0), (g.range as f32 / 100.0).clamp(0.0, 1.0), (g.spread as f32 / 100.0).clamp(0.0, 1.0));
@@ -193,13 +211,16 @@ fn layers(base: &Img, g: &Glow) -> Layers {
     let n = base.w * base.h;
     let mut lit = Img::new(base.w, base.h, 3);
     let mut weight = Img::new(base.w, base.h, 1);
+    let from = hdr.filter(|h| st.hdr && h.w == base.w && h.h == base.h && h.ch == 3).unwrap_or(base);
+    let hc = st.hc.max(1e-3);
     for i in 0..n {
-        let px = &base.d[i * 3..i * 3 + 3];
+        let px = &from.d[i * 3..i * 3 + 3];
         let l = srgb_encode(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]);
         let w = sst(th - st.tw, th + st.tw, l);
         weight.d[i] = w;
         for c in 0..3 {
-            lit.d[i * 3 + c] = px[c] * w;
+            let v = px[c].max(0.0);
+            lit.d[i * 3 + c] = v * (hc + 1.0) / (hc + v) * w;
         }
     }
     let x = (sp - 0.5) * 2.0;
@@ -234,7 +255,7 @@ fn layers(base: &Img, g: &Glow) -> Layers {
         }
         o
     });
-    Layers { add, soft, q: st.q }
+    Layers { add, soft, q: st.q, chroma: st.sat2 * a }
 }
 
 impl Layers {
@@ -252,6 +273,13 @@ impl Layers {
             soft.at(x, y, &mut s);
             for c in 0..3 {
                 px[c] = px[c] * (1.0 - s[3]) + s[c] * s[3];
+            }
+        }
+        if self.chroma != 0.0 {
+            let l = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+            let k = 1.0 + self.chroma * sst(0.01, 0.15, l) * (1.0 - sst(0.6, 1.0, l));
+            for v in px.iter_mut() {
+                *v = l + (*v - l) * k;
             }
         }
     }
@@ -306,7 +334,8 @@ fn over_all(passes: &[Pass], u: f32, v: f32, px: &mut [f32; 3]) {
 type Key = (usize, usize, usize, u64);
 
 /// The whole-frame renders and glows made last (a zoomed view asks for the same one for every window).
-static MADE: Mutex<Vec<(Key, u64, Arc<Img>, Option<Arc<Vec<Pass>>>)>> = Mutex::new(Vec::new());
+#[allow(clippy::type_complexity)]
+static MADE: Mutex<Vec<(Key, u64, (Arc<Img>, Option<Arc<Img>>), Option<Arc<Vec<Pass>>>)>> = Mutex::new(Vec::new());
 
 fn hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -315,8 +344,25 @@ fn hash(text: &str) -> u64 {
     h.finish()
 }
 
-/// Lay `s`'s Glow over `rendered` (made for `req` without it). `plain` renders the photo without Glow.
-pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, rendered: &mut Rendered, plain: impl Fn(&RenderRequest) -> Rendered) {
+/// The light of the HDR proxy (`Rendered::deep`, linear, SDR white 1) as an image; `None` without one.
+fn hdr_image(r: &Rendered) -> Option<Img> {
+    let deep = r.deep.as_ref()?;
+    let DeepSamples::F32(d) = &deep.samples else { return None };
+    if deep.width == 0 || deep.height == 0 || d.len() != deep.width * deep.height * 3 {
+        return None;
+    }
+    Some(Img { w: deep.width, h: deep.height, ch: 3, d: d.iter().map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }).collect() })
+}
+
+/// Lay `s`'s Glow over `rendered` (made for `req` without it). `plain` renders the photo, by the settings given,
+/// without Glow.
+pub fn apply(
+    src: &Arc<Rgb32f>,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    rendered: &mut Rendered,
+    plain: impl Fn(&DevelopSettings, &RenderRequest) -> Rendered,
+) {
     let (glow, in_masks) = (active(s), active_in_masks(s));
     if glow.is_none() && in_masks.is_empty() {
         return;
@@ -337,37 +383,50 @@ pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, render
     let mut without = s.clone();
     without.glow = Glow::default();
     without.mask_glow.clear();
+    // Bloom and Halation light from the HDR render of the frame
+    let hdr = glow.iter().chain(in_masks.iter().map(|(_, g)| g)).any(wants_hdr);
     let key: Key = (
         Arc::as_ptr(src) as usize,
         pw,
         ph,
-        hash(&format!("{}|{}|{:?}|{:?}", serde_json::to_string(&without).unwrap_or_default(), req.apply_crop, req.space, src.data.len())),
+        hash(&format!("{}|{}|{:?}|{:?}|{hdr}", serde_json::to_string(&without).unwrap_or_default(), req.apply_crop, req.space, src.data.len())),
     );
     let glow_key = hash(&format!("{}|{}", serde_json::to_string(&glow).unwrap_or_default(), serde_json::to_string(&in_masks).unwrap_or_default()));
     let held = MADE.lock().ok().and_then(|m| m.iter().find(|e| e.0 == key).map(|e| (e.1, e.2.clone(), e.3.clone())));
-    let (base, made) = match held {
-        Some((gk, base, made)) => (base, made.filter(|_| gk == glow_key)),
+    let (base, light, made) = match held {
+        Some((gk, (base, light), made)) => (base, light, made.filter(|_| gk == glow_key)),
         None => {
-            let small = plain(&RenderRequest { apply_crop: req.apply_crop, space: req.space, quality: req.quality, ..RenderRequest::fit(pw, ph) });
+            let small_req = RenderRequest { apply_crop: req.apply_crop, space: req.space, quality: req.quality, ..RenderRequest::fit(pw, ph) };
+            let small = plain(&without, &small_req);
             let mut img = Img::new(small.image.width, small.image.height, 3);
             for (o, px) in img.d.chunks_exact_mut(3).zip(&small.image.data) {
                 for c in 0..3 {
                     o[c] = srgb_decode(f32::from(px[c]) / 255.0);
                 }
             }
-            (Arc::new(img), None)
+            let light = hdr
+                .then(|| {
+                    let mut lit = without.clone();
+                    lit.hdr.enabled = true;
+                    lit.hdr.max_ev = lightcraft_develop::Hdr::MAX_EV_LIMIT;
+                    hdr_image(&plain(&lit, &RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..small_req }))
+                })
+                .flatten()
+                .filter(|h| h.w == img.w && h.h == img.h)
+                .map(Arc::new);
+            (Arc::new(img), light, None)
         }
     };
     if base.w == 0 || base.h == 0 {
         return;
     }
     let made = made.unwrap_or_else(|| {
-        let mut passes: Vec<Pass> = glow.iter().map(|g| Pass { layers: layers(&base, g), alpha: None }).collect();
+        let mut passes: Vec<Pass> = glow.iter().map(|g| Pass { layers: layers(&base, light.as_deref(), g), alpha: None }).collect();
         for (id, g) in &in_masks {
             // the mask's selection over the whole frame, as the renderer evaluates it
             let Ok(id16) = u16::try_from(*id) else { continue };
             let overlay = lightcraft_pipeline::Overlay::Mask { id: id16, view: lightcraft_pipeline::MaskView::WhiteOnBlack, color: [255; 3], opacity: 100 };
-            let shown = plain(&RenderRequest { apply_crop: req.apply_crop, space: req.space, quality: req.quality, overlay, ..RenderRequest::fit(pw, ph) });
+            let shown = plain(&without, &RenderRequest { apply_crop: req.apply_crop, space: req.space, quality: req.quality, overlay, ..RenderRequest::fit(pw, ph) });
             if shown.image.width == 0 || shown.image.height == 0 {
                 continue;
             }
@@ -375,13 +434,13 @@ pub fn apply(src: &Arc<Rgb32f>, s: &DevelopSettings, req: &RenderRequest, render
             for (o, px) in alpha.d.iter_mut().zip(&shown.image.data) {
                 *o = f32::from(px[1]) / 255.0;
             }
-            passes.push(Pass { layers: layers(&base, g), alpha: Some(alpha) });
+            passes.push(Pass { layers: layers(&base, light.as_deref(), g), alpha: Some(alpha) });
         }
         Arc::new(passes)
     });
     if let Ok(mut m) = MADE.lock() {
         m.retain(|e| e.0 != key);
-        m.push((key, glow_key, base, Some(made.clone())));
+        m.push((key, glow_key, (base, light), Some(made.clone())));
         if m.len() > 4 {
             m.remove(0);
         }
@@ -457,7 +516,7 @@ mod tests {
     }
 
     fn lit(img: &Img, g: &Glow, x: usize, y: usize) -> [f32; 3] {
-        let l = layers(img, g);
+        let l = layers(img, None, g);
         let mut px = [img.d[(y * img.w + x) * 3], img.d[(y * img.w + x) * 3 + 1], img.d[(y * img.w + x) * 3 + 2]];
         l.over((x as f32 + 0.5) / img.w as f32, (y as f32 + 0.5) / img.h as f32, &mut px);
         px
@@ -467,7 +526,9 @@ mod tests {
     fn every_style_spreads_light_from_the_bright_part_and_more_with_amount() {
         let img = scene();
         for style in GlowStyle::ALL {
-            let at = |amount: f64| lit(&img, &Glow { amount, style, spread: 100.0, range: 80.0, ..Glow::default() }, 54, 32)[1];
+            // (Diffusion's glow is a fine one, close around the light)
+            let x = if style == GlowStyle::Diffusion { 52 } else { 54 };
+            let at = |amount: f64| lit(&img, &Glow { amount, style, spread: 100.0, range: 80.0, ..Glow::default() }, x, 32)[1];
             let (low, high) = (at(30.0), at(100.0));
             assert!(low > 0.02, "{style:?}: light reaches beside the lamp ({low})");
             assert!(high > low, "{style:?}: more at a higher amount ({low} -> {high})");
@@ -487,7 +548,7 @@ mod tests {
                 alpha.d[y * img.w + x] = 1.0;
             }
         }
-        let passes = [Pass { layers: layers(&img, &g), alpha: Some(alpha) }];
+        let passes = [Pass { layers: layers(&img, None, &g), alpha: Some(alpha) }];
         let at = |x: usize| {
             let mut px = [0.02f32; 3];
             over_all(&passes, (x as f32 + 0.5) / img.w as f32, 0.5, &mut px);
@@ -506,6 +567,38 @@ mod tests {
         assert!(along > across * 1.5, "the trail lies along the width at direction 0: {along} vs {across}");
         let turned = Glow { direction: 90.0, ..g };
         assert!(lit(&img, &turned, 48, 50)[1] > lit(&img, &turned, 66, 32)[1], "and along the height at 90");
+    }
+
+    /// Bloom and Halation take their light from the HDR proxy: a red lamp the finished photo clips to white still
+    /// glows red, and brighter than its clipped pixels alone would make it.
+    #[test]
+    fn bloom_keeps_the_colour_of_a_light_clipped_to_white() {
+        let img = scene();
+        let mut hdr = img.clone();
+        for y in 28..36 {
+            for x in 44..52 {
+                hdr.d[(y * 96 + x) * 3..(y * 96 + x) * 3 + 3].copy_from_slice(&[12.0, 2.0, 1.0]);
+            }
+        }
+        for style in [GlowStyle::Bloom, GlowStyle::Halation] {
+            let g = Glow { amount: 60.0, style, spread: 75.0, range: 20.0, ..Glow::default() };
+            let at = |h: Option<&Img>| {
+                let l = layers(&img, h, &g);
+                let mut px = [0.02f32; 3];
+                l.over(52.5 / 96.0, 32.5 / 64.0, &mut px);
+                px
+            };
+            let (flat, lit) = (at(None), at(Some(&hdr)));
+            assert!(lit[0] > flat[0], "{style:?}: more light from the HDR lamp: {lit:?} vs {flat:?}");
+            assert!(lit[0] > lit[1] * 1.3 && lit[0] > lit[2] * 1.3, "{style:?}: red: {lit:?}");
+        }
+        // Diffusion keeps to the finished photo
+        let g = Glow { amount: 60.0, style: GlowStyle::Diffusion, ..Glow::default() };
+        let mut a = [0.02f32; 3];
+        let mut b = a;
+        layers(&img, None, &g).over(0.55, 0.5, &mut a);
+        layers(&img, Some(&hdr), &g).over(0.55, 0.5, &mut b);
+        assert_eq!(a, b);
     }
 
     #[test]

@@ -185,6 +185,11 @@ pub struct AppSettings {
     pub classic_layout: bool,
     /// LightCraft Classic's Import ▸ File Handling: Build Previews and Build Smart Previews.
     pub classic_import: crate::classic::import::ImportPrefs,
+    /// LightCraft Classic's Crop & Straighten panel: Tool Overlay, the Aspect Ratios guide, the level's hint.
+    pub classic_crop: crate::classic::shell::CropPrefs,
+    /// LightCraft Classic's Import ▸ Cameras and Cards: what a card put in does (a notice in the identity plate by
+    /// default), and whether removable drives without `DCIM` count.
+    pub classic_cards: crate::classic::cards::CardPrefs,
     /// Auto (follow the system), Dark or Light.
     pub appearance_mode: AppearanceMode,
     /// The theme of the dark appearance.
@@ -270,6 +275,8 @@ impl Default for AppSettings {
             keymap: Default::default(),
             classic_layout: false,
             classic_import: Default::default(),
+            classic_crop: Default::default(),
+            classic_cards: Default::default(),
             appearance_mode: AppearanceMode::Dark,
             dark_theme: DarkTheme::Charcoal,
             light_theme: LightTheme::Silver,

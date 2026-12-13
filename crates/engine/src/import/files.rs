@@ -25,7 +25,7 @@ pub fn is_supported(path: &Path) -> bool {
 }
 
 /// An XMP sidecar (`.xmp`, any letter case): read with its photo on import, never a photo itself.
-fn is_xmp_sidecar(path: &Path) -> bool {
+pub(super) fn is_xmp_sidecar(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
 }
 

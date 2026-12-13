@@ -161,6 +161,10 @@ pub struct LightcraftApp {
     pub services: Services,
     /// LightCraft Classic's key state (`classic::keys`): the crop at tool entry, the chosen Basic setting.
     pub(crate) classic_keys: classic::keys::Keys,
+    /// LightCraft Classic: cards and cameras put in, said in the identity plate.
+    pub(crate) classic_cards: classic::cards::Cards,
+    /// LightCraft Classic: the library's automatic backups and the Back Up Library sheet at quit.
+    pub(crate) classic_backup: classic::backup::Backup,
     pub renderer: render::Renderer,
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.

@@ -45,6 +45,10 @@ impl CanvasMap {
     pub(crate) fn photo_point(&self, p: Pos2) -> Point {
         self.for_mask(true).norm(p)
     }
+    /// The photo's rectangle on screen.
+    pub(crate) fn rect(&self) -> Rect {
+        self.rect
+    }
     pub fn norm(&self, p: Pos2) -> Point {
         let n = self.to_norm.apply(Point::new(((p.x - self.rect.left()) * self.k) as f64, ((p.y - self.rect.top()) * self.k) as f64));
         match self.warp.as_deref().filter(|_| self.on_photo) {

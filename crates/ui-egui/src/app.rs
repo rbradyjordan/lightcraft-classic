@@ -78,6 +78,8 @@ impl LightcraftApp {
             ui: UiState::default(),
             services,
             classic_keys: Default::default(),
+            classic_cards: Default::default(),
+            classic_backup: Default::default(),
             renderer: render::Renderer::default(),
             perf: Perf::default(),
             caches: Caches::default(),

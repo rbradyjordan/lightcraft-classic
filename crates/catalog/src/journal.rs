@@ -463,12 +463,26 @@ fn write_snapshot(store: &mut dyn Store, seq: u64, catalog: &Catalog) -> std::io
 /// already made, so a snapshot in flight holds one catalog, not two ([`Catalog::clone`] copies
 /// the photo pointers and the small tables, and the derived indexes start empty — real work on a
 /// large library).
-fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) -> std::io::Result<SnapshotTiming> {
+fn write_snapshot_owned(store: &mut dyn Store, seq: u64, snapshot: Catalog) -> std::io::Result<SnapshotTiming> {
     let t0 = web_time::Instant::now();
     let mut serialize_ms = 0.0;
+    // (the closure is `FnMut`; the catalog is handed over once)
+    let mut snapshot = Some(snapshot);
     let bytes = store.write_atomic_with(SNAPSHOT, &mut |w| {
-        use std::io::Write;
         let t = web_time::Instant::now();
+        let snapshot = snapshot.take().ok_or_else(|| std::io::Error::other("snapshot written twice"))?;
+        write_snapshot_to(w, seq, snapshot)?;
+        serialize_ms = ms_since(t);
+        Ok(())
+    })?;
+    Ok(SnapshotTiming { serialize_ms, write_sync_ms: (ms_since(t0) - serialize_ms).max(0.0), bytes, ..Default::default() })
+}
+
+/// The bytes of `catalog.snap` for the state after op `seq`, streamed into `w` (the same bytes the journal's own
+/// snapshot writes): for a copy of the catalog made elsewhere, such as a backup's zip entry.
+pub fn write_snapshot_to(w: &mut dyn std::io::Write, seq: u64, mut snapshot: Catalog) -> std::io::Result<()> {
+    {
+        use std::io::Write;
         // serde_json emits many tiny writes: buffer them in a concrete writer (inlined), so only
         // 1 MiB chunks go through the store's `dyn Write`
         let mut b = std::io::BufWriter::with_capacity(1 << 20, w);
@@ -504,10 +518,8 @@ fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) 
         }
         b.write_all(b"}\n")?;
         b.flush()?;
-        serialize_ms = ms_since(t);
-        Ok(())
-    })?;
-    Ok(SnapshotTiming { serialize_ms, write_sync_ms: (ms_since(t0) - serialize_ms).max(0.0), bytes, ..Default::default() })
+    }
+    Ok(())
 }
 
 /// The highest `seq` a snapshot may hold; beyond it the counter is treated as corrupt, far from overflow.

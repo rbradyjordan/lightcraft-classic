@@ -1,6 +1,10 @@
 mod activity;
 mod aidefringe;
 mod album_picker;
+mod classic_crop;
+mod classic_import;
+mod classic_setup;
+mod classic_film;
 mod classic_shell;
 mod classic_wheel;
 mod album_remove;

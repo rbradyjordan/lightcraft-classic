@@ -174,7 +174,7 @@ pub fn summarize(samples: &Samples, today: &str) -> Value {
         cam.0 += 1;
         for (k, x) in &leaves {
             // the crop's own numbers and identifiers are not a style
-            if k.starts_with("crop.") || k.starts_with("lens_blur.depth") || k.ends_with(".id") || k.ends_with("version") {
+            if k.starts_with("crop.") || k.starts_with("lens_blur.depth") || k.starts_with("lens_blur.subject_range") || k.ends_with(".id") || k.ends_with("version") {
                 continue;
             }
             all.entry(k.clone()).or_default().push(*x);

@@ -23,6 +23,7 @@ use crate::render::Slot;
 use crate::theme::Tokens;
 
 mod body;
+pub(crate) mod classic;
 mod controls;
 mod scan;
 #[cfg(test)]
@@ -114,6 +115,9 @@ pub struct ImportDialog {
     /// decisions and album ids belong to that catalog, so the review is not shown or confirmed in another.
     #[serde(skip)]
     pub library: Option<u64>,
+    /// LightCraft Classic's import window: its view, sort and the Lightroom choices the fields above are made from
+    /// ([`classic::sync`]).
+    pub classic: classic::ClassicChoices,
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
@@ -225,6 +229,31 @@ impl ImportDialog {
                 *c = on && importable;
             }
         }
+    }
+    /// The first number a rename's sequence takes (`renameStart`): File Renaming ▸ Start Number, else 1.
+    pub fn rename_start(&self) -> usize {
+        self.classic.rename_start.max(1)
+    }
+    /// [`ImportDialog::click`] in a grid shown in `order` (the candidates' indexes as the grid shows them, sorted or
+    /// filtered): Shift extends the range along the grid, not along the scan's order.
+    pub fn click_in(&mut self, order: &[usize], i: usize, shift: bool) {
+        let anchor = self.last_clicked.and_then(|a| order.iter().position(|k| *k == a));
+        let at = order.iter().position(|k| *k == i);
+        let (Some(anchor), Some(at), true) = (anchor, at, shift) else {
+            return self.click(i, false);
+        };
+        if !self.importable(i) {
+            return;
+        }
+        let Some(on) = self.checked.get(i).map(|c| !c) else { return };
+        for k in order[anchor.min(at)..=anchor.max(at)].iter().copied() {
+            if self.importable(k)
+                && let Some(c) = self.checked.get_mut(k)
+            {
+                *c = on;
+            }
+        }
+        self.last_clicked = Some(i);
     }
     /// Candidate `i` is a file whose photo is in Recently Deleted.
     pub fn is_trashed(&self, i: usize) -> bool {
@@ -546,6 +575,22 @@ mod tests {
         // backwards from the new anchor (4) re-checks 2..=4
         d.click(2, true);
         assert_eq!(d.checked, [true, false, true, false, true, true]);
+    }
+
+    /// In the Classic window's sorted grid a Shift-click checks the run the grid shows, not the scan's.
+    #[test]
+    fn shift_click_in_a_sorted_grid_follows_the_grid() {
+        let mut d = dialog();
+        let order = [5, 4, 3, 2, 1, 0];
+        d.click_in(&order, 5, false);
+        assert_eq!(d.checked, [true, true, true, false, true, false]);
+        d.click_in(&order, 2, true);
+        assert_eq!(d.checked, [true, true, false, false, false, false], "5, 4 and 2 unchecked; the duplicate (3) left alone");
+        // a candidate the grid doesn't show (filtered out) as the anchor: one click
+        let shown = [0, 1];
+        d.last_clicked = Some(4);
+        d.click_in(&shown, 1, true);
+        assert_eq!(d.checked, [true, false, false, false, false, false]);
     }
 
     #[test]

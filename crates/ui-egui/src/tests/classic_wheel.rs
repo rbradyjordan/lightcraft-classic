@@ -119,3 +119,37 @@ fn the_wheel_over_classic_develop_rows_scrolls_the_panel_and_never_the_value() {
     }
     assert_eq!(values(&h)["light"], focused["light"], "a focused value field does not take the wheel over the photo");
 }
+
+/// Brady's screen recording (13 Dec 2026): while the Develop panel scrolled, the Classic thumbs slid sideways along
+/// their tracks though no value changed. The glide memory was keyed by where a row was on screen, so a row scrolled
+/// onto the spot another row had just left glided from that row's thumb. Keyed by the row now: a row drawn where
+/// another one was shows its own thumb at once, and a row that only moves never glides.
+#[test]
+fn a_classic_thumb_never_glides_from_another_rows_thumb_at_the_same_place() {
+    use egui::{Id, Rect, pos2, vec2};
+    let ctx = egui::Context::default();
+    let slider = Rect::from_min_size(pos2(100.0, 200.0), vec2(140.0, 19.0));
+    let thumb_at = |x: f32| Rect::from_center_size(pos2(x, slider.center().y), vec2(9.0, 12.0));
+    let row = |thumb_x: f32| crate::classic::RowGeometry { slider, thumb: thumb_at(thumb_x), value: None, typing: false };
+    let pass = |id: Id, thumb_x: f32, at: Option<Rect>| {
+        let mut glided = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let g = match at {
+                Some(moved) => crate::classic::RowGeometry { slider: moved, thumb: thumb_at(thumb_x + moved.left() - slider.left()).translate(vec2(0.0, moved.top() - slider.top())), value: None, typing: false },
+                None => row(thumb_x),
+            };
+            crate::classic::paint_row(ui, g, id, &lightcraft_develop::Track::Plain, true, "0");
+            glided = ui.data(|d| d.get_temp::<f32>(id.with("classic-thumb-glide")));
+        });
+        glided.expect("the row keeps its thumb")
+    };
+    // row A's thumb near the left end, drawn at this spot
+    let a = Id::unique("row-a");
+    assert_eq!(pass(a, 110.0, None), 10.0);
+    // row B scrolls onto the same spot with its thumb near the right end: shown there at once, no glide from A's
+    let b = Id::unique("row-b");
+    assert_eq!(pass(b, 230.0, None), 130.0, "row B must not start from row A's thumb");
+    // row B scrolled 37 pt further up: same place along its track, no glide
+    let moved = slider.translate(vec2(0.0, -37.0));
+    assert_eq!(pass(b, 230.0, Some(moved)), 130.0, "a row that only moves must not glide");
+}

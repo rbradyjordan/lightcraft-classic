@@ -211,9 +211,30 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         heading(ui, t, "Dropped Files");
         check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped files without review");
         heading(ui, t, "Cameras and Cards");
-        let mut on_card = d.show_on_card;
-        if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
-            let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
+        if crate::classic::layout::on(app) {
+            // LightCraft Classic: a notice in the identity plate by default; the import window only when nothing else is
+            // going on
+            row(ui, t, crate::i18n::tr("When a card is put in"), |ui| {
+                use crate::classic::cards::CardAction;
+                let mut a = crate::classic::cards::action(app);
+                if choices(ui, "settingsCardAction", &CardAction::ALL, &mut a) {
+                    app.ui.settings.classic_cards.action = Some(a);
+                }
+            });
+            check(ui, "settings.cardDrives", &mut app.ui.settings.classic_cards.drives, "Also removable drives with photos and no DCIM folder");
+            let n = crate::classic::cards::dismissed(app);
+            ui.horizontal(|ui| {
+                if crate::widgets::text_button(ui, "settingsForgetCards", "Forget Dismissed Cards", false).clicked() {
+                    crate::classic::cards::forget(app);
+                }
+                let note = if n == 1 { crate::i18n::tr("1 card is kept quiet").to_string() } else { crate::i18n::tr_format!("{n} cards are kept quiet", n = n) };
+                ui.label(RichText::new(note).size(11.0).color(t.text_dim));
+            });
+        } else {
+            let mut on_card = d.show_on_card;
+            if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
+                let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
+            }
         }
         heading(ui, t, "Auto Import");
         hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));

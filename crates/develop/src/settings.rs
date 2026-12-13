@@ -1584,6 +1584,59 @@ pub struct LensBlur {
     /// switched on): with one, the blur grows with the distance in depth from what is in focus.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<crate::SegMask>,
+    /// LightCraft Classic: the focal range set by hand (Lightroom Classic's Focus Range slider or its point picker),
+    /// `[near end of the blur, near end of the focus, far end of the focus, far end of the blur]` on Lightroom's depth
+    /// scale, 0 nearest .. 100 farthest (Camera Raw's `crs:FocalRange`); `None`: the subject's range
+    /// ([`LensBlur::subject_range`]) with the ramp [`LensBlur::transition`] gives. Only used with a depth map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_range: Option<[f64; 4]>,
+    /// LightCraft Classic: the depths (same scale) the photo's subject covers, `[near, far]`, found when the depth
+    /// map was made (Camera Raw's `crs:SubjectRange`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_range: Option<[f64; 2]>,
+    /// LightCraft Classic: the shape out-of-focus lights take (Lightroom Classic's Bokeh row). Omitted while a circle.
+    #[serde(skip_serializing_if = "Bokeh::is_circle")]
+    pub bokeh: Bokeh,
+    /// LightCraft Classic: Cat Eye, 0..100: out-of-focus lights toward the frame's edges clipped into a cat's-eye shape,
+    /// as a lens's own body clips them (Camera Raw's `CatEyeAmount`). Omitted while 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cat_eye: f64,
+}
+
+/// LightCraft Classic: the shape of Lens Blur's out-of-focus highlights, as Lightroom Classic's Bokeh row offers them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bokeh {
+    /// A round aperture: an even disc.
+    #[default]
+    Circle,
+    /// Soap bubble: a disc with a bright rim (Camera Raw's Spherical Aberration 80).
+    Bubble,
+    /// A five-bladed aperture: a pentagon.
+    Blade,
+    /// A mirror lens: a ring.
+    Ring,
+    /// An anamorphic lens: an upright oval.
+    Anamorphic,
+}
+
+impl Bokeh {
+    pub const ALL: [Bokeh; 5] = [Bokeh::Circle, Bokeh::Bubble, Bokeh::Blade, Bokeh::Ring, Bokeh::Anamorphic];
+
+    fn is_circle(&self) -> bool {
+        *self == Bokeh::Circle
+    }
+
+    /// The name Lightroom Classic gives it (translated by the UI).
+    pub fn label(self) -> &'static str {
+        match self {
+            Bokeh::Circle => "Circle",
+            Bokeh::Bubble => "Bubble",
+            Bokeh::Blade => "5-Blade",
+            Bokeh::Ring => "Ring",
+            Bokeh::Anamorphic => "Anamorphic",
+        }
+    }
 }
 
 /// A fixed focus shape on the photo: an upright ellipse.
@@ -1692,6 +1745,10 @@ impl Default for LensBlur {
             shape: FocusShape::Auto,
             area: None,
             depth: None,
+            focus_range: None,
+            subject_range: None,
+            bokeh: Bokeh::Circle,
+            cat_eye: 0.0,
         }
     }
 }

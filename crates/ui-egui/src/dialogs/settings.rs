@@ -67,6 +67,9 @@ pub const TABS: &[(&str, &str)] = &[
     ("agents", "AI Agents"),
 ];
 
+/// Tabs only LightCraft Classic has (its sidebar lists them after [`TABS`]): when and where the library backs itself up.
+pub const CLASSIC_TABS: &[(&str, &str)] = &[("catalog", "Catalog")];
+
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
 const CACHE_SIZES: [u32; 8] = [512, 1024, 2048, 4096, 8192, 51_200, 204_800, 0];
 
@@ -86,6 +89,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, &t),
         "agents" => agents_tab(app, ui, &t),
+        "catalog" if crate::classic::layout::on(app) => crate::classic::backup::settings_page(app, ui, &t),
+        "catalog" => hint(ui, &t, crate::i18n::tr("Library backups are set up in the LightCraft Classic layout.")),
         _ => general_tab(app, ui, &t),
     }
 }
@@ -137,7 +142,7 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
 
 /// The categories of [`TABS`] in the Classic sidebar, under their headings.
 const CLASSIC_GROUPS: &[(&str, &[&str])] = &[
-    ("Workspace", &["general", "import", "performance"]),
+    ("Workspace", &["general", "import", "performance", "catalog"]),
     ("Viewing", &["display", "interface", "slideshow", "map"]),
     ("Intelligence", &["faces", "denoise", "aidefringe", "agents"]),
 ];
@@ -163,7 +168,7 @@ fn classic_window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, 
                 egui::Color32::from_gray(0x86),
             );
             y += 22.0;
-            for (id, label) in TABS.iter().filter(|(id, _)| ids.contains(id)) {
+            for (id, label) in TABS.iter().chain(CLASSIC_TABS).filter(|(id, _)| ids.contains(id)) {
                 let r = egui::Rect::from_min_size(egui::pos2(side.left() + 8.0, y), egui::vec2(side.width() - 16.0, 28.0));
                 let resp = ui.interact(r, egui::Id::unique("classic-settings-tab").with(*id), egui::Sense::click());
                 register(ui, &format!("settingsTab-{id}"), r);
@@ -395,7 +400,7 @@ impl Filter {
 impl Section {
     /// The name of the section's tab, in the language shown.
     fn tab_name(&self) -> &'static str {
-        TABS.iter().find(|(id, _)| *id == self.tab).map_or("", |(_, label)| crate::i18n::tr(label))
+        TABS.iter().chain(CLASSIC_TABS).find(|(id, _)| *id == self.tab).map_or("", |(_, label)| crate::i18n::tr(label))
     }
 
     /// Whether the section, with the name of its tab, has every word of `words` (lower case).

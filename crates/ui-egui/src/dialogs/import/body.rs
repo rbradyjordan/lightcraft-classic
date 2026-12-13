@@ -34,7 +34,7 @@ pub(crate) fn thumb_edge(size: f32, pixels_per_point: f32) -> usize {
 }
 
 /// Use the shared control contract for pointer, keyboard, exact-value entry and reset interactions.
-fn thumb_size_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+pub(super) fn thumb_size_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use lightcraft_develop::controls::{ControlSpec, Section, Track};
     const SIZE: ControlSpec = ControlSpec {
         id: "importThumbSize",
@@ -85,6 +85,13 @@ pub(crate) fn note_body_room(ui: &egui::Ui, room: f32) {
     }
     let room = ctx.data(|m| m.get_temp::<f32>(seen)).unwrap_or(room);
     ctx.data_mut(|m| m.insert_temp(egui::Id::unique((BODY_ROOM, measuring)), (top, room)));
+}
+
+/// The height the review's body has left below `ui`'s cursor ([`note_body_room`]); `None` before it was noted.
+pub(super) fn room_below(ui: &egui::Ui) -> Option<f32> {
+    ui.ctx()
+        .data(|m| m.get_temp::<(f32, f32)>(egui::Id::unique((BODY_ROOM, controls::measuring(ui)))))
+        .map(|(top, room)| top + room - ui.cursor().top())
 }
 
 /// Remember where the review dialog's content ends this frame (after its buttons), for
@@ -171,7 +178,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
 
 /// The import review's preset choices: None (""), then the presets under their group headings. Kept until the presets
 /// or the language change, since a library can hold thousands of presets.
-fn preset_entries(app: &LightcraftApp, ui: &egui::Ui) -> std::sync::Arc<Vec<craft::ui::contract::Entry<String>>> {
+pub(super) fn preset_entries(app: &LightcraftApp, ui: &egui::Ui) -> std::sync::Arc<Vec<craft::ui::contract::Entry<String>>> {
     use craft::ui::contract::Entry;
     use std::sync::Arc;
     type Cached = (u64, crate::i18n::Locale, Arc<Vec<Entry<String>>>);
@@ -197,6 +204,10 @@ fn preset_entries(app: &LightcraftApp, ui: &egui::Ui) -> std::sync::Arc<Vec<craf
 }
 
 fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    // LightCraft Classic: Lightroom Classic's import window
+    if crate::classic::layout::on(app) {
+        return super::classic::body(app, ui, d);
+    }
     let t = Tokens::get(ui.ctx());
     let n = d.candidates.len();
     let (dups, in_source, trashed) = dup_counts(d);
@@ -827,10 +838,21 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
 }
 
 /// The first selected photo's folders and name as the import gives them, under `root`.
-fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
+pub(super) fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;
-    let organize = match d.organize_param().ok()? {
-        Some(o) => lightcraft_engine::import::Organize::parse(&o)?,
+    let (folders, name) = destination_parts(app, d, c, &d.organize_param().ok()?)?;
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let mut parts = vec![root];
+    parts.extend(folders);
+    parts.push(name);
+    Some(parts.join(sep))
+}
+
+/// The folders (under the destination) and the name candidate `c` gets from the import, with the `organize` param
+/// `organize` ([`ImportDialog::organize_param`]); `None` with an unusable one.
+pub(super) fn destination_parts(app: &LightcraftApp, d: &ImportDialog, c: &super::ImportCandidate, organize: &Option<String>) -> Option<(Vec<String>, String)> {
+    let organize = match organize {
+        Some(o) => lightcraft_engine::import::Organize::parse(o)?,
         None => Default::default(),
     };
     let mut q = lightcraft_catalog::Photo::new(
@@ -848,12 +870,8 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     if let Some(info) = app.session.import_probes.get(&c.path) {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::rename::expand(d.rename.trim(), &q, 1) };
-    let sep = std::path::MAIN_SEPARATOR_STR;
-    let mut parts = vec![root];
-    parts.extend(organize.folders(&q));
-    parts.push(name);
-    Some(parts.join(sep))
+    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::rename::expand(d.rename.trim(), &q, d.rename_start()) };
+    Some((organize.folders(&q), name))
 }
 
 /// The import source in a few words: a folder's name, a file's name, or "N files and folders".

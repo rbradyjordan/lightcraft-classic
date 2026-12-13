@@ -2,11 +2,13 @@
 // Background, the People parts (face skin, teeth, eyes, lips, eyebrows, hair) and the adaptive presets.
 //
 // usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>
-//   mode: subject | persons | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | depth
+//   mode: subject | people | persons | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | depth
 // depth: the photo's depth map (255 = nearest) from the Core ML model at $LCC_DEPTH_MODEL (Depth Anything V2's
 // .mlpackage; compiled once into a .mlmodelc beside it). It runs on this Mac: nothing is sent anywhere.
 // Reads width*height*3 bytes of sRGB, writes side*side bytes of coverage (255 = selected) over the
 // image stretched to a square. Exit 2: nothing found.
+// people: a report of its own instead (faces, poses, a person instance per face from a crop round it, the whole frame's
+// instances and person segmentation at `side`); see peopleReport() and crates/engine/src/classic_people.rs.
 import Foundation
 import Vision
 import CoreImage
@@ -106,6 +108,176 @@ func faceBoxes(_ people: [CIImage]) throws -> [[UInt8]] {
         out.append([q(box.minX), q(box.minY), q(box.width), q(box.height)])
     }
     return out
+}
+
+/// The joints the engine reads from a body pose, in the order of its table (`classic_people.rs` `JOINTS`).
+let poseJoints: [VNHumanBodyPoseObservation.JointName] = [
+    .nose, .leftEye, .rightEye, .leftEar, .rightEar, .neck, .leftShoulder, .rightShoulder, .leftElbow, .rightElbow,
+    .leftWrist, .rightWrist, .root, .leftHip, .rightHip, .leftKnee, .rightKnee, .leftAnkle, .rightAnkle,
+]
+
+/// Little-endian writing for the `people` report.
+struct Report {
+    var b: [UInt8] = []
+    mutating func u32(_ v: Int) { withUnsafeBytes(of: UInt32(truncatingIfNeeded: max(0, v)).littleEndian) { b += $0 } }
+    mutating func f32(_ v: CGFloat) { withUnsafeBytes(of: Float(v).bitPattern.littleEndian) { b += $0 } }
+}
+
+/// Everything the engine needs to tell the people of the photo apart (`crates/engine/src/classic_people.rs`), in one
+/// run: the faces (with the chin and which way is down from the landmarks), the body poses, Vision's person instances
+/// and person segmentation of the whole frame, and for each face the person instance under it in a crop around them.
+/// (Over the whole frame Vision gives at most four instances and misses people in a big group; a crop around one
+/// face finds them, and a skeleton the whole frame missed. Crops still merge people who touch: the engine splits
+/// those.) `nil`: no faces and no people.
+func peopleReport() throws -> [UInt8]? {
+    let rects = VNDetectFaceRectanglesRequest()
+    try handler.perform([rects])
+    let faces = rects.results ?? []
+    var marks: [VNFaceObservation] = []
+    if !faces.isEmpty {
+        let lm = VNDetectFaceLandmarksRequest()
+        lm.inputFaceObservations = faces
+        if (try? handler.perform([lm])) != nil { marks = lm.results ?? [] }
+    }
+    let pose = VNDetectHumanBodyPoseRequest()
+    let poses: [VNHumanBodyPoseObservation] = (try? handler.perform([pose])) != nil ? (pose.results ?? []) : []
+    let inst = VNGeneratePersonInstanceMaskRequest()
+    try handler.perform([inst])
+    var whole: [(Double, [UInt8])] = []
+    if let o = inst.results?.first {
+        for i in o.allInstances {
+            let m = CIImage(cvPixelBuffer: try o.generateScaledMaskForImage(forInstances: IndexSet(integer: i), from: handler))
+            let small = bytes(m, 64, 64)
+            var (sum, sx) = (0.0, 0.0)
+            for k in 0..<small.count where small[k] >= 128 { sum += 1; sx += Double(k % 64) }
+            // (a speck is not a person)
+            if sum >= 6 { whole.append((sx / sum, bytes(m, side, side))) }
+        }
+    }
+    whole.sort { $0.0 < $1.0 }
+    guard !faces.isEmpty || !whole.isEmpty else { return nil }
+    let segImage: CIImage? = (try? personMask()) ?? nil
+    let segMask = segImage.map { bytes($0, side, side) } ?? [UInt8](repeating: 0, count: side * side)
+
+    let (W, H) = (CGFloat(w), CGFloat(h))
+    // faces in pixels, top-left origin
+    let px = faces.map { f -> CGRect in
+        let r = VNImageRectForNormalizedRect(f.boundingBox, w, h)
+        return CGRect(x: r.minX, y: H - r.maxY, width: r.width, height: r.height)
+    }
+    // crops only for the faces that can be people (the engine drops faces under 0.3 of the widest), the largest 24
+    let widest = px.map(\.width).max() ?? 0
+    let cropped = Set(px.indices.filter { px[$0].width >= widest * 0.3 }.sorted { px[$0].width > px[$1].width }.prefix(24))
+
+    // skeletons as joints in the frame (0..1, top-left origin): the whole frame's, then any a face's crop finds for a
+    // face no skeleton of the whole frame has its head in (in the dark the whole frame now and then finds none)
+    typealias Joint = (Int, CGFloat, CGFloat, CGFloat)
+    func joints(_ o: VNHumanBodyPoseObservation, in box: CGRect) -> [Joint] {
+        let pts = (try? o.recognizedPoints(.all)) ?? [:]
+        return poseJoints.enumerated().compactMap { (i, j) -> Joint? in
+            guard let p = pts[j], p.confidence > 0.1 else { return nil }
+            return (i, (box.minX + p.location.x * box.width) / W, (box.minY + (1 - p.location.y) * box.height) / H, CGFloat(p.confidence))
+        }
+    }
+    var skeletons = poses.map { joints($0, in: CGRect(x: 0, y: 0, width: W, height: H)) }
+    let headIn = { (s: [Joint], p: CGRect) -> Bool in
+        let g = p.insetBy(dx: -p.width * 0.2, dy: -p.height * 0.2)
+        return s.filter { $0.0 <= 2 && $0.3 >= 0.3 && g.contains(CGPoint(x: $0.1 * W, y: $0.2 * H)) }.count >= 2
+    }
+
+    var r = Report()
+    for (k, f) in faces.enumerated() {
+        let p = px[k]
+        r.f32(p.minX / W); r.f32(p.minY / H); r.f32(p.width / W); r.f32(p.height / H)
+        r.f32(CGFloat(f.confidence))
+        // the chin (the middle of the face contour) and which way is down from it (from the ear-to-ear line to the chin)
+        let m = marks.min { a, b in
+            hypot(a.boundingBox.midX - f.boundingBox.midX, a.boundingBox.midY - f.boundingBox.midY)
+                < hypot(b.boundingBox.midX - f.boundingBox.midX, b.boundingBox.midY - f.boundingBox.midY)
+        }
+        var chin: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        if let m, hypot(m.boundingBox.midX - f.boundingBox.midX, m.boundingBox.midY - f.boundingBox.midY) < f.boundingBox.width * 0.3,
+           let c = m.landmarks?.faceContour?.pointsInImage(imageSize: CGSize(width: w, height: h)), c.count >= 5 {
+            let pts = c.map { CGPoint(x: $0.x, y: H - $0.y) }
+            let (a, b, ch) = (pts[0], pts[pts.count - 1], pts[pts.count / 2])
+            let (dx, dy) = (ch.x - (a.x + b.x) / 2, ch.y - (a.y + b.y) / 2)
+            let n = hypot(dx, dy)
+            if n > 1e-3 { chin = (ch.x / W, ch.y / H, dx / n, dy / n) }
+        }
+        r.f32(chin.0); r.f32(chin.1); r.f32(chin.2); r.f32(chin.3)
+        r.f32(CGFloat(f.roll?.doubleValue ?? 0))
+        // the crop: 2.6 face widths each side, from 0.8 face heights above the face to 7.2 below it
+        var crop = CGRect(x: p.midX - p.width * 2.6, y: p.minY - p.height * 0.8, width: p.width * 5.2, height: p.height * 8)
+        crop = crop.intersection(CGRect(x: 0, y: 0, width: W, height: H)).integral
+        var (label, holds) = (0, 0)
+        var mask: (Int, Int, [UInt8]) = (0, 0, [])
+        if cropped.contains(k), crop.width >= 8, crop.height >= 8, let c = cg.cropping(to: crop) {
+            let ch = VNImageRequestHandler(cgImage: c, options: [:])
+            // (the crop, then a tighter one round the head and shoulders)
+            let tight = CGRect(x: p.midX - p.width * 1.6, y: p.minY - p.height * 0.6, width: p.width * 3.2, height: p.height * 4.6)
+                .intersection(CGRect(x: 0, y: 0, width: W, height: H)).integral
+            for (box, img) in [(crop, c), (tight, tight.width >= 8 && tight.height >= 8 ? cg.cropping(to: tight) : nil)] {
+                guard let img, !skeletons.contains(where: { headIn($0, p) }) else { continue }
+                let pr = VNDetectHumanBodyPoseRequest()
+                if (try? VNImageRequestHandler(cgImage: img, options: [:]).perform([pr])) != nil,
+                   let s = (pr.results ?? []).map({ joints($0, in: box) }).first(where: { headIn($0, p) }) {
+                    skeletons.append(s)
+                }
+            }
+            let ir = VNGeneratePersonInstanceMaskRequest()
+            if (try? ch.perform([ir])) != nil, let o = ir.results?.first {
+                let lm = o.instanceMask
+                CVPixelBufferLockBaseAddress(lm, .readOnly)
+                let (mw, mh, rb) = (CVPixelBufferGetWidth(lm), CVPixelBufferGetHeight(lm), CVPixelBufferGetBytesPerRow(lm))
+                let base = CVPixelBufferGetBaseAddress(lm)!.assumingMemoryBound(to: UInt8.self)
+                // the label at a frame pixel (top-left origin), 0 outside the crop
+                let at = { (x: CGFloat, y: CGFloat) -> Int in
+                    let (u, v) = ((x - crop.minX) / crop.width, (y - crop.minY) / crop.height)
+                    guard u >= 0, u < 1, v >= 0, v < 1 else { return 0 }
+                    return Int(base[min(mh - 1, Int(v * CGFloat(mh))) * rb + min(mw - 1, Int(u * CGFloat(mw)))])
+                }
+                label = at(p.midX, p.midY)
+                if label == 0 {
+                    // a face whose centre misses its outline (a turned head, hair over it): the commonest person in
+                    // the lower half of the face and a band under it, when there is enough of them
+                    var count = [Int](repeating: 0, count: 256)
+                    var area = 0
+                    var y = p.midY
+                    while y < p.maxY + p.height * 0.5 {
+                        var x = p.minX
+                        while x < p.maxX { count[at(x, y)] += 1; area += 1; x += max(1, p.width / 24) }
+                        y += max(1, p.height / 24)
+                    }
+                    if let best = (1..<256).max(by: { count[$0] < count[$1] }), count[best] * 100 >= area * 15 { label = best }
+                }
+                if label > 0 { holds = px.filter { at($0.midX, $0.midY) == label }.count }
+                CVPixelBufferUnlockBaseAddress(lm, .readOnly)
+                if label > 0, let m = try? o.generateScaledMaskForImage(forInstances: IndexSet(integer: label), from: ch) {
+                    let s = min(1, 768 / max(crop.width, crop.height))
+                    let (ow, oh) = (max(1, Int((crop.width * s).rounded())), max(1, Int((crop.height * s).rounded())))
+                    mask = (ow, oh, bytes(CIImage(cvPixelBuffer: m), ow, oh))
+                } else {
+                    label = 0
+                }
+            }
+        }
+        r.u32(label); r.u32(holds)
+        r.f32(crop.minX / W); r.f32(crop.minY / H); r.f32(crop.maxX / W); r.f32(crop.maxY / H)
+        r.u32(mask.0); r.u32(mask.1); r.b += mask.2
+    }
+    for s in skeletons {
+        r.u32(s.count)
+        for (i, x, y, c) in s {
+            r.b.append(UInt8(i))
+            r.f32(x); r.f32(y); r.f32(c)
+        }
+    }
+    for (_, m) in whole { r.b += m }
+    r.b += segMask
+    var head = Report()
+    head.b += Array("LCPP".utf8)
+    head.u32(1); head.u32(faces.count); head.u32(skeletons.count); head.u32(whole.count); head.u32(side)
+    return head.b + r.b
 }
 
 /// A grey canvas the size of the photo; landmark coordinates (origin bottom-left) draw upright.
@@ -432,6 +604,11 @@ do {
     switch mode {
     case "depth":
         out = try depthMap()
+    case "people":
+        // the `people` report (a binary layout of its own, not a coverage grid)
+        guard let report = try peopleReport() else { exit(2) }
+        do { try Data(report).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
+        exit(0)
     case "persons":
         // every person, one after the other: `side` x `side` bytes each, then four bytes each for their face
         let people = try personInstances()
@@ -470,7 +647,7 @@ do {
         out = bytes(soft, side, side)
     }
     // LCC_PERSON=n: only person n of the photo (1 = the leftmost): themselves, or that part of them
-    if let n = ProcessInfo.processInfo.environment["LCC_PERSON"].flatMap({ Int($0) }), mode != "persons", mode != "depth", mode != "subject", mode != "text" {
+    if let n = ProcessInfo.processInfo.environment["LCC_PERSON"].flatMap({ Int($0) }), mode != "persons", mode != "people", mode != "depth", mode != "subject", mode != "text" {
         let people = try personInstances()
         guard n >= 1, n <= people.count else { exit(2) }
         let own = bytes(people[n - 1], side, side)

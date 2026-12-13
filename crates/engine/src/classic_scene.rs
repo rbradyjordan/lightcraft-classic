@@ -206,31 +206,123 @@ fn scene_work(job: crate::media::RenderJob, kinds: &[SceneKind]) -> Result<Vec<O
 impl Session {
     /// The depth map of photo `id` (nearest = 1), stored like a selection: a `side × side` grid over the whole photo.
     pub fn depth_map(&mut self, id: PhotoId) -> Result<SegMask, String> {
+        self.depth_job(id)?().map(|f| f.depth)
+    }
+
+    /// The work of making photo `id`'s depth map and finding its subject's range in it ([`DepthFound`]), to run on
+    /// any thread.
+    pub(crate) fn depth_job(&mut self, id: PhotoId) -> Result<impl FnOnce() -> Result<DepthFound, String> + Send + 'static, String> {
         let model = depth_model().filter(|_| depth_installed()).ok_or("the depth model isn't installed (Help ▸ Setup Assistant…)")?;
-        let (_, d) = self.segment_key(id).ok_or("no such photo")?;
+        let helper = crate::classic_vision::helper().ok_or("the Vision helper isn't installed")?;
+        let (_, mut d) = self.segment_key(id).ok_or("no such photo")?;
+        // the depth of the photo itself: not of its blur or its glow
+        d.lens_blur = Default::default();
+        d.glow = Default::default();
+        d.mask_glow.clear();
         let job = self.preview_job(id, 1008, 1008, false, &d).ok_or("no such photo")?;
-        let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for its depth map: {e}"))?.image;
-        let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        let cov = crate::classic_vision::run_depth(&model, &rgb, img.width, img.height, id)?;
-        // the helper's grid, averaged down to the stored one
-        let from = crate::classic_vision::HELPER_SIDE;
-        let mut depth = vec![0f32; DEPTH_SIDE * DEPTH_SIDE];
-        for y in 0..DEPTH_SIDE {
-            let (y0, y1) = (y * from / DEPTH_SIDE, ((y + 1) * from / DEPTH_SIDE).max(y * from / DEPTH_SIDE + 1));
-            for x in 0..DEPTH_SIDE {
-                let (x0, x1) = (x * from / DEPTH_SIDE, ((x + 1) * from / DEPTH_SIDE).max(x * from / DEPTH_SIDE + 1));
-                let mut sum = 0u32;
-                for yy in y0..y1 {
-                    for xx in x0..x1 {
-                        sum += u32::from(cov[yy * from + xx]);
+        Ok(move || {
+            let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for its depth map: {e}"))?.image;
+            let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let cov = crate::classic_vision::run_depth(&model, &rgb, img.width, img.height, id)?;
+            // the helper's grid, averaged down to the stored one
+            let from = crate::classic_vision::HELPER_SIDE;
+            let mut depth = vec![0f32; DEPTH_SIDE * DEPTH_SIDE];
+            for y in 0..DEPTH_SIDE {
+                let (y0, y1) = (y * from / DEPTH_SIDE, ((y + 1) * from / DEPTH_SIDE).max(y * from / DEPTH_SIDE + 1));
+                for x in 0..DEPTH_SIDE {
+                    let (x0, x1) = (x * from / DEPTH_SIDE, ((x + 1) * from / DEPTH_SIDE).max(x * from / DEPTH_SIDE + 1));
+                    let mut sum = 0u32;
+                    for yy in y0..y1 {
+                        for xx in x0..x1 {
+                            sum += u32::from(cov[yy * from + xx]);
+                        }
                     }
+                    depth[y * DEPTH_SIDE + x] = sum as f32 / ((y1 - y0) * (x1 - x0)) as f32 / 255.0;
                 }
-                depth[y * DEPTH_SIDE + x] = sum as f32 / ((y1 - y0) * (x1 - x0)) as f32 / 255.0;
+            }
+            let mask = SegMask::from_depth(DEPTH_SIDE, &depth);
+            // the subject, from the same picture: Lightroom's Subject Range is the depth range it spans. Stored in
+            // the map's own (8-bit) values, as renders read them
+            let stored = mask.depth().unwrap_or(depth);
+            let subject_range = match crate::classic_vision::helper_coverage(&helper, "subject", &rgb, img.width, img.height, id) {
+                Ok(Some(c)) => subject_range_in(&stored, &c),
+                Ok(None) => None,
+                Err(e) => {
+                    crate::classic_vision::note_failure(&e);
+                    None
+                }
+            }
+            // no subject Vision can name: the saliency estimate's, as renders would find it
+            .or_else(|| {
+                let decode: Vec<f32> = (0..256).map(|i| lightcraft_color::transfer::srgb_to_linear(i as f32 / 255.0)).collect();
+                let lin = lightcraft_raster::Rgb32f::from_fn(img.width, img.height, |x, y| {
+                    let p = img.data[y * img.width + x];
+                    [decode[p[0] as usize], decode[p[1] as usize], decode[p[2] as usize]]
+                });
+                lightcraft_pipeline::lens_blur::estimated_subject_range(&lin, &stored, DEPTH_SIDE)
+            });
+            Ok(DepthFound { depth: mask, subject_range })
+        })
+    }
+}
+
+/// A photo's depth map and its subject's range in it ([`lightcraft_develop::LensBlur::subject_range`]).
+pub struct DepthFound {
+    pub depth: SegMask,
+    pub subject_range: Option<[f64; 2]>,
+}
+
+/// The subject's range on the depth map's scale ([`lightcraft_pipeline::lens_blur::DepthScale`]): `depth` is
+/// `DEPTH_SIDE` square, `cov` the subject's coverage (0..1) on a square grid of its own, both over the whole photo.
+fn subject_range_in(depth: &[f32], cov: &[f32]) -> Option<[f64; 2]> {
+    let side = (cov.len() as f64).sqrt() as usize;
+    if side == 0 || side * side != cov.len() || depth.len() != DEPTH_SIDE * DEPTH_SIDE {
+        return None;
+    }
+    let scale = lightcraft_pipeline::lens_blur::DepthScale::of(depth);
+    let mut us = Vec::new();
+    for y in 0..DEPTH_SIDE {
+        let cy = (y * side + side / 2) / DEPTH_SIDE;
+        for x in 0..DEPTH_SIDE {
+            let cx = (x * side + side / 2) / DEPTH_SIDE;
+            if cov[cy.min(side - 1) * side + cx.min(side - 1)] >= 0.5 {
+                us.push(scale.u(depth[y * DEPTH_SIDE + x]));
             }
         }
-        Ok(SegMask::from_depth(DEPTH_SIDE, &depth))
     }
+    // a speck is not a subject
+    if us.len() * 500 < depth.len() {
+        return None;
+    }
+    lightcraft_pipeline::lens_blur::subject_range_of(us)
 }
 
 /// Grid a depth map is stored on.
 pub const DEPTH_SIDE: usize = 384;
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    /// The subject's range is read off the depth map under Vision's coverage, on the map's rank scale: a near subject
+    /// in a far scene is the nearest share of the photo, its near end snapped to 0.
+    #[test]
+    fn the_subject_range_is_the_depth_under_its_coverage() {
+        let side = 64;
+        // the left quarter near (0.8 .. 0.95 down it), the rest far (0.2 .. 0.4 across)
+        let depth: Vec<f32> = (0..DEPTH_SIDE * DEPTH_SIDE)
+            .map(|i| {
+                let (x, y) = (i % DEPTH_SIDE, i / DEPTH_SIDE);
+                if x < DEPTH_SIDE / 4 { 0.8 + 0.15 * y as f32 / DEPTH_SIDE as f32 } else { 0.2 + 0.2 * x as f32 / DEPTH_SIDE as f32 }
+            })
+            .collect();
+        let cov: Vec<f32> = (0..side * side).map(|i| if i % side < side / 4 { 1.0 } else { 0.0 }).collect();
+        let [lo, hi] = subject_range_in(&depth, &cov).unwrap();
+        assert_eq!(lo, 0.0);
+        assert!((10.0..=30.0).contains(&hi), "{hi}");
+        // nothing covered, or a mismatched grid: no range
+        assert_eq!(subject_range_in(&depth, &vec![0.0; side * side]), None);
+        assert_eq!(subject_range_in(&depth, &[1.0; 7]), None);
+        assert_eq!(subject_range_in(&depth[1..], &cov), None);
+    }
+}

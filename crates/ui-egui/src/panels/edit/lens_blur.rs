@@ -279,7 +279,7 @@ fn paint_focus_shape(p: &egui::Painter, r: Rect, shape: lightcraft_develop::Focu
 /// Lens Blur Brush Refinement: the Focus and Blur brushes (painted on the photo, see
 /// `detail::lens_blur_brush_overlay`), their Amount, the shared brush's Size, Feather, Flow and
 /// Auto Mask, and Reset.
-fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_develop::LensBlur) {
+pub(crate) fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_develop::LensBlur) {
     let on = b.enabled;
     sub_title(ui, crate::i18n::tr("Brush Refinement"));
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 4 }).show(ui, |ui| {

@@ -55,6 +55,8 @@ pub struct ImportTask {
     run: Option<ImportRun>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
     guard: Option<lightcraft_engine::activity::TaskGuard>,
+    /// LightCraft Classic, Eject after import: the card's volume, ejected once the import ends whole.
+    pub(super) eject: Option<String>,
 }
 
 impl ImportTask {
@@ -255,7 +257,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         }
         if !d.rename.trim().is_empty() {
             params["rename"] = json!(d.rename.trim());
-            params["renameStart"] = json!(1);
+            params["renameStart"] = json!(d.rename_start());
         }
         if d.dng && !d.move_files {
             params["dng"] = json!(true);
@@ -277,6 +279,8 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();
+    // LightCraft Classic: the window's choices are kept for the next one, and a card may be ejected after
+    task.eject = super::classic::started(app, d);
     app.import = Some(task);
     app.renderer.forget_imports();
     Ok(json!({"importing": total}))
@@ -488,6 +492,9 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         return;
     }
     crate::classic::import::after(app, &task.ids);
+    if let Some(root) = task.eject.as_deref().filter(|_| !task.cancelled && task.failed == 0) {
+        crate::classic::import::eject(root);
+    }
     // LightCraft Classic: as Lightroom does, show the import on its own (Previous Import) in the grid
     if crate::classic::layout::on(app) && task.first.is_some() && !task.moved_on && task.imported > 0 {
         let _ = app.run("library.source", json!({"kind": "recentlyAdded"}));

@@ -341,6 +341,22 @@ fn streamed_snapshot_keeps_the_on_disk_format() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `write_snapshot_to` (a backup's copy) writes exactly the bytes the journal's own snapshot writes, and they open
+/// again to the same catalog at the same seq.
+#[test]
+fn snapshot_to_a_writer_is_the_journals_snapshot() {
+    let (m, _, _) = sample_catalog_with_log();
+    let (mut j, c, _) = open(&m);
+    j.snapshot(&c).unwrap();
+    let mut out = Vec::new();
+    crate::journal::write_snapshot_to(&mut out, j.seq(), c.clone()).unwrap();
+    assert_eq!(out, m.get(SNAPSHOT).unwrap());
+    let copy = MemStore::new();
+    copy.set(SNAPSHOT, out);
+    let (j2, c2, _) = open(&copy);
+    assert_eq!((j2.seq(), c2.to_snapshot()), (j.seq(), c.to_snapshot()));
+}
+
 /// A snapshot that fails while streaming (serialisation or I/O error) leaves the old file in
 /// place and removes its temp file.
 #[test]

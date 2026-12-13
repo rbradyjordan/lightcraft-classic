@@ -243,7 +243,13 @@ impl LightcraftApp {
         }
         // Settings → Import: open the import review when a camera or card is connected
         #[cfg(not(target_arch = "wasm32"))]
-        if self.session.import_defaults.show_on_card {
+        if classic::layout::on(self) {
+            // LightCraft Classic: a card put in is said in the identity plate (Settings ▸ Import ▸ Cameras and Cards),
+            // and the library backs itself up when it's idle (Settings ▸ Catalog)
+            self.ui.known_cards = None;
+            classic::cards::tick(self, ctx);
+            classic::backup::tick(self, ctx);
+        } else if self.session.import_defaults.show_on_card {
             if let Some(now) = lightcraft_engine::devices::devices_scanned() {
                 import::cards_seen(self, now);
             }
@@ -576,6 +582,7 @@ impl LightcraftApp {
         }
         classic::copy::show(self, &ctx);
         classic::about::show(self, &ctx);
+        classic::backup::show(self, &ctx);
         classic::shell::wb_cursor(self, &ctx);
         classic::setup::show(self, &ctx);
         self.lights_out(&ctx);

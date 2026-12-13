@@ -19,7 +19,9 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// 3: Highlights / Shadows follow the frame's brightness; Adobe Color base tone and colour (Dec 2026).
 /// 4: Look profiles apply the settings inside their files; Glow.
 /// 10: Calibration primaries ahead of the camera profile's tables, as Camera Raw applies them (measured Dec 2026).
-const CLASSIC_RENDER: u64 = 10;
+/// 11: Fujifilm and Sony raws on Camera Raw's base; a file's own vignetting correction applied in full.
+/// 12: Bloom and Halation lit from an HDR render, Glow refitted; Lens Blur by depth rank, bokeh shapes, Cat Eye.
+const CLASSIC_RENDER: u64 = 12;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -257,8 +259,11 @@ impl DecodedSource {
             None => SourceInfo { camera_tone: self.camera_tone.or(header.camera_tone), ..header },
         };
         // LightCraft Classic: a raw developed as Camera Raw develops it takes Camera Raw's weaker vignetting correction
+        // where the correction comes from the lens database (Camera Raw's own lens profiles correct less); the file's
+        // own correction (Fujifilm's) is applied in full, as Camera Raw applies it
         if info.proraw.as_ref().is_some_and(|t| t.look_curve().is_some())
-            && let Some(v) = info.lens.as_mut().and_then(|l| l.vignette.as_mut())
+            && let Some(lens) = info.lens.as_mut().filter(|l| l.source == lightcraft_develop::LensSource::Database)
+            && let Some(v) = lens.vignette.as_mut()
         {
             crate::files::camera_raw_vignette(v, 1.0);
         }

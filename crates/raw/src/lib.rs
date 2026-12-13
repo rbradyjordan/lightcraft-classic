@@ -46,6 +46,7 @@ pub mod opcodes;
 pub mod profile;
 mod saturation;
 pub mod semantic;
+pub mod sony_white;
 pub use craft_raw::sparse;
 pub mod spectral;
 mod wb_estimate;

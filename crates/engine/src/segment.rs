@@ -182,6 +182,8 @@ pub struct Segmenter {
     /// LightCraft Classic: Vision and scene-model selections being found on their own threads (background mode),
     /// applied in [`Session::segment_poll`].
     pub(crate) vision: Vec<VisionLater>,
+    /// LightCraft Classic: a Lens Blur depth map being made on its own thread (background mode), for this photo.
+    pub(crate) depth: Option<(PhotoId, std::sync::mpsc::Receiver<Result<crate::classic_scene::DepthFound, String>>)>,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -203,6 +205,7 @@ impl Default for Segmenter {
             pending: None,
             messages: Vec::new(),
             vision: Vec::new(),
+            depth: None,
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -231,7 +234,8 @@ impl Segmenter {
 
     /// Whether a Classic Vision or scene selection is being found on its own thread.
     pub fn vision_busy(&self) -> bool {
-        !self.vision.is_empty()
+        // (LightCraft Classic: a People picker finding its people counts too)
+        !self.vision.is_empty() || self.depth.is_some() || crate::classic_vision::people_busy()
     }
 
     /// Where SAM 3 runs: the user's choice.
@@ -851,6 +855,9 @@ impl Session {
 
     /// Apply the Classic selections found since the last poll ([`Session::vision_later`]).
     fn vision_poll(&mut self, polled: &mut Polled) {
+        if self.depth_poll() {
+            polled.changed = true;
+        }
         if self.segmenter.vision.is_empty() {
             return;
         }

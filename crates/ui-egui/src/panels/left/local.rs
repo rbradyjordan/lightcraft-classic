@@ -401,7 +401,7 @@ fn unlisted_ancestors(path: &str) -> Vec<String> {
 
 /// The subfolders of `path` (not hidden ones), sorted; listed on a worker thread at most every
 /// 2 s per folder (empty until the first listing).
-pub(super) fn subfolders(ui: &egui::Ui, path: &str) -> std::sync::Arc<Vec<(String, String)>> {
+pub(crate) fn subfolders(ui: &egui::Ui, path: &str) -> std::sync::Arc<Vec<(String, String)>> {
     fs_cached(ui, "subfolders", path, 2.0, list_subfolders).unwrap_or_default()
 }
 

@@ -211,6 +211,17 @@ fn vignetting_interpolates_in_aperture_and_focal() {
 }
 
 #[test]
+fn the_most_closed_calibrated_aperture_spans_the_bracketing_focals() {
+    let db = db();
+    let l = &db.lenses[0];
+    // 24 mm is calibrated at f/2.8 and f/8, 70 mm only at f/2.8: between them the larger of the two counts
+    assert_eq!(l.vignetting_max_aperture(24.0), Some(8.0));
+    assert_eq!(l.vignetting_max_aperture(47.0), Some(8.0));
+    assert_eq!(l.vignetting_max_aperture(70.0), Some(2.8));
+    assert_eq!(l.vignetting_max_aperture(200.0), Some(2.8));
+}
+
+#[test]
 fn crop_factor_scales_the_profile() {
     // On a 1.5× body the image covers the centre of the full-frame calibration: much less distortion at its corner.
     let db = db();

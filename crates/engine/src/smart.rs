@@ -98,7 +98,13 @@ pub(crate) const ENCODE_VERSION: u64 = 4;
 /// 0: no field (before it existed); 1: raws that don't bin at preview size (`files::bin_factor` is `None`: Bayer
 /// sensors under about 4600 px on the long side, X-Trans under about 5760 px) demosaic the white-balanced mosaic with
 /// the clip mask (#1328).
-pub const SOURCE_VERSION: u32 = 1;
+pub const SOURCE_VERSION: u32 = 1 + CLASSIC_SOURCE * 1000;
+
+/// LightCraft Classic's own count of decode changes, kept apart from upstream's so a merge can't undo a bump (as
+/// `media::source`'s `CLASSIC_RENDER`).
+/// 1: Fujifilm and Sony raws on Camera Raw's base, Sony's linear raws with their own white balance (Dec 2026); the
+/// Canon base before it had no bump here.
+const CLASSIC_SOURCE: u32 = 1;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";

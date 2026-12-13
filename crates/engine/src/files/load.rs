@@ -107,7 +107,7 @@ fn load_bytes_now(
         // LightCraft Classic: a camera Camera Raw's rendering was measured for is developed as Camera Raw develops it
         // (Adobe Standard's colour, Adobe's exposure, the Adobe Color look, Lightroom's tone chain), not from a look
         // fitted to the camera's JPEG
-        let adobe = if dcp.is_none() { camera_raw_base(&raw) } else { None };
+        let adobe = if dcp.is_none() { camera_raw_base(&mut raw, &bytes) } else { None };
         let dcp = adobe.as_ref().map(|a| &*a.profile).or(dcp);
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
@@ -154,7 +154,12 @@ fn load_bytes_now(
         // into Kelvin, which would read existing edits as absolute temperatures)
         let own_scale = dcp.map(|_| WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata));
         if let Some(p) = dcp {
+            // (Camera Raw's base keeps the unit's calibration it read for the profile's matrices: `camera_raw_white`)
+            let calibration = raw.color.camera_calibration;
             raw.color = p.applied_to(&raw.color);
+            if adobe.is_some() {
+                raw.color.camera_calibration = calibration;
+            }
         }
         if let Some(a) = &adobe {
             raw.color.baseline_exposure += a.exposure;
@@ -410,18 +415,217 @@ struct CameraRawBase {
     look: Option<Arc<crate::adobe_table::Look>>,
 }
 
-/// Adobe's baseline exposure over the raw's own white level (EV) for `model` at `iso`: Camera Raw's
-/// `BaselineExposure` (read from Adobe DNG Converter's output for one raw at each ISO, Dec 12 2026) less the range between Canon's white
-/// level and the 14-bit top Adobe scales to. `None` for a camera that was not measured.
-fn camera_raw_exposure(model: &str, iso: u32) -> Option<f64> {
-    let table: &[(u32, f64)] = match model {
+/// What Camera Raw adds to a raw's own exposure (EV over the file's white level and the file's own baseline exposure)
+/// for one camera: one value per ISO from the listed ISO up (the first also below it), and for a camera whose
+/// downsized raws are stored as linear RGB, the value for those.
+struct AdobeExposure {
+    by_iso: &'static [(u32, f64)],
+    linear: Option<f64>,
+    /// Only for a raw that records its own exposure bias (a stand-in value for a Fujifilm body that was not measured:
+    /// it holds for the bodies whose raws record the bias, and the others shift by their dynamic-range setting).
+    needs_bias: bool,
+}
+
+/// Fujifilm bodies of the generations whose raws record `RawExposureBias` and that Camera Raw reads the
+/// [`camera_raw_exposure_of`] way (X-Trans IV and V, and the GFX).
+fn fujifilm_bias_body(model: &str) -> bool {
+    const BODIES: [&str; 17] = [
+        "X100V", "X100VI", "X-T3", "X-T4", "X-T5", "X-T50", "X-T30", "X-T30 II", "X-T30 III", "X-S10", "X-S20", "X-H2", "X-H2S", "X-E4",
+        "X-E5", "X-M5", "X-Pro3",
+    ];
+    BODIES.contains(&model) || model.starts_with("GFX")
+}
+
+/// (LightCraft Classic) Camera Raw's exposure for `model` ([`AdobeExposure`]), measured on our rig (Dec 12–13 2026)
+/// from Adobe DNG Converter's output, `BaselineExposure` plus log2 of the file's white range over the DNG's:
+/// - Canon: one raw per ISO, Canon's white level against the 14-bit top Adobe scales to;
+/// - Fujifilm: Adobe's `BaselineExposure` is the camera's own value less 0.5 and less the RAF's `RawExposureBias`, at
+///   every ISO and dynamic-range setting (39 X100VI and 22 X-T30 II conversions, exact to 0.01); the decoder already
+///   turns that bias into the file's baseline exposure, so only the camera's value less 0.5 is here, and a Fujifilm
+///   body that was not measured takes the X-T3 / X-T4 one;
+/// - Sony: 0.35 at every ISO (ILCE-7M4 downsized linear raws from ISO 800 to 32000, ILCE-7 from 125 to 6400), plus
+///   the white term: the ILCE-7's white is 16300 over a black of 512 in the DNG, 16383 here; the linear raws' is
+///   16383 over 1024 in the DNG, 16895 over 1024 here. Renders of 18 linear raws through this path land on Camera
+///   Raw's within ±0.06 EV at the centre of the frame. The ILCE-7M4's full-size raws (none at hand) are taken at 0.35.
+///
+/// `None` for a camera that was not measured.
+fn camera_raw_exposure_of(make: Option<&str>, model: &str) -> Option<AdobeExposure> {
+    let brand = make.map(|m| m.trim().to_ascii_uppercase()).unwrap_or_default();
+    let rows = match model.trim() {
         // (ISO 250 and 320 of the Mark II were not in the samples: taken to step where the R5 C's do)
-        "Canon EOS R5m2" | "Canon EOS R5 Mark II" => &[(100, 0.196), (125, 0.377), (320, 0.191)],
-        "Canon EOS R5 C" => &[(100, 0.436), (125, 0.517), (320, 0.431), (1250, 0.281)],
+        "Canon EOS R5m2" | "Canon EOS R5 Mark II" => AdobeExposure::per_iso(&[(100, 0.196), (125, 0.377), (320, 0.191)]),
+        "Canon EOS R5 C" => AdobeExposure::per_iso(&[(100, 0.436), (125, 0.517), (320, 0.431), (1250, 0.281)]),
+        "ILCE-7M4" if brand.starts_with("SONY") => AdobeExposure { linear: Some(0.397), ..AdobeExposure::per_iso(&[(0, 0.35)]) },
+        "ILCE-7" if brand.starts_with("SONY") => AdobeExposure::per_iso(&[(0, 0.358)]),
+        "X100VI" if brand.starts_with("FUJIFILM") => AdobeExposure::per_iso(&[(0, -0.70)]),
+        "X-T30 II" if brand.starts_with("FUJIFILM") => AdobeExposure::per_iso(&[(0, -0.60)]),
+        "X-T4" | "X-T3" if brand.starts_with("FUJIFILM") => AdobeExposure::per_iso(&[(0, -0.65)]),
+        m if brand.starts_with("FUJIFILM") && fujifilm_bias_body(m) => AdobeExposure { needs_bias: true, ..AdobeExposure::per_iso(&[(0, -0.65)]) },
         _ => return None,
     };
+    Some(rows)
+}
+
+impl AdobeExposure {
+    const fn per_iso(by_iso: &'static [(u32, f64)]) -> Self {
+        AdobeExposure { by_iso, linear: None, needs_bias: false }
+    }
+}
+
+/// Camera Raw's exposure for a raw of `model` at `iso` ([`camera_raw_exposure_of`]); `linear`: the raw is stored as
+/// linear RGB, not a mosaic. `None` for a camera or variant that was not measured, or a camera measured per ISO
+/// when the ISO is unknown.
+fn camera_raw_exposure(make: Option<&str>, model: &str, iso: Option<u32>, linear: bool) -> Option<f64> {
+    let e = camera_raw_exposure_of(make, model)?;
+    if linear {
+        return e.linear;
+    }
+    let iso = match (iso, e.by_iso) {
+        (Some(iso), _) => iso,
+        (None, [(_, v)]) => return Some(*v),
+        (None, _) => return None,
+    };
     // the nearest measured ISO at or below (the first one for anything lower)
-    Some(table.iter().rev().find(|(at, _)| *at <= iso).or(table.first())?.1)
+    Some(e.by_iso.iter().rev().find(|(at, _)| *at <= iso).or(e.by_iso.first())?.1)
+}
+
+/// (LightCraft Classic) `LIGHTCRAFT_ADOBE_BASE=0` turns Camera Raw's base off (read once).
+fn adobe_base_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("LIGHTCRAFT_ADOBE_BASE").is_some_and(|v| v == "0"))
+}
+
+/// EV added to every covered raw's exposure for measuring against Camera Raw (`LIGHTCRAFT_ADOBE_EXPOSURE_TRIAL`, read
+/// once; 0 without it).
+fn exposure_trial() -> f64 {
+    static TRIAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *TRIAL.get_or_init(|| {
+        std::env::var("LIGHTCRAFT_ADOBE_EXPOSURE_TRIAL").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0)
+    })
+}
+
+/// Which sources of Camera Raw's exposure are used (`LIGHTCRAFT_ADOBE_SOURCES`, a comma list of `adobe`, `measured`
+/// and `estimated`, for measuring one against another; all without it). Read once.
+fn exposure_source_on(source: &str) -> bool {
+    static ON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("LIGHTCRAFT_ADOBE_SOURCES").ok()).as_deref().is_none_or(|list| list.split(',').any(|s| s.trim() == source))
+}
+
+/// (LightCraft Classic) Camera Raw's exposure for a decoded raw over its own white level and baseline exposure, from
+/// the first source that has its camera:
+/// 1. Adobe's own values, read from the owner's Adobe DNG Converter ([`crate::adobe_cameras`]);
+/// 2. the values we measured on our rig ([`camera_raw_exposure_of`]);
+/// 3. an estimate from the camera's own JPEGs, once enough frames were measured ([`crate::exposure_estimate`]).
+///
+/// `LIGHTCRAFT_ADOBE_TRACE=1` prints which one each raw takes.
+fn camera_raw_exposure_for(raw: &lightcraft_raw::RawImage) -> Option<(f64, &'static str)> {
+    if let Some(ev) = crate::exposure_estimate::forced() {
+        return Some((ev, "forced"));
+    }
+    let model = raw.metadata.model.as_deref()?;
+    let make = raw.metadata.make.as_deref();
+    let linear = raw.cpp == 3;
+    let measured = || {
+        let row = camera_raw_exposure_of(make, model)?;
+        if row.needs_bias && raw.color.baseline_exposure == 0.0 {
+            return None;
+        }
+        camera_raw_exposure(make, model, raw.metadata.iso, linear)
+    };
+    let (ev, source) = if let Some(ev) = exposure_source_on("adobe").then(|| crate::adobe_cameras::exposure(raw)).flatten() {
+        (ev, "Adobe DNG Converter")
+    } else if let Some(ev) = exposure_source_on("measured").then(measured).flatten() {
+        (ev, "measured")
+    } else if let Some(ev) = exposure_source_on("estimated").then(|| crate::exposure_estimate::estimate(make, model, linear)).flatten() {
+        (ev, ESTIMATED)
+    } else {
+        return None;
+    };
+    if std::env::var_os("LIGHTCRAFT_ADOBE_TRACE").is_some_and(|v| v == "1") {
+        let (black, white) = (raw.black.mean(), raw.white_at(0));
+        let iso = raw.metadata.iso.unwrap_or(0);
+        eprintln!(
+            "[camera-raw] {} {model} ISO {iso} black {black} white {white} file {:+.3}: {ev:+.4} EV ({source})",
+            make.unwrap_or("?"),
+            raw.color.baseline_exposure
+        );
+    }
+    Some((ev, source))
+}
+
+/// [`camera_raw_exposure_for`]'s source for an exposure estimated from the camera's JPEGs.
+const ESTIMATED: &str = "estimated from its JPEGs";
+
+/// Whether a raw of this camera (`make`, `model`; a format without colour tags of its own) is developed as Camera
+/// Raw develops it ([`camera_raw_base`]): a source has its exposure ([`camera_raw_exposure_for`]) and its Adobe
+/// Standard profile is installed.
+pub(crate) fn camera_raw_base_covers(make: Option<&str>, model: &str) -> bool {
+    let known = (exposure_source_on("adobe") && crate::adobe_cameras::covers(make, model))
+        || (exposure_source_on("measured") && camera_raw_exposure_of(make, model).is_some())
+        || (exposure_source_on("estimated") && crate::exposure_estimate::covers(make, model));
+    !adobe_base_off() && known && adobe_standard_profile(make, model).is_some()
+}
+
+/// [`camera_raw_base_covers`] for a catalog photo: a raw developed from a fitted look whose camera is covered.
+pub(crate) fn camera_raw_base_covers_photo(p: &lightcraft_catalog::Photo) -> bool {
+    if !p.fitted_look() {
+        return false;
+    }
+    let (camera, make) = (p.meta.camera.trim(), p.meta.make.trim());
+    let model = if make.is_empty() { camera } else { camera.strip_prefix(make).unwrap_or(camera).trim() };
+    camera_raw_base_covers(Some(make).filter(|m| !m.is_empty()), model)
+}
+
+/// (LightCraft Classic) A Sony body's reference for the colour calibration Camera Raw gives each camera unit: red and
+/// blue over green of the 6000 K white-balance preset of the unit Adobe's matrices stand for. Camera Raw calibrates a
+/// unit by this over the unit's own preset (`CameraCalibration` in Adobe DNG Converter's output: 0.9425 / 0.9927 and
+/// 0.9349 / 0.9964 on the two lens setups of one ILCE-7M4, whose presets differ by lens; 1.027 / 0.9406 on an ILCE-7),
+/// measured from 22 conversions (Dec 2026), exact to 0.0005.
+fn sony_calibration_reference(model: &str) -> Option<[f64; 2]> {
+    match model {
+        "ILCE-7M4" => Some([2.508_06, 1.461_72]),
+        "ILCE-7" => Some([2.559_50, 1.319_10]),
+        _ => None,
+    }
+}
+
+/// The red and blue `CameraCalibration` for a unit whose 6000 K preset is `preset` (R, G, B), against the body's
+/// reference; `None` outside the range Camera Raw uses (0.8 to 1.25).
+fn sony_calibration([ref_r, ref_b]: [f64; 2], preset: [f64; 3]) -> Option<[f64; 2]> {
+    let cal = [ref_r * preset[1] / preset[0], ref_b * preset[1] / preset[2]];
+    cal.iter().all(|c| (0.8..=1.25).contains(c)).then_some(cal)
+}
+
+/// (LightCraft Classic) The colour tags a covered Sony raw ([`camera_raw_base_covers`]) gets as Camera Raw reads it:
+/// - its unit's colour calibration ([`sony_calibration_reference`]; Camera Raw uses one from 0.8 to 1.25 only);
+/// - a raw stored as linear RGB comes already balanced with unit multipliers, and its own tags say how
+///   ([`lightcraft_raw::sony_white`]: `AnalogBalance` and `AsShotNeutral`, as Adobe DNG Converter writes them). Without
+///   them it read 2336 K / -176 and rendered at the camera's auto white balance.
+pub(crate) fn camera_raw_white(
+    format: lightcraft_raw::RawFormat,
+    cpp: usize,
+    model: &str,
+    color: &mut lightcraft_raw::ColorData,
+    wb_multipliers: Option<[f32; 3]>,
+    bytes: &[u8],
+) {
+    if format != lightcraft_raw::RawFormat::Arw {
+        return;
+    }
+    if let Some(ref_rb) = sony_calibration_reference(model.trim())
+        && let Some([r, b]) = lightcraft_raw::sony_white::sony_preset_6000k(bytes).and_then(|p| sony_calibration(ref_rb, p))
+    {
+        let m = lightcraft_color::Mat3::diag(r, 1.0, b);
+        color.camera_calibration = [Some(m), Some(m)];
+    }
+    let unit = wb_multipliers.is_some_and(|m| m == [1.0; 3]);
+    if cpp != 3 || !unit || color.as_shot_neutral.is_some() || color.as_shot_white_xy.is_some() {
+        return;
+    }
+    if let Some(w) = lightcraft_raw::sony_white::sony_linear_white(bytes) {
+        color.analog_balance = Some(w.analog_balance);
+        color.as_shot_neutral = Some(w.as_shot_neutral);
+    }
 }
 
 /// How much of the lens data's vignetting correction (in stops) Camera Raw's lens profile applies: measured on
@@ -430,20 +634,35 @@ const CAMERA_RAW_VIGNETTE: f64 = 0.78;
 
 /// `v` refitted to its gain raised to [`CAMERA_RAW_VIGNETTE`], over the frame (`aspect`: short edge / long edge).
 pub(crate) fn camera_raw_vignette(v: &mut lightcraft_develop::EmbeddedVignette, aspect: f64) {
-    if !(v.radius > 0.0) || v.k.iter().all(|k| *k == 0.0) {
+    vignette_to_power(v, aspect, CAMERA_RAW_VIGNETTE);
+}
+
+/// `v` refitted to its gain raised to `power` (its correction in stops scaled by `power`), over the frame (`aspect`:
+/// short edge / long edge). A refit that strays from its target leaves `v` as it was.
+pub(crate) fn vignette_to_power(v: &mut lightcraft_develop::EmbeddedVignette, aspect: f64, power: f64) {
+    if !(v.radius > 0.0) || v.k.iter().all(|k| *k == 0.0) || !power.is_finite() || power == 1.0 {
         return;
     }
     let corner = 0.5 * (1.0 + aspect * aspect).sqrt() / v.radius;
-    let gain = |k: &[f64; 5], r2: f64| 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))));
-    // least squares on 48 radii: Σ kᵢ r^(2i+2) = gain^p − 1
+    let own = v.k;
+    if let Some(k) = fit_radial_gain(corner, |r2| Some(radial_gain(&own, r2)).filter(|g| *g > 0.0).map(|g| g.powf(power))) {
+        v.k = k;
+    }
+}
+
+/// A DNG `FixVignetteRadial` gain at squared radius `r2`: 1 + Σ kᵢ r^(2i+2).
+fn radial_gain(k: &[f64; 5], r2: f64) -> f64 {
+    1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))))
+}
+
+/// The `FixVignetteRadial` coefficients whose gain follows `target` (gain at a squared radius, `None`: unusable) out to
+/// `corner` (the frame's corner in the vignette's radius units), least squares on 48 radii; `None` when the target
+/// fails anywhere or the fit strays more than 0.02 from it.
+fn fit_radial_gain(corner: f64, target: impl Fn(f64) -> Option<f64>) -> Option<[f64; 5]> {
+    let radii = || (1..=48).map(|i| (corner * f64::from(i) / 48.0).powi(2));
     let (mut a, mut b) = ([[0.0f64; 5]; 5], [0.0f64; 5]);
-    for i in 1..=48 {
-        let r2 = (corner * f64::from(i) / 48.0).powi(2);
-        let g = gain(&v.k, r2);
-        if !(g > 0.0) {
-            return;
-        }
-        let y = g.powf(CAMERA_RAW_VIGNETTE) - 1.0;
+    for r2 in radii() {
+        let y = target(r2).filter(|g| g.is_finite())? - 1.0;
         let basis: [f64; 5] = std::array::from_fn(|j| r2.powi(j as i32 + 1));
         for j in 0..5 {
             b[j] += basis[j] * y;
@@ -458,7 +677,7 @@ pub(crate) fn camera_raw_vignette(v: &mut lightcraft_develop::EmbeddedVignette, 
         a.swap(c, p);
         b.swap(c, p);
         if a[c][c].abs() < 1e-30 {
-            return;
+            return None;
         }
         for r in c + 1..5 {
             let f = a[r][c] / a[c][c];
@@ -473,11 +692,65 @@ pub(crate) fn camera_raw_vignette(v: &mut lightcraft_develop::EmbeddedVignette, 
         let s: f64 = (c + 1..5).map(|l| a[c][l] * k[l]).sum();
         k[c] = (b[c] - s) / a[c][c];
     }
-    // keep the camera's own correction when the refit strays from its target
-    let worst = (1..=48).map(|i| (corner * f64::from(i) / 48.0).powi(2)).map(|r2| (gain(&k, r2) - gain(&v.k, r2).powf(CAMERA_RAW_VIGNETTE)).abs()).fold(0.0, f64::max);
-    if k.iter().all(|x| x.is_finite()) && worst < 0.02 {
-        v.k = k;
+    let worst = radii().map(|r2| target(r2).map_or(f64::INFINITY, |g| (radial_gain(&k, r2) - g).abs())).fold(0.0, f64::max);
+    (k.iter().all(|x| x.is_finite()) && worst < 0.02).then_some(k)
+}
+
+/// (LightCraft Classic) Bodies whose own shading table ([`sony_shading`]) was checked against Camera Raw's lens profiles.
+const SONY_SHADING_MEASURED: [&str; 1] = ["ILCE-7M4"];
+
+/// One stop of brightening in Sony's shading table.
+const SONY_SHADING_PER_EV: f64 = 8707.0;
+
+/// How much of its shading table Camera Raw still corrects on a Sony raw stored as linear RGB ("M" and "S" sizes): the
+/// camera has corrected most of it in the file already.
+const SONY_LINEAR_SHADING_SHARE: f64 = 0.36;
+
+/// (LightCraft Classic) The vignetting correction Camera Raw gives a Sony raw stored as linear RGB, from the shading
+/// table the raw records (`VignettingCorrParams`, 16 samples from the centre to the corner of the frame, evenly spaced in
+/// radius), for a body it was checked on whose raws are developed as Camera Raw develops them
+/// ([`camera_raw_base_covers`]). Measured on 18 ILCE-7M4 "M" raws (FE 50mm F1.8, Tamron 28-75mm F2.8 A036, f/2.8 to
+/// f/14, ISO 800 to 32000) against Camera Raw with and without its lens profile (Dec 2026):
+/// - the table is the whole correction in stops times [`SONY_SHADING_PER_EV`] (within 0.07 stops rms of Adobe's lens
+///   profile at each shot's focal length and aperture), but the camera already applied most of it to these raws: Camera
+///   Raw brightens the corners by only 0.06 to 0.45 stops, [`SONY_LINEAR_SHADING_SHARE`] of the table within 0.04
+///   stops rms (0.19 at worst) over the outer rings;
+/// - the lens database's profile, applied as for other raws, brightened the corners by up to 1.5 stops too much (the
+///   Tamron's data is for f/2.8 only, and these raws need far less than a full correction anyway).
+///
+/// `None` for anything else (the full-size mosaic raws were not available to check), a table that is not a correction
+/// (falling, or more than 3 stops), or a frame other than the full 3:2 one the table describes.
+pub(crate) fn sony_shading(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop::EmbeddedVignette> {
+    if raw.format != lightcraft_raw::RawFormat::Arw {
+        return None;
     }
+    let model = raw.metadata.model.as_deref()?.trim();
+    if !SONY_SHADING_MEASURED.contains(&model) || !camera_raw_base_covers(raw.metadata.make.as_deref(), model) {
+        return None;
+    }
+    let sony = raw.lens_metadata.sony.as_ref()?;
+    if !sony.geometry.native_3_2 || !sony.geometry.linear_ycbcr {
+        return None;
+    }
+    let (w, h) = raw.developed_size();
+    shading_vignette(&sony.shading.table.value?, SONY_LINEAR_SHADING_SHARE, w as f64, h as f64)
+}
+
+/// [`sony_shading`]'s correction from the table `t` over a `w` × `h` frame, centred: `share` of the table's stops.
+fn shading_vignette(t: &[i16; 16], share: f64, w: f64, h: f64) -> Option<lightcraft_develop::EmbeddedVignette> {
+    let ev: [f64; 16] = t.map(|v| f64::from(v) / SONY_SHADING_PER_EV * share);
+    let falls = ev.windows(2).any(|p| p[1] < p[0] - 0.02);
+    if !(w >= 2.0 && h >= 2.0) || ev[0].abs() > 0.02 || falls || ev[15] > 3.0 || ev[15] <= 0.0 {
+        return None;
+    }
+    // radius 1 = the corner (a FixVignetteRadial's radius is in long edges)
+    let radius = 0.5 * w.hypot(h) / w.max(h);
+    let k = fit_radial_gain(1.0, |r2| {
+        let x = r2.sqrt().clamp(0.0, 1.0) * 15.0;
+        let i = (x.floor() as usize).min(14);
+        Some(2f64.powf(ev[i] + (ev[i + 1] - ev[i]) * (x - i as f64)))
+    })?;
+    Some(lightcraft_develop::EmbeddedVignette { k, center: lightcraft_geom::Point::new(0.5, 0.5), radius })
 }
 
 /// The Adobe Color look of the Camera Raw installed on this Mac, read once.
@@ -494,19 +767,25 @@ fn adobe_color_look() -> Option<Arc<crate::adobe_table::Look>> {
     .clone()
 }
 
-/// Whether and how `raw` is developed as Camera Raw develops it: a raw without colour tags of its own from a
-/// measured camera ([`camera_raw_exposure`]) whose Adobe Standard profile is installed. `LIGHTCRAFT_ADOBE_BASE=0`
-/// turns it off (the look fitted to the camera's JPEG is used instead).
-fn camera_raw_base(raw: &lightcraft_raw::RawImage) -> Option<CameraRawBase> {
-    if std::env::var_os("LIGHTCRAFT_ADOBE_BASE").is_some_and(|v| v == "0") {
+/// Whether and how `raw` is developed as Camera Raw develops it: a raw without colour tags of its own whose camera
+/// has Camera Raw's exposure ([`camera_raw_exposure_for`]) and its Adobe Standard profile installed.
+/// `LIGHTCRAFT_ADOBE_BASE=0` turns it off (the look fitted to the camera's JPEG is used instead). A covered raw's white
+/// balance tags are filled in as Camera Raw reads them ([`camera_raw_white`]). A raw of a camera with the profile but
+/// no exposure yet is offered to the JPEG estimate ([`crate::exposure_estimate::offer`]) and develops as before.
+fn camera_raw_base(raw: &mut lightcraft_raw::RawImage, bytes: &[u8]) -> Option<CameraRawBase> {
+    if adobe_base_off() || !crate::camera_preview::file_local_look(raw.format) || lightcraft_raw::color::has_matrix(&raw.color) {
         return None;
     }
-    if !crate::camera_preview::file_local_look(raw.format) || lightcraft_raw::color::has_matrix(&raw.color) {
-        return None;
+    let model = raw.metadata.model.clone()?;
+    let make = raw.metadata.make.clone();
+    let found = camera_raw_exposure_for(raw);
+    // a camera without an exposure, or with one estimated from too few frames yet, offers this frame to the estimate
+    if found.is_none_or(|(_, source)| source == ESTIMATED) && exposure_source_on("estimated") && adobe_standard_profile(make.as_deref(), &model).is_some() {
+        crate::exposure_estimate::offer(raw, bytes);
     }
-    let model = raw.metadata.model.as_deref()?;
-    let exposure = camera_raw_exposure(model, raw.metadata.iso?)?;
-    let profile = adobe_standard_profile(raw.metadata.make.as_deref(), model)?;
+    let exposure = found?.0 + exposure_trial();
+    let profile = adobe_standard_profile(make.as_deref(), &model)?;
+    camera_raw_white(raw.format, raw.cpp, &model, &mut raw.color, raw.wb_multipliers, bytes);
     Some(CameraRawBase { profile, exposure, look: adobe_color_look() })
 }
 
@@ -552,6 +831,8 @@ fn adobe_standard_white(make: Option<&str>, model: &str, color: &lightcraft_raw:
     let c = lightcraft_raw::ColorData {
         illuminant: found.color.illuminant,
         color_matrix: found.color.color_matrix,
+        camera_calibration: color.camera_calibration,
+        analog_balance: color.analog_balance,
         as_shot_neutral: color.as_shot_neutral,
         as_shot_white_xy: color.as_shot_white_xy,
         ..Default::default()
@@ -829,14 +1110,72 @@ mod camera_raw_tests {
 
     #[test]
     fn adobe_exposure_steps_with_the_iso_and_is_unknown_for_other_cameras() {
-        assert_eq!(camera_raw_exposure("Canon EOS R5m2", 100), Some(0.196));
-        assert_eq!(camera_raw_exposure("Canon EOS R5m2", 200), Some(0.377));
-        assert_eq!(camera_raw_exposure("Canon EOS R5m2", 6400), Some(0.191));
-        assert_eq!(camera_raw_exposure("Canon EOS R5 C", 800), Some(0.431));
-        assert_eq!(camera_raw_exposure("Canon EOS R5 C", 3200), Some(0.281));
+        let canon = |model: &str, iso: u32| camera_raw_exposure(Some("Canon"), model, Some(iso), false);
+        assert_eq!(canon("Canon EOS R5m2", 100), Some(0.196));
+        assert_eq!(canon("Canon EOS R5m2", 200), Some(0.377));
+        assert_eq!(canon("Canon EOS R5m2", 6400), Some(0.191));
+        assert_eq!(canon("Canon EOS R5 C", 800), Some(0.431));
+        assert_eq!(canon("Canon EOS R5 C", 3200), Some(0.281));
         // below the lowest measured ISO: the lowest one's
-        assert_eq!(camera_raw_exposure("Canon EOS R5 C", 50), Some(0.436));
-        assert_eq!(camera_raw_exposure("Canon EOS R6", 100), None);
+        assert_eq!(canon("Canon EOS R5 C", 50), Some(0.436));
+        assert_eq!(canon("Canon EOS R6", 100), None);
+        // a camera measured per ISO needs the ISO; one value for every ISO does not
+        assert_eq!(camera_raw_exposure(Some("Canon"), "Canon EOS R5 C", None, false), None);
+        assert_eq!(camera_raw_exposure(Some("SONY"), "ILCE-7", None, false), Some(0.358));
+    }
+
+    #[test]
+    fn fujifilm_and_sony_take_adobes_values() {
+        // Fujifilm: Adobe's own value less 0.5 (the RAF's exposure bias is the decoder's), any ISO
+        assert_eq!(camera_raw_exposure(Some("FUJIFILM"), "X100VI", Some(125), false), Some(-0.70));
+        assert_eq!(camera_raw_exposure(Some("FUJIFILM"), "X-T30 II", Some(6400), false), Some(-0.60));
+        assert_eq!(camera_raw_exposure(Some("FUJIFILM"), "X-T4", Some(640), false), Some(-0.65));
+        // another Fujifilm body: the X-T3 / X-T4 value; a name alone is not enough
+        assert_eq!(camera_raw_exposure(Some("FUJIFILM"), "X-S20", Some(400), false), Some(-0.65));
+        assert!(camera_raw_exposure_of(Some("FUJIFILM"), "X-S20").is_some_and(|e| e.needs_bias));
+        assert!(camera_raw_exposure_of(Some("FUJIFILM"), "X-T4").is_some_and(|e| !e.needs_bias));
+        // older bodies follow another rule (their dynamic-range setting), FinePix compacts too
+        assert!(camera_raw_exposure_of(Some("FUJIFILM"), "X-T2").is_none());
+        assert!(camera_raw_exposure_of(Some("FUJIFILM"), "FinePix S5Pro").is_none());
+        assert_eq!(camera_raw_exposure(Some("Canon"), "X100VI", Some(400), false), None);
+        // Sony: the downsized linear raws have their own value, a body without one has none for them
+        assert_eq!(camera_raw_exposure(Some("SONY"), "ILCE-7M4", Some(3200), false), Some(0.35));
+        assert_eq!(camera_raw_exposure(Some("SONY"), "ILCE-7M4", Some(3200), true), Some(0.397));
+        assert_eq!(camera_raw_exposure(Some("SONY"), "ILCE-7", Some(800), true), None);
+        assert_eq!(camera_raw_exposure(Some("SONY"), "ILCE-7RM5", Some(800), false), None);
+    }
+
+    #[test]
+    fn a_sony_unit_is_calibrated_as_dng_converter_calibrates_it() {
+        // 6000 K presets of the measured files and DNG Converter's CameraCalibration for them (red, blue)
+        for (model, preset, want) in [
+            ("ILCE-7M4", [2725.0, 1024.0, 1508.0], [0.9425, 0.9927]),
+            ("ILCE-7M4", [2747.0, 1024.0, 1502.0], [0.9349, 0.9964]),
+            ("ILCE-7", [2552.0, 1024.0, 1436.0], [1.027, 0.9406]),
+        ] {
+            let got = sony_calibration(sony_calibration_reference(model).unwrap(), preset).unwrap();
+            assert!((got[0] - want[0]).abs() < 5e-4 && (got[1] - want[1]).abs() < 5e-4, "{model} {got:?}");
+        }
+        assert_eq!(sony_calibration_reference("ILCE-7RM5"), None);
+        assert_eq!(sony_calibration([2.508, 1.462], [1024.0, 1024.0, 1508.0]), None, "far from the reference");
+    }
+
+    #[test]
+    fn sony_shading_is_its_table_in_stops() {
+        // DSC08411 (ILCE-7M4, FE 50mm F1.8 at f/4.5): 0 at the centre, 4208 (0.48 stops) at the corner; half of it
+        let t = [0, 32, 80, 176, 304, 480, 704, 960, 1232, 1536, 1872, 2224, 2608, 3072, 3632, 4208];
+        let v = shading_vignette(&t, 0.5, 4608.0, 3072.0).expect("a correction");
+        assert!((v.radius - 0.5 * 4608f64.hypot(3072.0) / 4608.0).abs() < 1e-12);
+        for (j, want) in t.iter().enumerate() {
+            let r2 = (j as f64 / 15.0).powi(2);
+            let ev = radial_gain(&v.k, r2).log2();
+            assert!((ev - 0.5 * f64::from(*want) / SONY_SHADING_PER_EV).abs() < 0.02, "sample {j}: {ev}");
+        }
+        // not a correction: falling, or no table at all
+        let mut falling = t;
+        falling[15] = 1000;
+        assert_eq!(shading_vignette(&falling, 1.0, 4608.0, 3072.0), None);
+        assert_eq!(shading_vignette(&[0; 16], 1.0, 4608.0, 3072.0), None);
     }
 
     #[test]

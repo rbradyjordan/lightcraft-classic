@@ -574,6 +574,19 @@ impl Profile {
         Some(a + (b - a) * t)
     }
 
+    /// The most closed-down aperture (largest f-number) the vignetting is calibrated at for `focal`: the larger of the
+    /// two calibrated focal lengths around it. A shot at a smaller aperture is corrected as at this one
+    /// ([`Self::vignetting_attenuation`] holds the last calibrated value). `None` without vignetting data.
+    pub fn vignetting_max_aperture(&self, focal: f64) -> Option<f64> {
+        let mut focals: Vec<f64> = self.vignetting.iter().map(|v| v.focal).collect();
+        focals.sort_by(f64::total_cmp);
+        focals.dedup();
+        let (lo, hi, _) = bracket(&focals, focal)?;
+        let at = |f: f64| self.vignetting.iter().filter(|v| v.focal == f).map(|v| v.aperture).fold(f64::NAN, f64::max);
+        let m = at(*focals.get(lo)?).max(at(*focals.get(hi)?));
+        (m.is_finite() && m > 0.0).then_some(m)
+    }
+
     /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
     /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
     /// ([`MAX_WARP_ERROR`], [`MAX_VIGNETTE_ERROR`]) or that would fold the image is left out.

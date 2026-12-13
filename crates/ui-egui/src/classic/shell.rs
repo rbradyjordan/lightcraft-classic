@@ -42,6 +42,17 @@ pub use plate::plate_took_tasks;
 mod history;
 #[path = "wb_loupe.rs"]
 mod wb_loupe;
+#[path = "strip.rs"]
+mod strip;
+#[path = "crop.rs"]
+mod crop;
+#[path = "lens_blur.rs"]
+mod lens_blur;
+pub(crate) use lens_blur::{POINT_TOOL as LENS_BLUR_POINT_TOOL, loupe_overlay as lens_blur_loupe_overlay, point_tool as lens_blur_point_tool};
+pub use crop::CropPrefs;
+pub(crate) use crop::{crop_frame_armed, crop_frame_take, crop_guides, crop_panel, cycle_crop_overlay};
+#[cfg(test)]
+pub(crate) use crop::{aspect_paths, crop_size};
 pub(crate) use library::{filter_bar as library_filter_bar, grid_cell, grid_thumb_frame};
 
 // Measured on Lightroom Classic 15 (macOS, 1× points): a 286-pt left group and 280-pt right
@@ -57,7 +68,8 @@ const STATUS_H: f32 = 30.0;
 const TOOLBAR_H: f32 = 41.0;
 const EDGE: f32 = 15.0;
 const EDGE_TOP: f32 = 15.0;
-const FILM_H: f32 = 105.0;
+// (Dec 13 2026, LrC 15 measured again: frame line, 2.3 black, 88.9 cells, 12.9 lane, frame line = 105.8)
+const FILM_H: f32 = 106.0;
 
 fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -166,6 +178,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::keys::track_crop(app);
     // (Previous Import is the last import alone, as Lightroom's is)
     lightcraft_engine::LAST_IMPORT_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Camera Raw's per-camera exposure data, read once from the owner's Adobe DNG Converter when it is installed and
+    // the table is missing or from another version (in the background; the engine picks the table up when written)
+    if !cfg!(test) {
+        lightcraft_engine::adobe_cameras::read_in_background(false);
+    }
     let t = Tokens::get(ui.ctx());
     let c = chrome(&t);
     super::set_compact_sliders(ui.ctx(), true);
@@ -188,7 +205,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // the filmstrip paints its cells in the canvas colour: Lightroom's mid-grey cells, the selected lighter
                 // (claim the whole strip: a resizable panel otherwise shrinks to what its content asks for)
                 ui.set_min_height(ui.available_height());
-                let film_tokens = Tokens { canvas: rgb(0x828282), cell_selected: rgb(0xc6c6c6), text_dim: rgb(0x6c6c6c), ..t };
+                let film_tokens = Tokens { canvas: rgb(0x929292), cell_selected: rgb(0xcbcbcb), text_dim: rgb(0x6c6c6c), ..t };
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, film_tokens));
                 // the strip sits inside the window's side edges, in its own frame, as the panel groups do
                 let r = ui.max_rect();
@@ -704,205 +721,9 @@ fn develop_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &C
 
 // ------------------------------------------------------------------------------ status strip
 
-/// "1 2 ⊞ ◀ ▶  All Photographs   12 of 2485 photos / 1 selected / IMG_0001.CR3 ▾   Filter: …"
-fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, r: Rect) {
-    let p = ui.painter();
-    p.rect_filled(r, 0.0, c.window);
-    let source = crate::i18n::source_title(&app.session);
-    let shown = app.session.visible_cloned().len();
-    let total = app.session.catalog.len();
-    let selected = app.session.selection.ids.len();
-    let name = app.session.active().and_then(|id| app.session.catalog.photo(id)).map(|ph| ph.file_name.clone()).unwrap_or_default();
-    let counts = if shown == total {
-        crate::i18n::tr_format!("{shown} photos", shown = shown)
-    } else {
-        crate::i18n::tr_format!("{shown} of {total} photos", shown = shown, total = total)
-    };
-    let text = format!("{counts} / {} / {name}", crate::i18n::tr_format!("{n} selected", n = selected));
-    let mut child =
-        ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    child.spacing_mut().item_spacing.x = 3.0;
-    // Lightroom's fine divider between the strip's groups: a column of dots
-    fn divider(ui: &mut egui::Ui) {
-        let (r, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
-        let mut y = r.top() + 2.0;
-        while y < r.bottom() - 1.0 {
-            ui.painter().rect_filled(Rect::from_min_size(pos2(r.center().x.round(), y.round()), vec2(1.0, 1.0)), 0.0, rgb(0x5a5a5a));
-            y += 2.0;
-        }
-    }
-    // the two window buttons: the open window's number in a light frame
-    for (n, tip, cmd) in [("1", "Main window", ""), ("2", "Second window (Cmd+F11)", "view.secondWindow")] {
-        let (b, resp) = child.allocate_exact_size(vec2(26.0, 17.0), Sense::click());
-        let on = n == "1";
-        let edge = if on { rgb(0xe6e6e6) } else if resp.hovered() { rgb(0xc0c0c0) } else { rgb(0x8c8c8c) };
-        child.painter().rect(b, CornerRadius::ZERO, rgb(0x000000), Stroke::new(1.0, edge), StrokeKind::Inside);
-        // the bar under the number, as Lightroom draws a window
-        child.painter().rect_filled(Rect::from_min_max(pos2(b.left(), b.bottom() - 3.0), b.right_bottom()), 0.0, edge);
-        child.painter().text(pos2(b.center().x, b.center().y - 1.5), Align2::CENTER_CENTER, n, t.semibold(10.0), edge);
-        if resp.on_hover_text(crate::i18n::tr(tip)).clicked() && !cmd.is_empty() {
-            let _ = app.run(cmd, json!({}));
-        }
-        child.add_space(3.0);
-    }
-    divider(&mut child);
-    if icon_button(&mut child, "stripGrid", Icon::GridSquare, vec2(22.0, 20.0), false, true, crate::i18n::tr("Grid (G)")).clicked() {
-        let _ = app.run("view.gridToggle", json!({}));
-    }
-    if icon_button(&mut child, "stripBack", Icon::Back, vec2(20.0, 20.0), false, true, crate::i18n::tr("Back")).clicked() {
-        let _ = app.run("view.back", json!({}));
-    }
-    icon_button(&mut child, "stripForward", Icon::Forward, vec2(20.0, 20.0), false, false, crate::i18n::tr("Forward"));
-    divider(&mut child);
-    // Lightroom's source menu: the name is a button that lists All Photographs, the Quick Collection and the
-    // previous import, then the albums
-    {
-        use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
-        use craft::ui::menu::{Menu, MenuItem};
-        let g = child.painter().layout_no_wrap(source.clone(), t.font(11.5), rgb(0x9a9a9a));
-        let (sr, resp) = child.allocate_exact_size(vec2(g.size().x + 4.0, 20.0), Sense::click());
-        register(&child, "stripSource", sr);
-        let ink = if resp.hovered() { rgb(0xe0e0e0) } else { rgb(0x9a9a9a) };
-        let g = child.painter().layout_no_wrap(source, t.font(11.5), ink);
-        child.painter().galley(pos2(sr.left(), sr.center().y - g.size().y / 2.0), g, ink);
-        let open_id = egui::Id::unique("classic-strip-source-open");
-        let mut open = child.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-        if resp.clicked() {
-            open = !open;
-        }
-        let quick = app.session.catalog.quick_collection();
-        let albums: Vec<(u64, String)> =
-            app.session.catalog.albums().filter(|a| !a.folder && Some(a.id) != quick).map(|a| (a.id.0, a.name.clone())).take(24).collect();
-        let mut go: Option<serde_json::Value> = None;
-        Menu::new(crate::i18n::tr("Source").to_owned()).id_salt("classic-strip-source").opened_by(&resp, Trigger::Manual).open(Bind::bound(&mut open)).show(
-            &mut child,
-            |ui, _| {
-                let mut row = |ui: &mut egui::Ui, key: &str, label: &str, enabled: bool, to: serde_json::Value| {
-                    let shown = MenuItem::new(label.to_owned()).id_salt(("classic-strip-source", key)).enabled(enabled).show(ui);
-                    crate::widgets::register_response(format!("stripSource:{key}"), shown.response.rect, &shown.response);
-                    if enabled && shown.ran {
-                        go = Some(to);
-                    }
-                };
-                row(ui, "all", crate::i18n::tr("All Photographs"), true, json!({"kind": "all"}));
-                row(ui, "quick", crate::i18n::tr("Quick Collection"), true, json!({"showQuick": true}));
-                row(ui, "previous", crate::i18n::tr("Previous Import"), true, json!({"kind": "recentlyAdded"}));
-                if !albums.is_empty() {
-                    craft::ui::display::Divider::horizontal().show(ui);
-                }
-                for (id, name) in &albums {
-                    row(ui, &format!("album:{id}"), name, true, json!({"kind": "album", "id": id}));
-                }
-            },
-        );
-        child.data_mut(|d| d.insert_temp(open_id, open));
-        if let Some(to) = go {
-            let ctx = child.ctx().clone();
-            let r = if to["showQuick"] == true { app.run("album.showQuick", json!({})) } else { app.run("library.source", to) };
-            if let Err(e) = r {
-                app.toast(&ctx, e);
-            }
-        }
-    }
-    child.add_space(14.0);
-    child.label(egui::RichText::new(text).font(t.font(11.5)).color(rgb(0x9a9a9a)));
-    let (dd, _) = child.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-    paint(child.painter(), Rect::from_center_size(dd.center() + vec2(0.0, 2.0), vec2(8.0, 8.0)), Icon::ChevronDown, rgb(0x9a9a9a));
-    child.add_space(10.0);
-    // the attribute filter, in Lightroom's order: flags, rating, colour labels; each is a switch on the filter
-    let f = app.session.filter.clone();
-    child.label(egui::RichText::new(crate::i18n::tr("Filter :")).font(t.font(11.5)).color(rgb(0x9a9a9a)));
-    child.add_space(4.0);
-    for (icon, flag, tip) in [(Icon::FlagPickFilled, "pick", "Flagged"), (Icon::FlagPick, "none", "Unflagged"), (Icon::FlagReject, "reject", "Rejected")] {
-        let on = f.flag.is_some_and(|fl| serde_json::to_value(fl).ok().and_then(|v| v.as_str().map(str::to_owned)).as_deref() == Some(flag));
-        let (fr, resp) = child.allocate_exact_size(vec2(17.0, 18.0), Sense::click());
-        let col = if on { rgb(0xf0f0f0) } else if resp.hovered() { rgb(0xb0b0b0) } else { rgb(0x6a6a6a) };
-        let state = if on { "on" } else if resp.hovered() { "ro" } else { "st" };
-        let kind = match flag {
-            "pick" => "pick",
-            "reject" => "reject",
-            _ => "unflagged",
-        };
-        // Lightroom's filmstrip filter flags (the ones made for this dark strip), 19 points tall
-        let name = format!("Flag_Filmstrip_{}_{state}", match kind {
-            "pick" => "White",
-            "reject" => "Black",
-            _ => "NULL",
-        });
-        let scale = lrc::get(child.ctx(), &name).map_or(1.0, |i| 19.0 / i.size.y);
-        if !lrc::paint(child.painter(), &name, fr.center() + vec2(1.0, 0.0), scale) {
-            paint(child.painter(), Rect::from_center_size(fr.center(), vec2(15.0, 15.0)), icon, col);
-        }
-        if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
-            let _ = app.run("library.filter", json!({"flag": if on { serde_json::Value::Null } else { json!(flag) }}));
-        }
-    }
-    divider(&mut child);
-    child.label(egui::RichText::new("≥").font(t.font(12.0)).color(rgb(0x9a9a9a)));
-    for n in 1..=5u8 {
-        let on = f.rating >= n;
-        let (sr, resp) = child.allocate_exact_size(vec2(17.0, 18.0), Sense::click());
-        let col = if on { rgb(0xf0f0f0) } else if resp.hovered() { rgb(0xb0b0b0) } else { rgb(0x767676) };
-        let star = if on { "RatingStar" } else if resp.hovered() { "RatingStarOver" } else { "RatingStarBackground" };
-        if !lrc::paint(child.painter(), star, sr.center(), 0.9) {
-            paint(child.painter(), Rect::from_center_size(sr.center(), vec2(16.0, 16.0)), Icon::StarFilled, col);
-        }
-        if resp.clicked() {
-            let _ = app.run("library.filter", json!({"rating": if f.rating == n { 0 } else { n }}));
-        }
-    }
-    divider(&mut child);
-    for (name, col) in [("red", rgb(0xb8383a)), ("yellow", rgb(0xb4a53a)), ("green", rgb(0x4f9a4a)), ("blue", rgb(0x4672c4)), ("purple", rgb(0x7e52b8))] {
-        let on = f.label.is_some_and(|l| serde_json::to_value(l).ok().and_then(|v| v.as_str().map(str::to_owned)).as_deref() == Some(name));
-        let (sw, resp) = child.allocate_exact_size(vec2(15.0, 18.0), Sense::click());
-        let r = Rect::from_center_size(sw.center(), vec2(12.0, 12.0));
-        child.painter().rect(
-            r,
-            CornerRadius::ZERO,
-            if on || resp.hovered() { col } else { col.gamma_multiply(0.45) },
-            Stroke::new(1.0, if on { rgb(0xf0f0f0) } else { rgb(0x1a1a1a) }),
-            StrokeKind::Inside,
-        );
-        if resp.clicked() {
-            let _ = app.run("library.filter", json!({"label": if on { serde_json::Value::Null } else { json!(name) }}));
-        }
-    }
-    divider(&mut child);
-    // the filter popup at the right end, Lightroom's bevelled menu button
-    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let filtered = app.session.filter != Default::default();
-        let (dd, resp) = ui.allocate_exact_size(vec2(146.0, 19.0), Sense::click());
-        let popup = lrc::paint_nine(ui.painter(), if resp.hovered() { "header_popup_ro" } else { "header_popup_st" }, Rect::from_center_size(dd.center(), vec2(dd.width(), 16.0)), [4.0, 3.0, 16.0, 3.0]);
-        let mut mesh = egui::Mesh::default();
-        let (top, bottom) = if popup { (Color32::TRANSPARENT, Color32::TRANSPARENT) } else if resp.hovered() { (rgb(0x5a5a5a), rgb(0x444444)) } else { (rgb(0x4c4c4c), rgb(0x383838)) };
-        mesh.colored_vertex(dd.left_top(), top);
-        mesh.colored_vertex(dd.right_top(), top);
-        mesh.colored_vertex(dd.right_bottom(), bottom);
-        mesh.colored_vertex(dd.left_bottom(), bottom);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        ui.painter().add(egui::Shape::mesh(mesh));
-        if !popup {
-            ui.painter().rect_stroke(dd, CornerRadius::same(2), Stroke::new(1.0, rgb(0x6a6a6a)), StrokeKind::Inside);
-        }
-        ui.painter().text(
-            pos2(dd.left() + 9.0, dd.center().y),
-            Align2::LEFT_CENTER,
-            crate::i18n::tr(if filtered { "Custom Filter" } else { "Filters Off" }),
-            t.font(11.0),
-            rgb(0xc8c8c8),
-        );
-        // the popup's up / down arrows
-        let ax = dd.right() - 9.0;
-        for (dy, up) in [(-3.5, true), (3.5, false)].into_iter().filter(|_| !popup) {
-            let cy = dd.center().y + dy;
-            let h = if up { -2.0 } else { 2.0 };
-            ui.painter().add(egui::Shape::convex_polygon(vec![pos2(ax - 3.0, cy - h), pos2(ax + 3.0, cy - h), pos2(ax, cy + h)], rgb(0xb0b0b0), Stroke::NONE));
-        }
-        if resp.on_hover_text(crate::i18n::tr("Filter Bar (\\)")).clicked() {
-            let _ = app.run("view.filterBar", json!({}));
-        }
-    });
+/// "1 2 ⊞ ◀ ▶  All Photographs   12 of 2485 photos /1 selected /IMG_0001.CR3 ▾   Filter : …  Filters Off" (`strip`)
+fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, _c: &Chrome, r: Rect) {
+    strip::show(app, ui, t, r);
 }
 
 // ------------------------------------------------------------------------------ panel boxes
@@ -1529,9 +1350,29 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
             vec![pos2(c0.x - 4.0, c0.y - 2.5), pos2(c0.x + 4.0, c0.y - 2.5), pos2(c0.x, c0.y + 3.5)]
         };
         ui.painter().add(egui::Shape::convex_polygon(tri, ink, Stroke::NONE));
-        ui.painter().text(pos2(head.left() + 22.0, head.center().y), egui::Align2::LEFT_CENTER, "MACHINE LEARNING PRESETS", t.semibold(9.5), ink);
-        if head_resp.clicked() {
+        let title = ui.painter().text(pos2(head.left() + 22.0, head.center().y), egui::Align2::LEFT_CENTER, "MACHINE LEARNING PRESETS", t.semibold(9.5), ink);
+        // a faint ? after the heading says what these suggestions are, and what they are not: a hover gives the short
+        // answer, a click opens the note under the heading (a second click closes it); it never folds the list
+        let about_id = egui::Id::unique("classic-ml-about");
+        let about_open = ui.data(|d| d.get_temp::<bool>(about_id)).unwrap_or(false);
+        let q = Rect::from_center_size(pos2(title.right() + 9.0, head.center().y), vec2(12.0, 12.0));
+        let q_resp = ui.interact(q.expand(3.0), about_id.with("button"), Sense::click());
+        register(ui, "button:ml.about", q);
+        let q_ink = if q_resp.hovered() || about_open { rgb(0xC8C8C8) } else { rgb(0x6A6A6A) };
+        ui.painter().circle_stroke(q.center(), 5.5, Stroke::new(1.0, q_ink));
+        ui.painter().text(q.center() + vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, "?", t.semibold(8.5), q_ink);
+        let q_clicked = q_resp.on_hover_text(ML_ABOUT_SHORT).clicked();
+        if q_clicked {
+            ui.data_mut(|d| d.insert_temp(about_id, !about_open));
+        }
+        if head_resp.clicked() && !q_clicked {
             set_hidden(ui.ctx(), "ml-presets", !folded);
+        }
+        if about_open != q_clicked {
+            let g = ui.painter().layout(ML_ABOUT.to_owned(), t.font(10.5), rgb(0xA8A8A8), (w - 24.0).max(40.0));
+            let (note, _) = ui.allocate_exact_size(vec2(w, g.size().y + 10.0), Sense::hover());
+            register(ui, "text:ml.about", note);
+            ui.painter().galley(pos2(note.left() + 12.0, note.top() + 3.0), g, rgb(0xA8A8A8));
         }
         for s in list.iter().filter(|_| !folded) {
             let key = s["key"].as_str().unwrap_or_default().to_string();
@@ -1584,6 +1425,15 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
         ML.lock().unwrap_or_else(std::sync::PoisonError::into_inner).done_key = None;
     }
 }
+
+/// The tooltip of the ? beside Machine Learning Presets.
+const ML_ABOUT_SHORT: &str = "Not LLM or generative AI: classic pattern recognition over your own edits.";
+
+/// The note the ? beside Machine Learning Presets opens (true to `lightcraft_engine::classic_suggest`).
+const ML_ABOUT: &str = "These aren't from an LLM or generative AI. LightCraft uses traditional pattern recognition and \
+machine learning (nearest-neighbour statistics) on the edits already in this library: what you did to photos taken in \
+similar conditions (camera, lens, ISO, time of day, flash), what you do to most photos, and what you've been doing \
+lately. It then suggests settings that fit. It all runs on this Mac: nothing is uploaded and no language model is involved.";
 
 /// The Machine Learning Presets strip's state: what shows, for which photo and catalog revision it was worked out,
 /// whether a worker is on it.
@@ -1887,6 +1737,10 @@ pub(crate) fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, 
 fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: PhotoId) {
     tool_row(app, ui, c);
     let tool = app.ui.right;
+    // (the Crop Frame tool goes back to its well when the crop tool closes)
+    if tool != RightPanel::Crop {
+        crop::crop_frame_put_back(ui.ctx());
+    }
     // Lightroom Classic's Healing tool is ready to paint the moment it opens: there is no "None" mode. The
     // mode last used comes back, Heal the first time.
     let last_mode = egui::Id::unique("classic-heal-mode");
@@ -2153,6 +2007,14 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
             edit::control(app, ui, d, "optics.defringeGreenHueLo", on);
             edit::control(app, ui, d, "optics.defringeGreenHueHi", on);
         });
+    }
+    // Lightroom's Lens Blur panel (Camera Raw's order: Optics, Lens Blur, Geometry)
+    if header(app, ui, t, c, "lensblur", "Lens Blur", false) {
+        panel_box(ui, c, |ui| lens_blur::lens_blur_panel(app, ui, t, d));
+    }
+    // Lightroom's Transform panel: the Geometry section of upstream's Crop panel
+    if header(app, ui, t, c, "transform", "Transform", false) {
+        panel_box(ui, c, |ui| crop::transform_panel(app, ui, t, d));
     }
     if header(app, ui, t, c, "effects", "Effects", false) {
         panel_box(ui, c, |ui| {

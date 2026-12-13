@@ -27,7 +27,7 @@
 //! It runs on the scene-linear image (white-balanced and denoised, before exposure: a blur is
 //! linear, so exposure commutes with it), on the CPU, for both renderers.
 
-use lightcraft_develop::{BrushStroke, DevelopSettings, Mask, MaskShape};
+use lightcraft_develop::{Bokeh, BrushStroke, DevelopSettings, LensBlur, Mask, MaskShape};
 use lightcraft_raster::{Plane, Rgb32f};
 
 use crate::geometry::Frame;
@@ -236,18 +236,203 @@ const ESTIMATE_EDGE: usize = 384;
 pub struct SubjectEstimate {
     plane: Plane,
     frame: Frame,
-    /// Whether `plane` is the saliency estimate renders sample (false: only [`SubjectEstimate::focus_depth`] is used).
+    /// Whether `plane` is the saliency estimate renders sample (false: only [`SubjectEstimate::depth_focus`] is used).
     estimated: bool,
-    /// LightCraft Classic: the depths (0 far .. 1 near, farthest and nearest) of what is in focus, with a depth map
-    /// ([`lightcraft_develop::LensBlur::depth`]): the span the whole photo's focus covers, its outliers aside.
-    focus_depth: Option<(f32, f32)>,
+    /// LightCraft Classic, with a depth map ([`lightcraft_develop::LensBlur::depth`]): the focal range the blur grows
+    /// away from, on Lightroom Classic's depth scale.
+    depth_focus: Option<DepthFocus>,
 }
 
-/// The in-focus band around the focus depth, and the least and most depth difference (of the map's 0..1) over
-/// which the blur grows to full (Transition 0 and 100). The map is relative inverse depth, in which a lens's
-/// circle of confusion grows linearly.
-const DEPTH_BAND: f32 = 0.025;
-const DEPTH_SPAN: (f32, f32) = (0.05, 0.6);
+/// LightCraft Classic: a depth map's own scale, Lightroom Classic's 0 (nearest) .. 100 (farthest): a depth's share of
+/// the photo that is nearer than it (the map's rank, not its value). Lightroom's Focal Range and Subject Range read
+/// on this scale: on 121 Lightroom Classic photos the subject's range came out 3.3 units off at its near end this way
+/// against 8.7 on the map's linear scale, and unbiased at its far end (Dec 2026).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepthScale {
+    /// `near[i]`: the share of the map whose value (0 far .. 1 near) lies in bin `i` or above, `RANK_BINS + 1` of them.
+    near: Vec<f32>,
+}
+
+/// Bins of [`DepthScale`]'s histogram.
+const RANK_BINS: usize = 1024;
+
+impl DepthScale {
+    /// The scale of `depth` (0 far .. 1 near).
+    pub fn of(depth: &[f32]) -> DepthScale {
+        let mut count = vec![0u32; RANK_BINS];
+        let mut n = 0u32;
+        for d in depth.iter().filter(|d| d.is_finite()) {
+            count[((d.clamp(0.0, 1.0) * RANK_BINS as f32) as usize).min(RANK_BINS - 1)] += 1;
+            n += 1;
+        }
+        let mut near = vec![0f32; RANK_BINS + 1];
+        let mut acc = 0u32;
+        for i in (0..RANK_BINS).rev() {
+            acc += count[i];
+            near[i] = acc as f32 / n.max(1) as f32;
+        }
+        DepthScale { near }
+    }
+
+    /// Depth value `d` (0 far .. 1 near) on the 0 (nearest) .. 100 (farthest) scale.
+    pub fn u(&self, d: f32) -> f32 {
+        if !d.is_finite() || self.near.len() != RANK_BINS + 1 {
+            return 50.0;
+        }
+        let i = ((d.clamp(0.0, 1.0) * RANK_BINS as f32) as usize).min(RANK_BINS - 1);
+        // the bins above, and half of this one (the map's values come in steps: equal depths share their middle rank)
+        let above = self.near[i + 1] + (self.near[i] - self.near[i + 1]) * 0.5;
+        (above * 100.0).clamp(0.0, 100.0)
+    }
+
+    /// The depth value (0 far .. 1 near) at `u` on the 0 .. 100 scale ([`DepthScale::u`]'s inverse).
+    pub fn d(&self, u: f32) -> f32 {
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            // u falls as d grows
+            if self.u(mid) > u { lo = mid } else { hi = mid }
+        }
+        (lo + hi) * 0.5
+    }
+}
+
+/// LightCraft Classic: the photo's depth map, decoded, with its [`DepthScale`] (what the Focus Range slider, Visualize
+/// Depth and the focus picker read).
+#[derive(Clone, Debug)]
+pub struct DepthView {
+    /// `side × side` over the whole, uncropped photo, 0 far .. 1 near.
+    pub side: usize,
+    pub depth: Vec<f32>,
+    pub scale: DepthScale,
+}
+
+impl DepthView {
+    /// The view of `s`'s depth map, when it has a usable one.
+    pub fn of(s: &DevelopSettings) -> Option<DepthView> {
+        let (side, depth) = depth_of(s)?;
+        let scale = DepthScale::of(&depth);
+        Some(DepthView { side, depth, scale })
+    }
+
+    /// The depth value (0 far .. 1 near) at normalized photo coordinates (bilinear).
+    pub fn at(&self, x: f64, y: f64) -> f32 {
+        let side = self.side;
+        let (fx, fy) = ((x * side as f64 - 0.5).clamp(0.0, (side - 1) as f64), (y * side as f64 - 0.5).clamp(0.0, (side - 1) as f64));
+        if !(fx.is_finite() && fy.is_finite()) {
+            return 0.0;
+        }
+        let at = |x: usize, y: usize| self.depth[y.min(side - 1) * side + x.min(side - 1)];
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (tx, ty) = ((fx - x0 as f64) as f32, (fy - y0 as f64) as f32);
+        let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * tx;
+        let bot = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * tx;
+        top + (bot - top) * ty
+    }
+}
+
+/// LightCraft Classic, with a depth map: the focal range and the scale it is on.
+#[derive(Clone, Debug)]
+struct DepthFocus {
+    range: [f32; 4],
+    scale: DepthScale,
+}
+
+/// LightCraft Classic: the blur where the depth is a full ramp beyond the focal range, at Blur Amount 100, as a share
+/// of [`MAX_RADIUS`] (2.6 % of the long edge), and the curve it grows by along the ramp (`coc^DEPTH_GAMMA`: steep
+/// right past the subject). Fitted to Lightroom Classic's Lens Blur at Amount 63 on 24 portraits (disc radius by
+/// depth band, Dec 2026): 0 / 7 / 8 px at 756 px inside the focus / 5..25 units past it / farther, against
+/// Lightroom's 5 (its floor) / 10 / 8.
+const DEPTH_GAIN: f32 = 0.026 / 0.035;
+const DEPTH_GAMMA: f32 = 0.4;
+/// The subject's range: these percentiles of its depths on the [`DepthScale`] (Lightroom's own range was predicted
+/// best by them), its near end snapped to 0 (nothing in front of the subject blurs) when it comes out below
+/// [`SNAP_NEAR`].
+const SUBJECT_PCT: (f32, f32) = (0.02, 0.95);
+const SNAP_NEAR: f32 = 8.0;
+
+/// LightCraft Classic: the length (depth units) over which the blur grows to full beyond the focal range, for a
+/// Transition slider value (0..100): Lightroom's own ramp, 80 units, at the default 50.
+pub fn ramp_of(transition: f64) -> f64 {
+    let t = if transition.is_finite() { transition.clamp(0.0, 100.0) } else { LensBlur::DEFAULT_TRANSITION };
+    20.0 + 1.2 * t
+}
+
+/// LightCraft Classic: the subject's range (`[near, far]`, [`DepthScale`] units) of the depths `us` of its pixels.
+pub fn subject_range_of(mut us: Vec<f32>) -> Option<[f64; 2]> {
+    us.retain(|u| u.is_finite());
+    if us.is_empty() {
+        return None;
+    }
+    us.sort_by(f32::total_cmp);
+    let at = |p: f32| us[((us.len() - 1) as f32 * p).round() as usize];
+    let (mut lo, hi) = (at(SUBJECT_PCT.0), at(SUBJECT_PCT.1));
+    if lo < SNAP_NEAR {
+        lo = 0.0;
+    }
+    Some([f64::from(lo), f64::from(hi.max(lo))])
+}
+
+/// LightCraft Classic: the subject's range in `depth` (`side` square, 0 far .. 1 near, over the whole photo) by the
+/// saliency estimate's core on `img` (the photo, linear), for a photo where Vision finds no subject.
+pub fn estimated_subject_range(img: &Rgb32f, depth: &[f32], side: usize) -> Option<[f64; 2]> {
+    if img.width == 0 || img.height == 0 || img.data.len() != img.width * img.height || side < 2 || depth.len() != side * side {
+        return None;
+    }
+    let s = DevelopSettings::default();
+    let frame = Frame::new(img.width, img.height, &s, false);
+    let (w, h) = frame.fit(ESTIMATE_EDGE, ESTIMATE_EDGE);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let small = frame.sample(img, w, h);
+    let log_l = small.map(crate::local::log_lum);
+    let a = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &small, &log_l, 0.0, None);
+    let scale = DepthScale::of(depth);
+    let zs = sample_depth(depth, side, &frame, w, h);
+    let us: Vec<f32> = a.data.iter().zip(&zs).filter(|(f, _)| **f > 0.8).map(|(_, d)| scale.u(*d)).collect();
+    if us.len() * 2000 <= w * h {
+        return None;
+    }
+    subject_range_of(us)
+}
+
+/// LightCraft Classic: the focal range `s` renders with (`[near end of the blur, near end of the focus, far end of
+/// the focus, far end of the blur]`, [`DepthScale`] units): set by hand, else the subject's with the Transition's
+/// ramp; `None` when neither is known yet.
+pub fn focal_range(s: &DevelopSettings) -> Option<[f64; 4]> {
+    let b = &s.lens_blur;
+    if let Some(r) = b.focus_range.filter(|r| r.iter().all(|v| v.is_finite())) {
+        return Some(sane_range(r));
+    }
+    let [lo, hi] = b.subject_range.filter(|r| r.iter().all(|v| v.is_finite()))?;
+    Some(trapezoid(lo, hi, ramp_of(b.transition)))
+}
+
+/// The trapezoid around the focus `lo..hi` with ramps of `ramp` units.
+fn trapezoid(lo: f64, hi: f64, ramp: f64) -> [f64; 4] {
+    sane_range([lo - ramp, lo, hi, hi + ramp])
+}
+
+/// `r` in order, within -200..300.
+fn sane_range(r: [f64; 4]) -> [f64; 4] {
+    let mut o = r.map(|v| v.clamp(-200.0, 300.0));
+    for i in 1..4 {
+        o[i] = o[i].max(o[i - 1]);
+    }
+    o
+}
+
+/// How far out of focus (0..1, before [`DEPTH_GAIN`] and [`DEPTH_GAMMA`]) depth `u` is for the focal range `r`.
+fn range_coc(r: &[f32; 4], u: f32) -> f32 {
+    if u < r[1] {
+        ((r[1] - u) / (r[1] - r[0]).max(1.0)).clamp(0.0, 1.0)
+    } else if u > r[2] {
+        ((u - r[2]) / (r[3] - r[2]).max(1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 /// `depth` (`side × side` over the whole photo) at each pixel of a `w × h` output of `frame` (bilinear).
 fn sample_depth(depth: &[f32], side: usize, frame: &Frame, w: usize, h: usize) -> Vec<f32> {
@@ -277,12 +462,19 @@ fn depth_of(s: &DevelopSettings) -> Option<(usize, Vec<f32>)> {
     (side > 1 && z.len() == side * side).then_some((side, z))
 }
 
-/// How far out of focus each pixel is by its depth (0..1), for a focus over the depths `zf`.
-fn depth_coc(s: &DevelopSettings, frame: &Frame, w: usize, h: usize, zf: (f32, f32)) -> Option<Vec<f32>> {
+/// How far out of focus each pixel of a `w × h` output of `frame` is by its depth, for the focus `f`: 0..[`DEPTH_GAIN`].
+fn depth_coc(s: &DevelopSettings, frame: &Frame, w: usize, h: usize, f: &DepthFocus) -> Option<Vec<f32>> {
     let (side, z) = depth_of(s)?;
-    let t = if s.lens_blur.transition.is_finite() { (s.lens_blur.transition / 100.0).clamp(0.0, 1.0) as f32 } else { 0.5 };
-    let span = DEPTH_SPAN.0 + (DEPTH_SPAN.1 - DEPTH_SPAN.0) * t * t;
-    Some(sample_depth(&z, side, frame, w, h).into_iter().map(|d| (((zf.0 - d).max(d - zf.1).max(0.0) - DEPTH_BAND) / span).clamp(0.0, 1.0)).collect())
+    // through a table, one entry per bin of the scale
+    let lut: Vec<f32> = (0..RANK_BINS)
+        .map(|i| DEPTH_GAIN * range_coc(&f.range, f.scale.u((i as f32 + 0.5) / RANK_BINS as f32)).powf(DEPTH_GAMMA))
+        .collect();
+    Some(
+        sample_depth(&z, side, frame, w, h)
+            .into_iter()
+            .map(|d| lut[((d.clamp(0.0, 1.0) * RANK_BINS as f32) as usize).min(RANK_BINS - 1)])
+            .collect(),
+    )
 }
 
 impl SubjectEstimate {
@@ -315,13 +507,15 @@ impl SubjectEstimate {
 
 /// The [`SubjectEstimate`] the lens blur of `s` focuses on, when it focuses on the automatic
 /// subject estimate (switched on, no focus mask, no fixed shape) of a photo without a person
-/// matte; `None` otherwise (the focus then needs no whole-photo data).
+/// matte, or has a depth map; `None` otherwise (the focus then needs no whole-photo data).
 pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<SubjectEstimate> {
     if !active(s) {
         return None;
     }
-    let estimated = focus_mask(s).is_none() && s.lens_blur.focus_area(s.crop_center()).is_none() && !mattes.is_some_and(Mattes::selects_subject);
+    let chosen = focus_mask(s).is_some() || s.lens_blur.focus_area(s.crop_center()).is_some();
+    let person = mattes.is_some_and(Mattes::selects_subject);
     let depth = depth_of(s);
+    let estimated = !chosen && !person;
     if !estimated && depth.is_none() {
         return None;
     }
@@ -333,26 +527,51 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     if w == 0 || h == 0 {
         return None;
     }
-    let img = frame.sample(src, w, h);
+    // LightCraft Classic: with a depth map the focal range set by hand, or the subject's stored range, needs nothing
+    // from the photo
+    let stored = depth.as_ref().and_then(|_| {
+        let b = &s.lens_blur;
+        if b.focus_range.is_some() || !chosen { focal_range(s) } else { None }
+    });
+    // (with a stored range the photo itself isn't needed)
+    let img = if depth.is_none() || stored.is_none() { frame.sample(src, w, h) } else { Rgb32f::new(0, 0) };
     let mut plane = Plane::new(0, 0);
-    if estimated {
+    if estimated && depth.is_none() {
         let log_l = img.map(crate::local::log_lum);
         plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
         // the saliency heuristic gives a flat centre about 0.5: in focus too
         plane.data.iter_mut().for_each(|v| *v = smooth(0.25, 0.55, *v));
     }
-    let mut est = SubjectEstimate { plane, frame, estimated, focus_depth: None };
+    let mut est = SubjectEstimate { plane, frame, estimated: estimated && depth.is_none(), depth_focus: None };
     if let Some((side, z)) = depth {
-        // the depth of what is in focus: the median over the whole photo's focus
-        let focus = focus_with(&img, s, &est.frame, mattes, Some(&est));
-        let zs = sample_depth(&z, side, &est.frame, w, h);
-        let mut inside: Vec<f32> = focus.data.iter().zip(&zs).filter(|(f, _)| **f > 0.5).map(|(_, z)| *z).collect();
-        if inside.len() * 2000 > w * h {
-            inside.sort_by(f32::total_cmp);
-            est.focus_depth = Some((inside[inside.len() * 15 / 100], inside[(inside.len() * 85 / 100).min(inside.len() - 1)]));
-        }
+        let scale = DepthScale::of(&z);
+        let range = match stored {
+            Some(r) => Some(r),
+            None => {
+                // what is in focus: the chosen mask or shape, the person matte, else the saliency estimate's core
+                // only (its soft blob covers much of the background)
+                let inside: Plane = if chosen || person {
+                    focus_with(&img, s, &est.frame, mattes, None)
+                } else {
+                    let log_l = img.map(crate::local::log_lum);
+                    let mut a = masks::shape_alpha(&MaskShape::Subject, &est.frame, w, h, &img, &log_l, 0.0, None);
+                    a.data.iter_mut().for_each(|v| *v = if *v > 0.8 { 1.0 } else { 0.0 });
+                    a
+                };
+                let zs = sample_depth(&z, side, &est.frame, w, h);
+                let us: Vec<f32> = inside.data.iter().zip(&zs).filter(|(f, _)| **f > 0.5).map(|(_, d)| scale.u(*d)).collect();
+                (us.len() * 2000 > w * h)
+                    .then(|| subject_range_of(us))
+                    .flatten()
+                    .map(|[lo, hi]| match s.lens_blur.focus_range {
+                        Some(r) => sane_range(r),
+                        None => trapezoid(lo, hi, ramp_of(s.lens_blur.transition)),
+                    })
+            }
+        };
+        est.depth_focus = range.map(|r| DepthFocus { range: r.map(|v| v as f32), scale });
     }
-    (est.estimated || est.focus_depth.is_some()).then_some(est)
+    (est.estimated || est.depth_focus.is_some()).then_some(est)
 }
 
 /// Where the photo's subject most likely is, for a photo whose camera recorded no focus point: the
@@ -399,18 +618,40 @@ pub fn apply_with(
     let at = |v: f64| if v.is_finite() && v > 0.0 { v.round() as usize } else { 0 };
     let origin = frame.view.map_or((0, 0), |v| (at(v.x), at(v.y)));
     let r = radius_px(s, px_per_long);
-    if r >= 0.5 {
+    // LightCraft Classic: with a depth map the blur grows with the distance in depth from the focal range
+    let by_depth = if r >= 0.5 {
+        subject.and_then(|e| e.depth_focus.as_ref()).and_then(|f| crate::timed("lens blur depth", || depth_coc(s, frame, w, h, f)))
+    } else {
+        None
+    };
+    let shape = BokehShape::of(s, frame, w, h);
+    if let Some(mut coc) = by_depth.filter(|c| c.len() == img.data.len()) {
+        let b = &s.lens_blur;
+        let chosen = focus_mask(s).is_some() || b.focus_area(s.crop_center()).is_some();
+        if chosen || !b.focus_strokes.is_empty() || !b.blur_strokes.is_empty() {
+            let log_l = img.map(crate::local::log_lum);
+            // a mask or shape chosen to stay in focus stays sharp whatever its depth
+            if chosen {
+                let keep = focus_with(&*img, &without_brushes(s), frame, mattes, None);
+                coc.iter_mut().zip(&keep.data).for_each(|(c, k)| *c *= 1.0 - k.clamp(0.0, 1.0));
+            }
+            // the Focus brush keeps what it paints sharp, the Blur brush blurs it (last word)
+            if let Some(f) = brush_alpha(&b.focus_strokes, frame, &*img, &log_l, mattes) {
+                coc.iter_mut().zip(&f.data).for_each(|(c, f)| *c *= 1.0 - f.clamp(0.0, 1.0));
+            }
+            if let Some(bl) = brush_alpha(&b.blur_strokes, frame, &*img, &log_l, mattes) {
+                coc.iter_mut().zip(&bl.data).for_each(|(c, b)| *c = c.max(b.clamp(0.0, 1.0) * DEPTH_GAIN));
+            }
+        }
+        coc.iter_mut().for_each(|c| *c = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+        blur(img, &coc, r, boost_of(s.lens_blur.boost), origin, &shape);
+    } else if r >= 0.5 {
         let focus = crate::timed("lens blur focus", || focus_with(img, s, frame, mattes, subject));
         if focus.data.len() == img.data.len() {
             // the blur grows with the distance from what is in focus, as with depth
             let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, transition_px(s, px_per_long), px_per_long, origin));
-            // with a depth map the blur grows with the distance in depth from the focus instead
-            let by_depth = subject.and_then(|e| e.focus_depth).and_then(|zf| depth_coc(s, frame, w, h, zf));
-            let coc: Vec<f32> = match by_depth {
-                Some(d) => focus.data.iter().zip(&d).map(|(f, d)| (1.0 - f) * d).collect(),
-                None => focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect(),
-            };
-            blur(img, &coc, r, boost_of(s.lens_blur.boost), origin);
+            let coc: Vec<f32> = focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect();
+            blur(img, &coc, r, boost_of(s.lens_blur.boost), origin, &shape);
         }
     }
     let ev = s.light.exposure as f32;
@@ -441,8 +682,21 @@ pub fn apply_with(
         if let Some(ramp) = transition_ramp(&sharp, transition_of(a.lens_blur_transition, px_per_long), px_per_long, origin) {
             coc.iter_mut().enumerate().for_each(|(i, c)| *c *= ramp.at(i));
         }
-        blur(img, &coc, r, boost_of(a.lens_blur_boost), origin);
+        blur(img, &coc, r, boost_of(a.lens_blur_boost), origin, &BokehShape::CIRCLE);
     }
+}
+
+/// `s` without the Lens Blur brushes (the focus of the chosen mask or shape alone).
+fn without_brushes(s: &DevelopSettings) -> DevelopSettings {
+    let mut o = s.clone();
+    o.lens_blur.focus_strokes.clear();
+    o.lens_blur.blur_strokes.clear();
+    o
+}
+
+/// The coverage of Brush Refinement `strokes` over `img` (`None` without strokes).
+fn brush_alpha(strokes: &[BrushStroke], frame: &Frame, img: &Rgb32f, log_l: &Plane, mattes: Option<&Mattes>) -> Option<Plane> {
+    (!strokes.is_empty()).then(|| masks::shape_alpha(&MaskShape::Brush { strokes: strokes.to_vec() }, frame, img.width, img.height, img, log_l, 0.0, mattes))
 }
 
 /// How much of the full blur each pixel gets for its distance from the focus: [`EDGE_BLUR`] at
@@ -556,11 +810,11 @@ fn transition_ramp(focus: &Plane, d: f32, px_per_long: f64, origin: (usize, usiz
 /// highlights brightened by `boost` (0..1) before they are spread.
 /// `origin`: where `img`'s pixel (0, 0) sits in the whole output (a zoomed view's window), so the
 /// coarse grids line up with the whole render's.
-fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, origin: (usize, usize)) {
+fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, origin: (usize, usize), shape: &BokehShape) {
     let w = img.width;
     // highlights brightened before they are spread (the bokeh), the rest as it is
     let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * boost * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
-    let levels = levels(img, coc, r, &gain, origin);
+    let levels = levels(img, coc, r, &gain, origin, shape);
     // each pixel between the two levels around its circle of confusion (level 0: the image)
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -621,13 +875,22 @@ struct BandCells {
 /// The [`LEVELS`] levels (level `k`, from 1: radius `k / LEVELS · r` pixels, the disc blur of the
 /// pixels at least that far out of focus), filled in one pass over `img`: each pixel is read and
 /// its `gain` computed once, then added to every level's cells.
-fn levels(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize)) -> Vec<Level> {
-    crate::timed("lens blur levels", || levels_banded(img, coc, r, gain, origin, BAND_ROWS))
+fn levels(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize), shape: &BokehShape) -> Vec<Level> {
+    crate::timed("lens blur levels", || levels_banded(img, coc, r, gain, origin, BAND_ROWS, shape))
 }
 
 /// [`levels`] with bands of at least `min_band` rows. Bands are fixed by the rows (aligned to the
 /// whole output's), not by the threads, so the sums come out the same on any machine.
-fn levels_banded(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize), min_band: usize) -> Vec<Level> {
+#[allow(clippy::too_many_arguments)]
+fn levels_banded(
+    img: &Rgb32f,
+    coc: &[f32],
+    r: f32,
+    gain: &(impl Fn([f32; 3]) -> f32 + Sync),
+    origin: (usize, usize),
+    min_band: usize,
+    shape: &BokehShape,
+) -> Vec<Level> {
     let (w, h) = (img.width, img.height);
     let grids: Vec<Grid> = (1..=LEVELS)
         .map(|k| {
@@ -709,9 +972,196 @@ fn levels_banded(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) ->
                 }
             });
             drop(parts);
-            Level { img: disc(&cells, g.lw, g.lh, g.radius / g.f as f32), f: g.f, shift: g.shift }
+            let rho = g.radius / g.f as f32;
+            let img = if shape.plain() { disc(&cells, g.lw, g.lh, rho) } else { shaped(&cells, g.lw, g.lh, rho, g.f, g.shift, origin, shape) };
+            Level { img, f: g.f, shift: g.shift }
         })
         .collect()
+}
+
+/// LightCraft Classic: the shape of the global blur's kernel: its Bokeh and Cat Eye, and the whole output's size (Cat
+/// Eye turns and grows with the distance from the frame's centre).
+#[derive(Clone, Copy, Debug)]
+struct BokehShape {
+    bokeh: Bokeh,
+    /// 0..1.
+    cat_eye: f32,
+    /// The whole output's size in pixels (a zoomed view's window sits in it at the blur's `origin`).
+    full: (f32, f32),
+}
+
+impl BokehShape {
+    /// The even disc (upstream's kernel).
+    const CIRCLE: BokehShape = BokehShape { bokeh: Bokeh::Circle, cat_eye: 0.0, full: (1.0, 1.0) };
+
+    /// The shape of `s`'s Lens Blur for a `w × h` output of `frame`.
+    fn of(s: &DevelopSettings, frame: &Frame, w: usize, h: usize) -> BokehShape {
+        let b = &s.lens_blur;
+        let cat_eye = if b.cat_eye.is_finite() { (b.cat_eye / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let full = frame.view.map_or((w as f32, h as f32), |v| (v.full_w as f32, v.full_h as f32));
+        BokehShape { bokeh: b.bokeh, cat_eye, full }
+    }
+
+    /// Whether this is the even disc, which [`disc`] blurs.
+    fn plain(&self) -> bool {
+        self.bokeh == Bokeh::Circle && self.cat_eye <= 0.0
+    }
+}
+
+/// [`BokehShape`]'s weight at `(x, y)` in units of the kernel's radius (0 outside it).
+fn bokeh_weight(b: Bokeh, x: f32, y: f32) -> f32 {
+    let r2 = x * x + y * y;
+    match b {
+        Bokeh::Circle => (r2 <= 1.0) as u8 as f32,
+        // a soap bubble: the rim bright, as a lens with strong spherical aberration renders a light
+        Bokeh::Bubble => {
+            if r2 <= 1.0 { 1.0 + 2.5 * r2 * r2 * r2 } else { 0.0 }
+        }
+        // five straight blades: a pentagon (a corner up) of the disc's area
+        Bokeh::Blade => {
+            const R: f32 = 1.149;
+            let apothem = R * (std::f32::consts::PI / 5.0).cos();
+            let inside = (0..5).all(|k| {
+                let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI / 5.0 + k as f32 * std::f32::consts::TAU / 5.0;
+                x * a.cos() - y * a.sin() <= apothem
+            });
+            inside as u8 as f32
+        }
+        // a mirror lens: a ring, its hole 0.6 of it
+        Bokeh::Ring => (r2 <= 1.0 && r2 >= 0.36) as u8 as f32,
+        // an anamorphic lens: an upright oval
+        Bokeh::Anamorphic => ((x / 0.62) * (x / 0.62) + y * y <= 1.0) as u8 as f32,
+    }
+}
+
+/// One row piece of a kernel: on row `dy`, cells `x0..x1` (relative to the pixel), each weighted `w`.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    dy: isize,
+    x0: isize,
+    x1: isize,
+    w: f64,
+}
+
+/// The kernel of `b` at radius `rho` cells, cut by the disc around `cut` (in units of `rho`) when given (Cat Eye), as
+/// runs of even weight; cells on the edge get the share of them inside.
+fn kernel(b: Bokeh, rho: f32, cut: Option<(f32, f32)>) -> Vec<Run> {
+    const SS: usize = 4;
+    let rho = if rho.is_finite() { rho.max(0.25) } else { 0.25 };
+    let n = rho.ceil() as isize + 1;
+    let mut runs = Vec::new();
+    for dy in -n..=n {
+        let mut row: Vec<f64> = Vec::with_capacity((2 * n + 1) as usize);
+        for dx in -n..=n {
+            let mut acc = 0.0f32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let (px, py) = ((dx as f32 - 0.5 + (sx as f32 + 0.5) / SS as f32) / rho, (dy as f32 - 0.5 + (sy as f32 + 0.5) / SS as f32) / rho);
+                    let kept = cut.is_none_or(|(cx, cy)| (px - cx) * (px - cx) + (py - cy) * (py - cy) <= 1.0);
+                    if kept {
+                        acc += bokeh_weight(b, px, py);
+                    }
+                }
+            }
+            row.push(f64::from(acc) / (SS * SS) as f64);
+        }
+        // runs of (nearly) the same weight
+        let mut x = 0usize;
+        while x < row.len() {
+            let w = row[x];
+            let mut e = x + 1;
+            while e < row.len() && (row[e] - w).abs() <= 0.02 * w.max(1e-9) {
+                e += 1;
+            }
+            if w > 1e-6 {
+                let mean = row[x..e].iter().sum::<f64>() / (e - x) as f64;
+                runs.push(Run { dy, x0: x as isize - n, x1: e as isize - n, w: mean });
+            }
+            x = e;
+        }
+    }
+    runs
+}
+
+/// Cat Eye kernels: by direction ([`CAT_ANGLES`]) and distance from the centre ([`CAT_STEPS`]).
+const CAT_ANGLES: usize = 16;
+const CAT_STEPS: usize = 3;
+
+/// [`disc`] for a [`BokehShape`] other than the plain disc. `f`, `shift` and `origin` place the grid's cells in the
+/// whole output, for Cat Eye.
+#[allow(clippy::too_many_arguments)]
+fn shaped(cells: &[[f32; 4]], lw: usize, lh: usize, rho: f32, f: usize, shift: (usize, usize), origin: (usize, usize), shape: &BokehShape) -> Rgb32f {
+    let stride = lw + 1;
+    let mut pre = vec![[0f64; 4]; stride * lh];
+    crate::for_rows(&mut pre, stride, |y, p| {
+        let Some(row) = cells.get(y * lw..(y + 1) * lw) else { return };
+        let mut acc = [0f64; 4];
+        for (x, c) in row.iter().enumerate() {
+            for ch in 0..4 {
+                acc[ch] += c[ch] as f64;
+            }
+            if let Some(slot) = p.get_mut(x + 1) {
+                *slot = acc;
+            }
+        }
+    });
+    let rho = if rho.is_finite() { rho.clamp(0.0, lw.max(lh) as f32 + 1.0) } else { 0.0 };
+    // the kernels: the shape, then (Cat Eye) the shape cut by a disc moved out from the centre, more toward the corners
+    let mut kernels = vec![kernel(shape.bokeh, rho, None)];
+    if shape.cat_eye > 0.0 {
+        for step in 1..=CAT_STEPS {
+            for a in 0..CAT_ANGLES {
+                let ang = a as f32 / CAT_ANGLES as f32 * std::f32::consts::TAU;
+                let d = 1.1 * shape.cat_eye * step as f32 / CAT_STEPS as f32;
+                kernels.push(kernel(shape.bokeh, rho, Some((d * ang.cos(), d * ang.sin()))));
+            }
+        }
+    }
+    let (fw, fh) = (shape.full.0.max(1.0), shape.full.1.max(1.0));
+    let half_diag = (fw * fw + fh * fh).sqrt() * 0.5;
+    let fz = f as f32;
+    let which = |cx: usize, cy: usize| -> usize {
+        if kernels.len() == 1 {
+            return 0;
+        }
+        // the cell's centre in the whole output
+        let px = (cx as f32 + 0.5) * fz - shift.0 as f32 + origin.0 as f32 - fw * 0.5;
+        let py = (cy as f32 + 0.5) * fz - shift.1 as f32 + origin.1 as f32 - fh * 0.5;
+        let m = ((px * px + py * py).sqrt() / half_diag).clamp(0.0, 1.0);
+        let step = (m * CAT_STEPS as f32).round() as usize;
+        if step == 0 {
+            return 0;
+        }
+        let a = py.atan2(px).rem_euclid(std::f32::consts::TAU);
+        let ai = ((a / std::f32::consts::TAU * CAT_ANGLES as f32).round() as usize) % CAT_ANGLES;
+        1 + (step.min(CAT_STEPS) - 1) * CAT_ANGLES + ai
+    };
+    let mut out = Rgb32f::new(lw, lh);
+    let (lwi, lhi) = (lw as isize, lh as isize);
+    crate::for_rows(&mut out.data, lw, |y, row| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let runs = &kernels[which(x, y)];
+            let x = x as isize;
+            let mut acc = [0f64; 4];
+            for run in runs {
+                let yy = y as isize + run.dy;
+                if yy < 0 || yy >= lhi {
+                    continue;
+                }
+                let base = yy as usize * stride;
+                let (a, b) = ((x + run.x0).clamp(0, lwi), (x + run.x1).clamp(0, lwi));
+                if a < b
+                    && let (Some(pa), Some(pb)) = (pre.get(base + a as usize), pre.get(base + b as usize))
+                {
+                    for ch in 0..4 {
+                        acc[ch] += run.w * (pb[ch] - pa[ch]);
+                    }
+                }
+            }
+            *px = if acc[3] > 0.0 { std::array::from_fn(|c| (acc[c] / acc[3]) as f32) } else { [0.0; 3] };
+        }
+    });
+    out
 }
 
 /// Grid scale and dimensions for one disc level, bounded even when a window's grid is offset.
@@ -1286,7 +1736,7 @@ mod tests {
         let coc: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 / w as f32 + (i / w) as f32 / h as f32) / 2.0).collect();
         let (r, origin) = (200.0, (37, 53));
         let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * 0.7 * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
-        let merged = levels_banded(&img, &coc, r, &gain, origin, 7);
+        let merged = levels_banded(&img, &coc, r, &gain, origin, 7, &BokehShape::CIRCLE);
         assert_eq!(merged.len(), LEVELS);
         let mut scales = Vec::new();
         for (i, m) in merged.iter().enumerate() {
@@ -1321,5 +1771,165 @@ mod tests {
         let mut img = Rgb32f { width: 10, height: 10, data: vec![[0.5; 3]; 7] };
         apply(&mut img, &s, &frame(&s, 10, 10), 10.0, None);
         assert_eq!(img.data.len(), 7);
+    }
+
+    /// LightCraft Classic: settings with a depth map whose left half is near (the subject) and right half far.
+    fn depth_scene(amount: f64) -> DevelopSettings {
+        let mut s = on(amount);
+        let side = 64;
+        let depth: Vec<f32> = (0..side * side).map(|i| if i % side < side / 2 { 0.9 } else { 0.1 }).collect();
+        s.lens_blur.depth = Some(lightcraft_develop::SegMask::from_depth(side, &depth));
+        s
+    }
+
+    /// Stripe contrast around `(x, y)` (how much detail a blur left).
+    fn detail_at(o: &Rgb32f, x: usize, y: usize) -> f32 {
+        let v: Vec<f32> = (x - 8..x + 8).map(|x| o.get(x, y)[1]).collect();
+        v.iter().fold(f32::MIN, |a, b| a.max(*b)) - v.iter().fold(f32::MAX, |a, b| a.min(*b))
+    }
+
+    /// The depth scale is the share of the photo nearer than a depth: 0 nearest .. 100 farthest, and its inverse
+    /// gives the depth back.
+    #[test]
+    fn depth_scale_ranks_the_map() {
+        let depth: Vec<f32> = (0..1000).map(|i| i as f32 / 999.0).collect();
+        let sc = DepthScale::of(&depth);
+        assert!(sc.u(1.0) < 1.0 && sc.u(0.0) > 99.0, "{} {}", sc.u(1.0), sc.u(0.0));
+        assert!((sc.u(0.25) - 75.0).abs() < 1.0, "{}", sc.u(0.25));
+        let mut last = 101.0;
+        for i in 0..=100 {
+            let u = sc.u(i as f32 / 100.0);
+            assert!(u <= last + 1e-4, "falls as the depth comes nearer");
+            last = u;
+        }
+        assert!((sc.d(40.0) - 0.6).abs() < 0.01, "{}", sc.d(40.0));
+        // a flat map, and hostile values
+        let flat = DepthScale::of(&[0.5; 16]);
+        assert!(flat.u(0.9) <= 0.0 + 1e-3 && flat.u(0.1) >= 100.0 - 1e-3);
+        assert!(DepthScale::of(&[]).u(f32::NAN).is_finite());
+        assert_eq!(subject_range_of(vec![]), None);
+        // the subject's near end snaps to 0: nothing in front of it blurs
+        assert_eq!(subject_range_of((0..100).map(|i| 5.0 + i as f32 * 0.3).collect()), Some([0.0, f64::from(5.0 + 94.0 * 0.3f32)]));
+        assert_eq!(ramp_of(50.0), 80.0);
+        assert_eq!(ramp_of(f64::NAN), ramp_of(LensBlur::DEFAULT_TRANSITION));
+    }
+
+    /// With a depth map the subject's depth stays sharp and what lies far behind it blurs, by the stored Subject
+    /// Range; a focal range set by hand moves the focus to the far side.
+    #[test]
+    fn a_depth_map_blurs_by_depth_from_the_subject() {
+        let (w, h) = (240, 120);
+        let img = Rgb32f::from_fn(w, h, |x, _| if (x / 4) % 2 == 0 { [0.3; 3] } else { [0.1; 3] });
+        let mut s = depth_scene(100.0);
+        // the near half is the nearest 50 % of the photo
+        s.lens_blur.subject_range = Some([0.0, 45.0]);
+        let render = |s: &DevelopSettings| {
+            let f = frame(s, w, h);
+            let est = subject_estimate(&img, s, None);
+            assert!(est.as_ref().is_some_and(|e| e.depth_focus.is_some()), "depth focus");
+            let mut o = img.clone();
+            apply_with(&mut o, s, &f, w as f64, None, est.as_ref());
+            o
+        };
+        let o = render(&s);
+        assert!(detail_at(&o, 50, 60) > 0.19, "near: sharp {}", detail_at(&o, 50, 60));
+        assert!(detail_at(&o, 200, 60) < 0.05, "far: blurred {}", detail_at(&o, 200, 60));
+        // the focus on the far half
+        let mut far = s.clone();
+        far.lens_blur.focus_range = Some([40.0, 60.0, 100.0, 120.0]);
+        let o = render(&far);
+        assert!(detail_at(&o, 200, 60) > 0.19 && detail_at(&o, 50, 60) < 0.05, "{} {}", detail_at(&o, 200, 60), detail_at(&o, 50, 60));
+        // the Focus brush keeps a far spot sharp
+        let mut brushed = s.clone();
+        brushed.lens_blur.focus_strokes = vec![BrushStroke {
+            points: vec![Point::new(0.8, 0.5)],
+            size: 0.1,
+            ..BrushStroke::default()
+        }];
+        let o = render(&brushed);
+        assert!(detail_at(&o, 192, 60) > 0.12, "brushed: {}", detail_at(&o, 192, 60));
+        // without a stored range, the range comes from the subject estimate's core, and nothing is blurred all over
+        let mut est = s.clone();
+        est.lens_blur.subject_range = None;
+        let f = frame(&est, w, h);
+        let mut o = img.clone();
+        apply_with(&mut o, &est, &f, w as f64, None, subject_estimate(&img, &est, None).as_ref());
+        assert!(o.data.iter().all(|c| c.iter().all(|v| v.is_finite())));
+    }
+
+    /// Hostile focal ranges and depth maps never panic or leave non-finite pixels.
+    #[test]
+    fn hostile_depth_settings_never_panic() {
+        let (w, h) = (64, 48);
+        let img = Rgb32f::from_fn(w, h, |x, y| [(x % 3) as f32 * 0.2, (y % 5) as f32 * 0.1, 0.3]);
+        for r in [[f64::NAN; 4], [300.0, 0.0, -5.0, 1e300], [50.0; 4], [-1e9, -1e9, 1e9, 1e9]] {
+            for t in [f64::NAN, -10.0, 0.0, 1e9] {
+                let mut s = depth_scene(100.0);
+                s.lens_blur.focus_range = Some(r);
+                s.lens_blur.subject_range = Some([f64::INFINITY, -3.0]);
+                s.lens_blur.transition = t;
+                s.lens_blur.cat_eye = 1e9;
+                s.lens_blur.bokeh = Bokeh::Ring;
+                let f = frame(&s, w, h);
+                let mut o = img.clone();
+                apply_with(&mut o, &s, &f, w as f64, None, subject_estimate(&img, &s, None).as_ref());
+                assert!(o.data.iter().all(|c| c.iter().all(|v| v.is_finite())), "{r:?} {t}");
+            }
+        }
+    }
+
+    /// Each Bokeh shape spreads an out-of-focus light into its own shape, keeping its energy: a ring has a hole,
+    /// the anamorphic oval is taller than wide, the bubble's rim is brighter than its middle.
+    #[test]
+    fn bokeh_shapes_spread_a_light_into_their_shape() {
+        let (w, h) = (200, 200);
+        let spread = |b: Bokeh| {
+            let mut s = on(100.0);
+            s.masks.push(centre_mask(7, 0.02));
+            s.lens_blur.focus_mask = Some(7);
+            s.lens_blur.bokeh = b;
+            let mut img = Rgb32f::filled(w, h, [0.0; 3]);
+            img.set(40, 40, [100.0; 3]);
+            apply(&mut img, &s, &frame(&s, w, h), w as f64, None);
+            img
+        };
+        let disc = spread(Bokeh::Circle);
+        let total = |o: &Rgb32f| o.data.iter().map(|c| c[1]).sum::<f32>();
+        for b in Bokeh::ALL {
+            let o = spread(b);
+            assert!((total(&o) - total(&disc)).abs() < 0.08 * total(&disc), "{b:?} keeps its energy: {} vs {}", total(&o), total(&disc));
+        }
+        // (the disc is 7 px across at this size)
+        let ring = spread(Bokeh::Ring);
+        assert!(ring.get(40, 40)[1] < 0.5 * ring.get(40, 34)[1].max(ring.get(46, 40)[1]), "ring: hole {} rim {}", ring.get(40, 40)[1], ring.get(40, 34)[1]);
+        let oval = spread(Bokeh::Anamorphic);
+        assert!(oval.get(40, 34)[1] > 2.0 * oval.get(34, 40)[1], "oval: tall {} wide {}", oval.get(40, 34)[1], oval.get(34, 40)[1]);
+        let bubble = spread(Bokeh::Bubble);
+        assert!(bubble.get(40, 35)[1] > 1.3 * bubble.get(40, 40)[1], "bubble rim {} middle {}", bubble.get(40, 35)[1], bubble.get(40, 40)[1]);
+        let blade = spread(Bokeh::Blade);
+        assert!(blade != disc, "the blades change the disc");
+    }
+
+    /// Cat Eye cuts the bokeh of a light near the corner into a cat's eye; in the middle the disc stays whole.
+    #[test]
+    fn cat_eye_cuts_the_bokeh_toward_the_corners() {
+        let (w, h) = (300, 300);
+        let spread = |cat: f64, px: usize, py: usize| {
+            let mut s = on(100.0);
+            s.masks.push(centre_mask(7, 0.01));
+            s.lens_blur.focus_mask = Some(7);
+            s.lens_blur.cat_eye = cat;
+            s.lens_blur.focus_strokes.clear();
+            let mut img = Rgb32f::filled(w, h, [0.0; 3]);
+            img.set(px, py, [100.0; 3]);
+            apply(&mut img, &s, &frame(&s, w, h), w as f64, None);
+            img
+        };
+        let lit = |o: &Rgb32f| o.data.iter().filter(|c| c[1] > 0.01).count();
+        let (whole, cut) = (spread(0.0, 30, 30), spread(100.0, 30, 30));
+        assert!(lit(&cut) < lit(&whole) * 85 / 100, "the corner's disc is cut: {} vs {}", lit(&cut), lit(&whole));
+        let (mid_whole, mid_cut) = (spread(0.0, 150, 150), spread(100.0, 150, 150));
+        // (the middle is in focus here: no spread either way)
+        assert_eq!(lit(&mid_whole), lit(&mid_cut));
     }
 }

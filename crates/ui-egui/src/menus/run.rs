@@ -143,6 +143,16 @@ fn parent_param(p: &Value) -> Option<u64> {
 /// `file.addPhotos` / `file.addFolder` / `file.addFromDevice` `{album?}`: the review of the scan
 /// just started opens with that album chosen (an album's context menu ▸ Import ▸ …). An error
 /// means another scan is running.
+/// LightCraft Classic: File ▸ Import opens Lightroom Classic's import window at once and scans `paths` in it
+/// (`dialogs::import::classic::open`). `None` outside the Classic layout, or for a scripted import into an album
+/// (the upstream review's flow).
+fn classic_import(app: &mut LightcraftApp, p: &Value, paths: Vec<String>, device_root: Option<String>) -> Option<Result<Value, String>> {
+    if !crate::classic::layout::on(app) || p.get("album").is_some() {
+        return None;
+    }
+    Some(crate::dialogs::import::classic::open(app, paths, device_root))
+}
+
 fn import_into_album(app: &mut LightcraftApp, p: &Value, r: Result<Value, String>) -> Result<Value, String> {
     if r.is_ok()
         && let Some(t) = &mut app.scan
@@ -359,6 +369,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "develop.auto" {
         return Some(crate::auto_settings::command(app, p));
     }
+    // LightCraft Classic: O steps through Lightroom's crop guides, Aspect Ratios included
+    if id == "view.cropOverlay" && let Some(r) = crate::classic::shell::cycle_crop_overlay(app) {
+        return Some(r);
+    }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
@@ -561,6 +575,18 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "classic.nextSetting" => crate::classic::keys::step_setting(app, 1),
         "classic.previousSetting" => crate::classic::keys::step_setting(app, -1),
         "classic.deleteRejected" => crate::classic::keys::delete_rejected(app),
+        // LightCraft Classic: cards put in (the identity plate's notice) and the library's backups
+        "classic.cards.check" => crate::classic::cards::check(app, p),
+        "classic.cards.import" => crate::classic::cards::import(app, p.get("index").and_then(Value::as_u64).map_or(usize::MAX, |k| k as usize).min(app.classic_cards.shown.len().saturating_sub(1))),
+        "classic.cards.dismiss" => crate::classic::cards::dismiss(app, p.get("index").and_then(Value::as_u64).map_or(usize::MAX, |k| k as usize).min(app.classic_cards.shown.len().saturating_sub(1))),
+        "classic.cards.forget" => Ok(json!({"forgotten": crate::classic::cards::forget(app)})),
+        "classic.catalog.settings" => {
+            app.ui.dialog = Some(Dialog::Settings { tab: "catalog".into() });
+            Ok(Value::Null)
+        }
+        "classic.catalog.status" => Ok(crate::classic::backup::state(app)),
+        "classic.catalog.atQuit" => Ok(crate::classic::backup::at_quit(app)),
+        "classic.catalog.sheet" => crate::classic::backup::answer(app, p.get("answer").and_then(Value::as_str).unwrap_or("")),
         "view.gridToggle" => {
             app.ui.view = if app.ui.view == ViewMode::PhotoGrid { ViewMode::SquareGrid } else { ViewMode::PhotoGrid };
             Ok(Value::Null)
@@ -884,7 +910,8 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
     let r: Result<Value, String> = match id {
         "app.settings" => {
             let tab = p.get("tab").and_then(Value::as_str).unwrap_or("general");
-            if !crate::panels::settings::TABS.iter().any(|(id, _)| *id == tab) {
+            let classic_tab = crate::classic::layout::on(app) && crate::panels::settings::CLASSIC_TABS.iter().any(|(id, _)| *id == tab);
+            if !classic_tab && !crate::panels::settings::TABS.iter().any(|(id, _)| *id == tab) {
                 let tabs: Vec<&str> = crate::panels::settings::TABS.iter().map(|(id, _)| *id).collect();
                 return Some(Err(format!("unknown settings tab `{tab}` ({})", tabs.join("|"))));
             }
@@ -896,6 +923,8 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
         "app.recentLibraries" => crate::panels::settings::recent_libraries(app, p),
         "app.clearRecentLibraries" => crate::panels::settings::recent_libraries(app, &json!({"clear": true})),
         "app.displayProfile" => crate::panels::settings::display_profile(app, p),
+        // LightCraft Classic: the library is a folder, and backs up into a tested zip (Settings ▸ Catalog)
+        "file.backupLibrary" if crate::classic::layout::on(app) && app.services.backup_library.is_none() => crate::classic::backup::back_up_now(app),
         "file.backupLibrary" | "file.restoreLibrary" => {
             let action = if id == "file.backupLibrary" { app.services.backup_library.as_mut() } else { app.services.restore_library.as_mut() };
             match action {
@@ -1757,12 +1786,15 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             // {page?, still?, close?}: LightCraft Classic's setup, from its first page or `page`
             if p.get("close").and_then(Value::as_bool) == Some(true) {
                 app.ui.classic_setup = None;
+                Ok(json!({"open": false}))
             } else {
-                let page = p.get("page").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let still = p.get("still").and_then(Value::as_bool) == Some(true);
-                app.ui.classic_setup = Some(if still { crate::classic::setup::Setup::still(page) } else { crate::classic::setup::Setup::at(page) });
+                // a page by number or by name ("byom", "cameras", "home"…)
+                crate::classic::setup::page_of(p.get("page")).map(|page| {
+                    let still = p.get("still").and_then(Value::as_bool) == Some(true);
+                    app.ui.classic_setup = Some(if still { crate::classic::setup::Setup::still(page) } else { crate::classic::setup::Setup::at(page) });
+                    json!({"open": true, "page": page})
+                })
             }
-            Ok(json!({"open": app.ui.classic_setup.is_some()}))
         }
         "app.whatsNew" => {
             app.ui.dialog = Some(Dialog::WhatsNew);
@@ -1792,6 +1824,8 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             }
             let paths = match p.get("paths").and_then(Value::as_array) {
                 Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                // LightCraft Classic: the import window opens with nothing picked yet (its Source panel picks)
+                None if crate::classic::layout::on(app) => return classic_import(app, p, Vec::new(), None),
                 None => {
                     let req = PickRequest::files(None, crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
                     match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_files.as_mut().map(|f| f())) {
@@ -1802,6 +1836,9 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             };
             if paths.is_empty() {
                 return Some(Ok(Value::Null));
+            }
+            if let Some(r) = classic_import(app, p, paths.clone(), None) {
+                return Some(r);
             }
             // review first: the import dialog lists what was found
             let r = crate::import::open(app, paths);
@@ -1891,6 +1928,10 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                     None => return Some(Err("no camera or memory card found".into())),
                 },
             };
+            let root = lightcraft_engine::devices::devices().into_iter().find(|d| d.path == path || d.root == path).map_or_else(|| path.clone(), |d| d.root);
+            if let Some(r) = classic_import(app, p, vec![path.clone()], Some(root)) {
+                return Some(r);
+            }
             let r = crate::import::open(app, vec![path]);
             // only the scan just started (an error means another scan is running)
             if r.is_ok()
@@ -1913,6 +1954,9 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             };
             match path {
                 Some(path) => {
+                    if let Some(r) = classic_import(app, p, vec![path.clone()], None) {
+                        return Some(r);
+                    }
                     let r = crate::import::open(app, vec![path]);
                     import_into_album(app, p, r)
                 }

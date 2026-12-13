@@ -15,10 +15,49 @@ pub mod layout;
 pub mod lrc;
 pub mod mask_icons;
 pub mod about;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup;
+/// (the web has no library folder to back up)
+#[cfg(target_arch = "wasm32")]
+pub mod backup {
+    use crate::LightcraftApp;
+    use serde_json::Value;
+    #[derive(Default)]
+    pub struct Backup;
+    pub fn tick(_: &mut LightcraftApp, _: &egui::Context) {}
+    pub fn may_close(_: &mut LightcraftApp) -> bool {
+        true
+    }
+    pub fn show(_: &mut LightcraftApp, _: &egui::Context) {}
+    pub fn plate_line(_: &LightcraftApp) -> Option<String> {
+        None
+    }
+    pub fn settings_page(_: &mut LightcraftApp, ui: &mut egui::Ui, t: &crate::theme::Tokens) {
+        crate::panels::settings::hint(ui, t, crate::i18n::tr("The web version keeps its library in the browser: there is nothing to back up here."));
+    }
+    pub fn state(_: &LightcraftApp) -> Value {
+        Value::Null
+    }
+    pub fn answer(_: &mut LightcraftApp, _: &str) -> Result<Value, String> {
+        Err("not available here".into())
+    }
+    pub fn at_quit(_: &mut LightcraftApp) -> Value {
+        Value::Null
+    }
+    pub fn library(_: &LightcraftApp) -> Option<std::path::PathBuf> {
+        None
+    }
+    pub fn back_up_now(_: &mut LightcraftApp) -> Result<Value, String> {
+        Err("not available here".into())
+    }
+}
+pub mod cards;
 pub mod copy;
+pub mod film;
 pub mod import;
 pub mod keys;
 pub mod setup;
+pub mod setup_icons;
 pub mod shell;
 pub mod wheel;
 
@@ -177,8 +216,9 @@ pub(crate) struct RowGeometry {
 }
 
 /// Lightroom Classic's face over a framework slider row: the row keeps the framework's behaviour (drag, keys, typed
-/// values, reset) and shows Classic's groove, thumb and plain value.
-pub(crate) fn paint_row(ui: &egui::Ui, g: RowGeometry, kind: &lightcraft_develop::Track, enabled: bool, shown: &str) {
+/// values, reset) and shows Classic's groove, thumb and plain value. `glide` is the row's own id: it keeps the thumb's
+/// glide.
+pub(crate) fn paint_row(ui: &egui::Ui, g: RowGeometry, glide: egui::Id, kind: &lightcraft_develop::Track, enabled: bool, shown: &str) {
     use egui::pos2;
     let body = rgb(0x505050);
     let right = g.value.map_or(g.slider.right(), |v| v.right());
@@ -194,8 +234,11 @@ pub(crate) fn paint_row(ui: &egui::Ui, g: RowGeometry, kind: &lightcraft_develop
     let hot = enabled && ui.rect_contains_pointer(g.slider);
     // The handle glides to a value that changed under it (a reset, a preset, undo, a typed number), as Lightroom's
     // does; under the pointer's own drag it follows at once
-    let target = g.thumb.center().x;
-    let key = egui::Id::unique(("classic-thumb-glide", g.slider.left().to_bits(), g.slider.top().to_bits(), g.slider.width().to_bits()));
+    // Remembered per row (`glide`, the row's own id) and along its track, never by where the row is on screen: a
+    // panel that scrolls brings a row to where another one was, and keyed by place it would glide from that row's
+    // thumb. Kept from the track's left end, so a row that only moves (a scroll, a panel resize) never glides.
+    let target = g.thumb.center().x - g.slider.left();
+    let key = glide.with("classic-thumb-glide");
     let held = ui.input(|i| i.pointer.any_down());
     let last = ui.data_mut(|d| d.get_temp::<f32>(key));
     let x = match last {
@@ -209,7 +252,7 @@ pub(crate) fn paint_row(ui: &egui::Ui, g: RowGeometry, kind: &lightcraft_develop
         _ => target,
     };
     ui.data_mut(|d| d.insert_temp(key, x));
-    paint_slider(ui, g.slider.shrink2(egui::vec2(half, 0.0)), kind, enabled, x, hot);
+    paint_slider(ui, g.slider.shrink2(egui::vec2(half, 0.0)), kind, enabled, g.slider.left() + x, hot);
 }
 
 /// The Classic theme's shape in the framework: an upright slider knob, as Lightroom Classic's.

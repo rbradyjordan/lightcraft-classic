@@ -128,6 +128,10 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     if app.quit_confirmed {
         return true;
     }
+    // LightCraft Classic: a background backup stops without a question; one due at quit asks first (its sheet)
+    if crate::classic::layout::on(app) && !crate::classic::backup::may_close(app) {
+        return false;
+    }
     // before the library is touched: a Cancel here keeps working with it
     let running = app.session.activity.running_cancellable();
     let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
