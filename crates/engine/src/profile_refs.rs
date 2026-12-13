@@ -83,6 +83,14 @@ pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
             return Resolved::Imported(p.id.clone());
         }
     }
+    // LightCraft Classic: a look that came in with a photo's or a preset's own settings ([`adopt_embedded_look`]) is
+    // registered before the library lists it
+    if !name.is_empty() {
+        let id = adopted_id(look.get("name").and_then(Value::as_str).unwrap_or_default(), look.get("group").and_then(Value::as_str));
+        if lightcraft_pipeline::lut::get(&id).is_some() {
+            return Resolved::Imported(id);
+        }
+    }
     if let Some((_, ours)) = BASIC.iter().find(|(theirs, _)| *theirs == name) {
         return Resolved::BuiltIn((*ours).to_string());
     }
@@ -201,5 +209,182 @@ mod tests {
         let props = lightcraft_meta::parse_xmp(x).unwrap().properties;
         assert_eq!(look_ref(&props), Some(json!({"name": "mb1 profile", "amount": 75.0, "group": "Erich McVey B&W Profiles", "uuid": "0a1b2c"})));
         assert_eq!(look_ref(&Props::new()), None);
+    }
+}
+
+/// The profile group a look's own group name gives (as `profile.import` names it).
+fn adopted_group(group: Option<&str>) -> String {
+    crate::preset_import::group_from_dir(group.unwrap_or_default()).unwrap_or_else(|| "Imported".into())
+}
+
+/// The profile id of the look `name` in `group`: the one `profile.import` gives the profile's own file.
+fn adopted_id(name: &str, group: Option<&str>) -> String {
+    format!("lut:{}", crate::presets::slug(&format!("{}-{name}", adopted_group(group))))
+}
+
+/// A look adopted from a photo's own settings, waiting to be written into the library ([`persist_adopted`]).
+struct Adopted {
+    id: String,
+    name: String,
+    group: String,
+    cube: String,
+}
+
+#[cfg(not(test))]
+static ADOPTED: std::sync::Mutex<Vec<Adopted>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(test))]
+fn with_adopted<R>(f: impl FnOnce(&mut Vec<Adopted>) -> R) -> Option<R> {
+    ADOPTED.lock().ok().map(|mut w| f(&mut w))
+}
+
+// (tests run side by side in one process: each thread has its own list, so one test's look isn't written into
+// another's library)
+#[cfg(test)]
+thread_local! {
+    static ADOPTED: std::cell::RefCell<Vec<Adopted>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn with_adopted<R>(f: impl FnOnce(&mut Vec<Adopted>) -> R) -> Option<R> {
+    ADOPTED.with(|w| w.try_borrow_mut().ok().map(|mut w| f(&mut w)))
+}
+
+/// LightCraft Classic: use the Look a photo's XMP carries (colour table, amount and the profile's own settings), as
+/// Lightroom does where the profile isn't installed. The table is registered as a profile under the id an import of
+/// the profile's file would give it, so the two are one profile; the library's copy is written by the next command
+/// ([`persist_adopted`]). The profile's settings are added to the photo's Light, Presence and colour sliders (it has
+/// its own under Lightroom's; here there is one set) and fill in what the photo doesn't state.
+/// Returns the look's name when `partial` was changed.
+pub fn adopt_embedded_look(xmp: &str, partial: &mut Value, target: crate::crs::Target) -> Option<String> {
+    let look = crate::adobe_table::embedded_look(xmp)?;
+    let group = adopted_group(look.group.as_deref());
+    let id = adopted_id(&look.name, look.group.as_deref());
+    if lightcraft_pipeline::lut::get(&id).is_none() {
+        lightcraft_pipeline::lut::register(&id, lightcraft_pipeline::lut::Lut3d::parse_cube(&look.cube).ok()?);
+    }
+    with_adopted(|waiting| {
+        if !waiting.iter().any(|a| a.id == id) {
+            waiting.push(Adopted { id: id.clone(), name: look.name.clone(), group: group.clone(), cube: look.cube.clone() });
+        }
+    });
+    let own = crate::crs::to_partial(&look.params, target);
+    merge_look_settings(partial, &own, "");
+    let mut reference = json!({"name": look.name, "amount": look.amount});
+    if let Some(g) = &look.group {
+        reference["group"] = json!(g);
+    }
+    if !partial.is_object() {
+        *partial = json!({});
+    }
+    partial["profile"] = json!({"id": id, "amount": look.amount, "look": reference});
+    Some(look.name)
+}
+
+/// Merge a look's own settings `own` into a photo's: the sliders that add (Light, Presence, Vibrance and
+/// Saturation) are summed and held to the slider's range, a linear tone curve gives way to the look's, and
+/// everything else is taken only where the photo states nothing.
+fn merge_look_settings(photo: &mut Value, own: &Value, path: &str) {
+    let (Some(o), Some(p)) = (own.as_object(), photo.as_object_mut()) else { return };
+    for (k, v) in o {
+        let here = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+        let adds = here.starts_with("light.") || here.starts_with("presence.") || matches!(here.as_str(), "color.vibrance" | "color.saturation");
+        match p.get_mut(k) {
+            None => {
+                p.insert(k.clone(), v.clone());
+            }
+            Some(mine) if mine.is_object() && v.is_object() => merge_look_settings(mine, v, &here),
+            Some(mine) if adds => {
+                if let (Some(a), Some(b)) = (mine.as_f64(), v.as_f64()) {
+                    let limit = if here == "light.exposure" { 5.0 } else { 100.0 };
+                    *mine = json!((a + b).clamp(-limit, limit));
+                }
+            }
+            // a straight line from black to white is no curve
+            Some(mine) if here.starts_with("curve.") && mine.as_array().is_some_and(|a| a.len() <= 2) => *mine = v.clone(),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Write the looks adopted from photos' settings since the last call into the library: a copy of each table in
+/// `Profiles/` and an entry in the profile list, so they are there when the library opens again.
+pub fn persist_adopted(s: &mut Session) {
+    let waiting = match with_adopted(std::mem::take) {
+        Some(w) if !w.is_empty() => w,
+        _ => return,
+    };
+    let dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Profiles"));
+    let mut added = false;
+    for a in waiting {
+        if s.lut_profiles.iter().any(|p| p.id == a.id) {
+            continue;
+        }
+        let file = match &dir {
+            Some(d) => {
+                let f = d.join(format!("{}.cube", a.id.trim_start_matches("lut:")));
+                let written = std::fs::create_dir_all(d).map_err(|e| e.to_string()).and_then(|()| {
+                    lightcraft_catalog::safe_file::write_atomic(&f, a.cube.as_bytes()).map_err(|e| e.to_string())
+                });
+                if let Err(e) = written {
+                    log::warn!("profile {}: {e}", a.name);
+                    continue;
+                }
+                f.to_string_lossy().to_string()
+            }
+            None => String::new(),
+        };
+        s.lut_profiles.push(LutProfile { id: a.id, name: a.name, group: a.group, file });
+        added = true;
+    }
+    if added {
+        if let Err(e) = s.save_prefs() {
+            log::warn!("profiles: {e}");
+        }
+        refresh(s);
+    }
+}
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::*;
+
+    #[test]
+    fn a_look_s_settings_add_to_the_sliders_and_fill_in_the_rest() {
+        let mut photo = json!({"light": {"highlights": -70.0, "exposure": 4.5}, "curve": {"master": [[0, 0], [1, 1]]}, "detail": {"sharpen": 40}});
+        let own = json!({"light": {"highlights": -40.0, "shadows": 30.0, "exposure": 1.0}, "curve": {"master": [[0, 0], [0.5, 0.6], [1, 1]]},
+            "detail": {"sharpen": 90}, "grain": {"amount": 20}});
+        merge_look_settings(&mut photo, &own, "");
+        assert_eq!(photo["light"], json!({"highlights": -100.0, "exposure": 5.0, "shadows": 30.0}), "summed, held to the range");
+        assert_eq!(photo["curve"]["master"].as_array().map(Vec::len), Some(3), "a straight line gives way to the look's curve");
+        assert_eq!(photo["detail"]["sharpen"], json!(40), "what the photo states stays");
+        assert_eq!(photo["grain"]["amount"], json!(20), "what it doesn't is the look's");
+    }
+
+    #[test]
+    fn a_photo_s_own_look_becomes_a_profile_of_the_library() {
+        let xmp = crate::adobe_table::test_embedded_look_xmp();
+        let mut partial = json!({"light": {"highlights": -70.0, "shadows": 0.0}});
+        assert_eq!(adopt_embedded_look(&xmp, &mut partial, crate::crs::Target::Any).as_deref(), Some("Film & Co"));
+        let id = "lut:pack-film-co";
+        assert_eq!(partial["profile"]["id"], json!(id), "the id an import of the profile's file gives");
+        assert_eq!(partial["profile"]["amount"], json!(50.0));
+        assert_eq!(partial["profile"]["look"]["name"], json!("Film & Co"));
+        assert_eq!((partial["light"]["highlights"].as_f64(), partial["light"]["shadows"].as_f64()), (Some(-100.0), Some(30.0)));
+        assert!(lightcraft_pipeline::lut::get(id).is_some(), "usable at once");
+        // a preset naming it resolves before the library lists it
+        assert_eq!(resolve(&json!({"name": "Film & Co", "group": "Pack"}), &[]), Resolved::Imported(id.into()));
+        // the next command gives it its place in the profile list, once
+        let mut s = Session::new();
+        persist_adopted(&mut s);
+        persist_adopted(&mut s);
+        let listed: Vec<&LutProfile> = s.lut_profiles.iter().filter(|p| p.id == id).collect();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].name.as_str(), listed[0].group.as_str()), ("Film & Co", "Pack"));
+        // settings without a look are left alone
+        let mut plain = json!({"light": {"exposure": 1.0}});
+        assert!(adopt_embedded_look("<x:xmpmeta/>", &mut plain, crate::crs::Target::Any).is_none());
+        assert_eq!(plain, json!({"light": {"exposure": 1.0}}));
+        lightcraft_pipeline::lut::unregister(id);
     }
 }

@@ -365,6 +365,13 @@ fn wheel(w: &Wheel) -> WheelK {
 }
 
 impl ColorOps {
+    /// Drops the fixed base band offsets (LightCraft Classic), keeping the user's mixer.
+    pub fn clear_base(&mut self) {
+        self.hue = [0.0; 8];
+        self.sat = [0.0; 8];
+        self.lum = [0.0; 8];
+    }
+
     pub fn new(s: &DevelopSettings) -> ColorOps {
         let bands = s.mixer.bands();
         // LightCraft Classic: a raw's base colour is brought towards Adobe Color's with fixed band offsets

@@ -729,6 +729,8 @@ impl Session {
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let r = self.dispatch(id, params, true);
+        // LightCraft Classic: looks that came in with photos' own settings get their place in the library
+        profile_refs::persist_adopted(self);
         // a task this command freed the lane of starts now, not at the next frame
         self.start_waiting();
         r

@@ -247,9 +247,166 @@ pub fn cube_from_xmp(xmp: &str) -> Option<(Option<String>, Option<String>, Strin
     Some((alt(xmp, "crs:Name"), alt(xmp, "crs:Group"), table.to_cube()))
 }
 
+/// The Look a photo's own settings carry (`<crs:Look>` with its `crs:Parameters`): Lightroom writes the whole profile
+/// into the photo, so the photo renders the same where the profile isn't installed.
+pub struct EmbeddedLook {
+    pub name: String,
+    pub group: Option<String>,
+    /// Percent (`crs:Amount` is a fraction), 0–200.
+    pub amount: f64,
+    /// The colour table as `.cube` text.
+    pub cube: String,
+    /// The profile's own develop settings (`crs:Highlights2012`…), as XMP properties.
+    pub params: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// The Look embedded in a photo's XMP, when it carries a 3D colour table.
+pub fn embedded_look(xmp: &str) -> Option<EmbeddedLook> {
+    let from = xmp.find("<crs:Look")?;
+    let block = xmp.get(from..)?;
+    let block = block.get(..block.find("</crs:Look>")?)?;
+    let at = block.find("<crs:Parameters")?;
+    let (head, params) = (block.get(..at)?, block.get(at..)?);
+    let params = params.get(..params.find("</crs:Parameters>").unwrap_or(params.len()))?;
+    let text = |name: &str| attribute(head, name).map(|v| unescape(v.trim())).filter(|v| !v.is_empty()).or_else(|| alt(head, name));
+    let name = text("crs:Name")?;
+    let amount = attribute(head, "crs:Amount").and_then(|a| a.trim().parse::<f64>().ok()).filter(|a| a.is_finite()).map_or(100.0, |a| (a * 100.0).clamp(0.0, 200.0));
+    let (_, _, cube) = cube_from_xmp(params)?;
+    // the settings: every attribute but the table and its bookkeeping
+    let mut props = std::collections::BTreeMap::new();
+    let mut rest = params;
+    while let Some(i) = rest.find("crs:") {
+        rest = rest.get(i..)?;
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_')).unwrap_or(rest.len());
+        let (key, after) = rest.split_at(end);
+        rest = after;
+        let Some(value) = after.strip_prefix("=\"") else { continue };
+        let Some(close) = value.find('"') else { break };
+        let skip = key.starts_with("crs:Table_") || matches!(key, "crs:RGBTable" | "crs:LookTable" | "crs:Version" | "crs:ProcessVersion" | "crs:CameraProfile");
+        if !skip {
+            props.insert(key.to_string(), vec![unescape(&value[..close])]);
+        }
+        rest = value.get(close + 1..)?;
+    }
+    // (its point curve is an element)
+    if let Some(i) = params.find("<crs:ToneCurvePV2012>")
+        && let Some(seq) = params.get(i..).and_then(|r| r.get(..r.find("</crs:ToneCurvePV2012>")?))
+    {
+        let points: Vec<String> =
+            seq.split("<rdf:li>").skip(1).filter_map(|li| li.split("</rdf:li>").next()).map(|t| t.trim().to_string()).collect();
+        if points.len() >= 2 {
+            props.insert("crs:ToneCurvePV2012".into(), points);
+        }
+    }
+    Some(EmbeddedLook { name, group: text("crs:Group"), amount, cube, params: props })
+}
+
+/// A Camera Raw look profile on top of a camera profile: its hue/saturation/value look table and point curve.
+pub struct Look {
+    /// Applied after the camera profile's own look table (linear ProPhoto HSV, as a DNG `ProfileLookTable`).
+    pub table: lightcraft_raw::profile::HsvTable,
+    /// `crs:ToneCurvePV2012` as 0…1 pairs from (0, 0) to (1, 1); the identity when the look has none.
+    pub curve: Vec<[f32; 2]>,
+}
+
+/// The look table (`crs:LookTable` naming a `crs:Table_<fingerprint>`) and point curve of a Camera Raw profile
+/// such as Adobe Color. `None` without a look table (an RGB-table look, a preset).
+pub fn look_from_xmp(xmp: &str) -> Option<Look> {
+    let fingerprint = attribute(xmp, "crs:LookTable")?;
+    let bin = ascii_to_binary(&unescape(attribute(xmp, &format!("crs:Table_{fingerprint}"))?));
+    let size = u32::from_le_bytes(bin.get(..4)?.try_into().ok()?) as usize;
+    if size == 0 || size > 64 << 20 {
+        return None;
+    }
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bin.get(4..)?, size).ok()?;
+    let mut r = Reader { b: &raw, at: 0 };
+    // kind 0 = hue/saturation/value table, version 1, then the hue, saturation and value divisions
+    if r.u32()? != 0 || r.u32()? != 1 {
+        return None;
+    }
+    let dims = [u64::from(r.u32()?), u64::from(r.u32()?), u64::from(r.u32()?)];
+    let n = usize::try_from(dims[0].checked_mul(dims[1])?.checked_mul(dims[2])?).ok()?;
+    if n == 0 || n > 1 << 20 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(n * 3);
+    for _ in 0..n * 3 {
+        data.push(f64::from(f32::from_le_bytes(r.take::<4>()?)));
+    }
+    let encoding = u64::from(r.u32().unwrap_or(0));
+    let table = lightcraft_raw::profile::HsvTable::from_tags(&dims, &data, encoding)?;
+    Some(Look { table, curve: point_curve(xmp).unwrap_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]]) })
+}
+
+/// `crs:ToneCurvePV2012` (the master curve) as 0…1 pairs, when it runs from (0, 0) to (255, 255).
+fn point_curve(xmp: &str) -> Option<Vec<[f32; 2]>> {
+    let from = xmp.find("<crs:ToneCurvePV2012>")?;
+    let rest = xmp.get(from..)?;
+    let rest = rest.get(..rest.find("</crs:ToneCurvePV2012>")?)?;
+    let mut points = Vec::new();
+    for li in rest.split("<rdf:li>").skip(1) {
+        let (x, y) = li.get(..li.find("</rdf:li>")?)?.split_once(',')?;
+        points.push([x.trim().parse::<f32>().ok()? / 255.0, y.trim().parse::<f32>().ok()? / 255.0]);
+    }
+    let ends = points.first() == Some(&[0.0, 0.0]) && points.last() == Some(&[1.0, 1.0]);
+    (ends && (2..=32).contains(&points.len()) && points.windows(2).all(|w| w[1][0] > w[0][0])).then_some(points)
+}
+
+/// A photo's `crs:Look` carrying an identity 2×2×2 colour table, the profile's own settings and a point curve.
+#[cfg(test)]
+pub(crate) fn test_embedded_look_xmp() -> String {
+    // the DNG SDK's big table: kind 1 (RGB), version 1, three dimensions, two samples a side, the samples as
+    // differences from the identity, then primaries (sRGB) and gamma (sRGB)
+    let mut raw = Vec::new();
+    for v in [1u32, 1, 3, 2] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    raw.extend_from_slice(&[0u8; 8 * 3 * 2]);
+    for v in [0u32, 1] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut bin = (raw.len() as u32).to_le_bytes().to_vec();
+    bin.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    let mut table = String::new();
+    for group in bin.chunks(4) {
+        let mut b = [0u8; 4];
+        b[..group.len()].copy_from_slice(group);
+        let mut value = u32::from_le_bytes(b);
+        for _ in 0..=group.len() {
+            table.push(ALPHABET[(value % 85) as usize] as char);
+            value /= 85;
+        }
+    }
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Highlights2012="-70" crs:Shadows2012="0">
+<crs:Look><rdf:Description crs:Name="Film &amp; Co" crs:Amount="0.5" crs:UUID="AB12">
+<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Pack</rdf:li></rdf:Alt></crs:Group>
+<crs:Parameters><rdf:Description crs:Version="14.0" crs:ProcessVersion="11.0" crs:Highlights2012="-40" crs:Shadows2012="+30"
+ crs:RGBTable="AB" crs:Table_AB="{table}">
+<crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>128, 140</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
+</rdf:Description></crs:Parameters></rdf:Description></crs:Look></rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_s_own_look_is_read_with_its_table_and_settings() {
+        let look = embedded_look(&test_embedded_look_xmp()).expect("a look");
+        assert_eq!((look.name.as_str(), look.group.as_deref(), look.amount), ("Film & Co", Some("Pack"), 50.0));
+        assert!(look.cube.starts_with("LUT_3D_SIZE"), "{}", &look.cube[..40.min(look.cube.len())]);
+        // the profile's settings, without the table and its bookkeeping (and not the photo's own Highlights)
+        assert_eq!(look.params.get("crs:Highlights2012"), Some(&vec!["-40".to_string()]));
+        assert_eq!(look.params.get("crs:Shadows2012"), Some(&vec!["+30".to_string()]));
+        assert_eq!(look.params.get("crs:ToneCurvePV2012").map(Vec::len), Some(3));
+        assert!(!look.params.keys().any(|k| k.contains("Table") || k.ends_with("Version")), "{:?}", look.params.keys());
+        // a look that only names its profile, and a Look profile's own file (no `crs:Look`), carry nothing to adopt
+        assert!(embedded_look("<crs:Look><rdf:Description crs:Name=\"Adobe Color\"/></crs:Look>").is_none());
+        assert!(embedded_look("<rdf:Description crs:PresetType=\"Look\" crs:RGBTable=\"AB\"/>").is_none());
+    }
 
     #[test]
     fn text_without_a_table_is_not_a_profile() {
@@ -261,5 +418,15 @@ mod tests {
     fn the_text_encoding_packs_five_characters_into_four_bytes() {
         assert_eq!(ascii_to_binary("10000"), vec![1, 0, 0, 0]);
         assert_eq!(ascii_to_binary("01000"), vec![85, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_look_s_point_curve_is_read_as_fractions() {
+        let xmp = "<crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>22, 16</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>";
+        assert_eq!(point_curve(xmp), Some(vec![[0.0, 0.0], [22.0 / 255.0, 16.0 / 255.0], [1.0, 1.0]]));
+        // a curve that doesn't end at white, or isn't there
+        assert_eq!(point_curve("<crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>200, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>"), None);
+        assert_eq!(point_curve("<x/>"), None);
+        assert!(look_from_xmp("<x/>").is_none(), "no look table: not a look");
     }
 }

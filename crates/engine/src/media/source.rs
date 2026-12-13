@@ -18,7 +18,7 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// previews and thumbnails made by an older Classic build are rendered again.
 /// 3: Highlights / Shadows follow the frame's brightness; Adobe Color base tone and colour (Dec 2026).
 /// 4: Look profiles apply the settings inside their files; Glow.
-const CLASSIC_RENDER: u64 = 8;
+const CLASSIC_RENDER: u64 = 9;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -249,12 +249,19 @@ impl DecodedSource {
     /// A lens profile from the lens database is the catalog's too ([`pinned_lens`]): the decoder looks the lens up in
     /// the database in use when it reads the file, which may be newer than the one the photo's profile came from.
     pub fn info_or(&self, header: SourceInfo) -> SourceInfo {
-        match &self.info {
+        let mut info = match &self.info {
             Some(info) => {
                 SourceInfo { native_long: info.native_long.or(header.native_long), lens: pinned_lens(info.lens, header.lens), ..info.clone() }
             }
             None => SourceInfo { camera_tone: self.camera_tone.or(header.camera_tone), ..header },
+        };
+        // LightCraft Classic: a raw developed as Camera Raw develops it takes Camera Raw's weaker vignetting correction
+        if info.proraw.as_ref().is_some_and(|t| t.look_curve().is_some())
+            && let Some(v) = info.lens.as_mut().and_then(|l| l.vignette.as_mut())
+        {
+            crate::files::camera_raw_vignette(v, 1.0);
         }
+        info
     }
 }
 

@@ -129,10 +129,6 @@ pub fn depth_installed() -> bool {
         && depth_model().is_some_and(|d| d.join("Manifest.json").is_file() && d.join("Data/com.apple.CoreML/weights/weight.bin").is_file())
 }
 
-/// Grid the selections are stored on.
-const SIDE: usize = 1024;
-/// Long edge of the picture the scene model is given.
-const INPUT_EDGE: usize = 1024;
 
 #[cfg(feature = "sam")]
 fn model() -> Result<std::sync::Arc<lightcraft_segment::segformer::SegFormer>, String> {
@@ -152,16 +148,19 @@ fn model() -> Result<std::sync::Arc<lightcraft_segment::segformer::SegFormer>, S
 
 impl Session {
     /// The scene selections `kinds` of photo `id`, one model run for all of them; `None` for one the photo has none of.
-    pub fn scene_segs(&mut self, id: PhotoId, kinds: &[SceneKind]) -> Result<Vec<Option<SegMask>>, String> {
+    pub fn scene_segs(&mut self, id: PhotoId, kinds: &[SceneKind]) -> Result<Vec<Option<crate::classic_vision::Selection>>, String> {
         #[cfg(feature = "sam")]
         {
             let model = model()?;
             let (_, d) = self.segment_key(id).ok_or("no such photo")?;
-            let job = self.preview_job(id, INPUT_EDGE, INPUT_EDGE, false, &d).ok_or("no such photo")?;
+            // (the model reads the picture at its own size; the finer picture is what the edges are fitted to)
+            let fine = crate::classic_vision::FINE_EDGE;
+            let job = self.preview_job(id, fine, fine, false, &d).ok_or("no such photo")?;
             let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for the scene masks: {e}"))?.image;
             let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             let wanted: Vec<_> = kinds.iter().map(|k| k.scene()).collect();
-            let found = model.select(&rgb, img.width, img.height, &wanted, SIDE).map_err(|e| e.to_string())?;
+            let side = crate::classic_vision::FINE_SIDE;
+            let found = model.select(&rgb, img.width, img.height, &wanted, side).map_err(|e| e.to_string())?;
             Ok(found
                 .into_iter()
                 .map(|cov| {
@@ -173,7 +172,7 @@ impl Session {
                                 (a / (1.0 - a)).ln() * 2.0
                             })
                             .collect();
-                        SegMask::from_logits(SIDE, &logits)
+                        crate::classic_vision::Selection::from_fine(side, &logits)
                     })
                 })
                 .collect())

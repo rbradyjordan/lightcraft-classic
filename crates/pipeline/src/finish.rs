@@ -318,6 +318,8 @@ pub struct FinishParams {
     pub tone_stats: [f32; 2],
     /// The frame's measured brightness before Exposure, when it was measured (Whites follows it).
     pub tone_measured: Option<[f32; 2]>,
+    /// The look's point curve of a raw developed as Camera Raw develops it ([`crate::proraw::ProRawTone::look_curve`]).
+    pub look_curve: Option<Vec<[f32; 2]>>,
     /// LightCraft Classic: Highlights / Shadows as Camera Raw's ([`HS_ADAPT`]), from process V13; older processes
     /// keep the response their photos were edited with.
     pub hs_adaptive: bool,
@@ -376,8 +378,18 @@ impl FinishParams {
         let peak = s.hdr.peak();
         let l = &s.light;
         let lr = crate::proraw::active(s, info);
-        let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
-        let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        // LightCraft Classic: a raw developed as Camera Raw develops it (its look's curve; no fitted base)
+        // (a creative profile from a colour table is a Camera Raw look of its own, built on Adobe Standard: it
+        // takes the place of the default look's curve)
+        const NO_LOOK: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
+        let own_look = s.profile.amount > 0.0 && crate::lut::get(&s.profile.id).is_some();
+        let look_curve = lr.and_then(|t| t.look_curve()).map(|c| if own_look { &NO_LOOK[..] } else { c });
+        // (Highlights and Shadows stay the response fitted to Camera Raw on raws, [`HS_ADAPT`])
+        let fitted_hs = lr.is_none() || look_curve.is_some();
+        let lr_hs = lr.filter(|_| !fitted_hs).and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
+        // (and Whites the frame-adaptive one of the curve stage)
+        let whites = if look_curve.is_some() { 0.0 } else { l.whites };
+        let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, whites, l.blacks, lr_hs.is_some(), peak));
         FinishParams {
             peak,
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
@@ -386,10 +398,11 @@ impl FinishParams {
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
-            ops: ColorOps::new(s),
+            ops: if look_curve.is_some() { ColorOps::without_base(s) } else { ColorOps::new(s) },
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             sample_at_curve_stage: false,
-            curve_stage: curve_stage_for(s, proraw.is_some(), tone_stats),
+            curve_stage: curve_stage_for(s, proraw.is_some() && look_curve.is_none(), tone_stats, look_curve),
+            look_curve: look_curve.map(<[_]>::to_vec),
             tone_measured: tone_stats,
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects { vignette(s) } else { None },
@@ -397,9 +410,9 @@ impl FinishParams {
             out_luma: space.luma(),
             out_trc: space.trc(),
             proof: None,
-            hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
+            hl: if fitted_hs { (s.light.highlights / 100.0) as f32 } else { 0.0 },
             // LightCraft Classic: Camera Raw's Shadows is close to linear in the amount (`HS_ADAPT` is fitted so)
-            sh: if proraw.is_some() { 0.0 } else { (s.light.shadows / 100.0) as f32 },
+            sh: if fitted_hs { (s.light.shadows / 100.0) as f32 } else { 0.0 },
             proraw,
             lr_hs,
             clar,
@@ -532,13 +545,18 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
 /// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
 /// on ProRAW (`proraw`) the stage keeps only the curves. The render and the curve editor's input sample
 /// ([`crate::curve_input`]) both build it here, so Whites applies once in each.
-pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool, stats: Option<[f32; 2]>) -> Option<crate::curve_stage::CurveStage> {
+pub(crate) fn curve_stage_for(
+    s: &DevelopSettings,
+    proraw: bool,
+    stats: Option<[f32; 2]>,
+    look: Option<&[[f32; 2]]>,
+) -> Option<crate::curve_stage::CurveStage> {
     if proraw && s.light.whites != 0.0 {
         let mut no_whites = s.clone();
         no_whites.light.whites = 0.0;
-        crate::curve_stage::CurveStage::new(&no_whites)
+        crate::curve_stage::CurveStage::for_source(&no_whites, None, look)
     } else {
-        crate::curve_stage::CurveStage::for_frame(s, stats)
+        crate::curve_stage::CurveStage::for_source(s, stats, look)
     }
 }
 
@@ -958,21 +976,29 @@ const HS_ADAPT: [[f32; 6]; 4] = [
     [1.435, 0.612, 0.372, 3.279, 400.0, 1.0],
 ];
 
-/// [`HS_ADAPT`], or the 24 numbers of `LIGHTCRAFT_HS_FIT` (a fitting aid: CPU renders only).
-fn hs_adapt() -> &'static [[f32; 6]; 4] {
-    static FIT: std::sync::OnceLock<[[f32; 6]; 4]> = std::sync::OnceLock::new();
-    FIT.get_or_init(|| {
-        let mut k = HS_ADAPT;
-        if let Ok(v) = std::env::var("LIGHTCRAFT_HS_FIT") {
-            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            if n.len() == 24 {
-                for (i, x) in n.into_iter().enumerate() {
-                    k[i / 6][i % 6] = x;
-                }
-            }
-        }
-        k
-    })
+/// [`HS_ADAPT`] for a raw developed as Camera Raw develops it (Lightroom's base curve, [`crate::proraw`]): the same
+/// response refitted under that curve on the twelve Canon raws (Dec 13 2026): only Highlights − moved (the others
+/// were already at their best). `finish.wgsl` has the same numbers.
+const HS_ADAPT_CAMERA_RAW: [[f32; 6]; 4] = [
+    [2.562, 1.323, 1.837, -1.742, -400.0, 1.0],
+    [2.153, 1.117, 1.369, -1.97, -400.0, 1.0],
+    [3.196, 0.747, 0.384, 5.201, 5.915, 0.621],
+    [1.435, 0.612, 0.372, 3.279, 400.0, 1.0],
+];
+
+/// [`HS_ADAPT`] (`camera_raw`: [`HS_ADAPT_CAMERA_RAW`]), or the 24 numbers of `LIGHTCRAFT_HS_FIT` (a fitting aid:
+/// CPU renders only).
+fn hs_adapt(camera_raw: bool) -> &'static [[f32; 6]; 4] {
+    static FIT: std::sync::OnceLock<Option<[[f32; 6]; 4]>> = std::sync::OnceLock::new();
+    let fit = FIT.get_or_init(|| {
+        let n: Vec<f32> = std::env::var("LIGHTCRAFT_HS_FIT").ok()?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (n.len() == 24).then(|| std::array::from_fn(|i| std::array::from_fn(|j| n[i * 6 + j])))
+    });
+    match fit {
+        Some(k) => k,
+        None if camera_raw => &HS_ADAPT_CAMERA_RAW,
+        None => &HS_ADAPT,
+    }
 }
 
 /// `[log2 mean luminance, median log2 luminance]` of a typical photo: what the Highlights / Shadows ranges follow
@@ -1001,8 +1027,9 @@ fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
         if fp.hs_adaptive {
-            let shadow_weight = hs_weight(&hs_adapt()[if shadows >= 0.0 { 0 } else { 1 }], fp.tone_stats[0], base, false);
-            let highlight_weight = hs_weight(&hs_adapt()[if highlights < 0.0 { 2 } else { 3 }], fp.tone_stats[1], base, true);
+            let k = hs_adapt(fp.look_curve.is_some());
+            let shadow_weight = hs_weight(&k[if shadows >= 0.0 { 0 } else { 1 }], fp.tone_stats[0], base, false);
+            let highlight_weight = hs_weight(&k[if highlights < 0.0 { 2 } else { 3 }], fp.tone_stats[1], base, true);
             delta += shadows * shadow_weight + highlights * highlight_weight;
         } else {
             let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);

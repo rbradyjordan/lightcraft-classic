@@ -12,8 +12,84 @@ use crate::Session;
 
 /// Grid the selection is stored on.
 const SIDE: usize = 1024;
-/// Long edge of the picture the helper looks at.
-const INPUT_EDGE: usize = 1008;
+/// The grid a selection is computed on, twice the stored one each way: the stored whole-photo grid is its average and
+/// the part around the selection's edge is kept at this resolution as detail patches ([`Selection::from_fine`]).
+pub(crate) const FINE_SIDE: usize = 2 * SIDE;
+/// Long edge of the picture a selection is computed from.
+pub(crate) const FINE_EDGE: usize = 2016;
+
+/// A model's selection of a photo: the whole-photo grid and finer patches around its edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selection {
+    pub seg: SegMask,
+    pub detail: Vec<SegMask>,
+}
+
+impl Selection {
+    /// From `side × side` logits over the whole photo, `side` up to twice the stored grid: the stored grid is their
+    /// average, and where the selection has an edge (anywhere it is neither surely in nor surely out) the logits are
+    /// kept as they are in up to four patches over that part of the photo.
+    pub(crate) fn from_fine(side: usize, logits: &[f32]) -> Selection {
+        let max = lightcraft_develop::segmask::MAX_SIDE;
+        if side <= max || logits.len() != side * side {
+            return Selection { seg: SegMask::from_logits(side.min(max), logits), detail: vec![] };
+        }
+        // bilinear sample of the fine grid at fine-cell coordinates (cell centres at +0.5)
+        let at = |fx: f32, fy: f32| {
+            let (fx, fy) = ((fx - 0.5).clamp(0.0, (side - 1) as f32), (fy - 0.5).clamp(0.0, (side - 1) as f32));
+            let (x0, y0) = (fx as usize, fy as usize);
+            let (x1, y1) = ((x0 + 1).min(side - 1), (y0 + 1).min(side - 1));
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let top = logits[y0 * side + x0] + (logits[y0 * side + x1] - logits[y0 * side + x0]) * tx;
+            let bot = logits[y1 * side + x0] + (logits[y1 * side + x1] - logits[y1 * side + x0]) * tx;
+            top + (bot - top) * ty
+        };
+        let grid = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<f32> {
+            let mut out = Vec::with_capacity(max * max);
+            for y in 0..max {
+                let fy = y0 + (y as f32 + 0.5) / max as f32 * (y1 - y0);
+                for x in 0..max {
+                    out.push(at(x0 + (x as f32 + 0.5) / max as f32 * (x1 - x0), fy));
+                }
+            }
+            out
+        };
+        let s = side as f32;
+        let seg = SegMask::from_logits(max, &grid(0.0, 0.0, s, s));
+        // the edge's bounding box, in fine cells, with a margin
+        let (mut bx0, mut by0, mut bx1, mut by1) = (side, side, 0usize, 0usize);
+        for y in 0..side {
+            for x in 0..side {
+                if logits[y * side + x].abs() < 7.0 {
+                    (bx0, by0, bx1, by1) = (bx0.min(x), by0.min(y), bx1.max(x + 1), by1.max(y + 1));
+                }
+            }
+        }
+        if bx1 <= bx0 || by1 <= by0 {
+            return Selection { seg, detail: vec![] };
+        }
+        const MARGIN: usize = 24;
+        let (bx0, by0, bx1, by1) = (bx0.saturating_sub(MARGIN), by0.saturating_sub(MARGIN), (bx1 + MARGIN).min(side), (by1 + MARGIN).min(side));
+        // one patch holds `max` cells each way: a wider box is split in two that way (they overlap a little, so
+        // there is no seam between them)
+        let spans = |a: usize, b: usize| -> Vec<(f32, f32)> {
+            if b - a <= max {
+                vec![(a as f32, b as f32)]
+            } else {
+                let mid = (a + b) / 2;
+                vec![(a as f32, (mid + 8).min(b) as f32), (mid.saturating_sub(8).max(a) as f32, b as f32)]
+            }
+        };
+        let mut detail = Vec::new();
+        for (y0, y1) in spans(by0, by1) {
+            for (x0, x1) in spans(bx0, bx1) {
+                let rect = [f64::from(x0 / s), f64::from(y0 / s), f64::from(x1 / s), f64::from(y1 / s)];
+                detail.push(SegMask::from_logits_in(max, &grid(x0, y0, x1, y1), rect));
+            }
+        }
+        Selection { seg, detail }
+    }
+}
 
 /// What Vision can select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,7 +357,7 @@ pub(crate) fn note_failure(e: &str) {
 /// One run of the helper over `rgb`: the coverage (`SIDE` x `SIDE`), `None` when Vision found nothing. The helper is
 /// killed when it takes longer than [`HELPER_TIMEOUT`], so a stuck request can't hold the app.
 fn run_helper(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, height: usize, id: PhotoId, attempt: usize) -> Result<Option<Vec<u8>>, String> {
-    run_helper_with(helper, mode, rgb, width, height, id, attempt, None)
+    run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE)
 }
 
 /// The depth map of `rgb` from the Core ML model at `model`: `SIDE × SIDE` bytes, 255 nearest.
@@ -289,7 +365,7 @@ pub(crate) fn run_depth(model: &std::path::Path, rgb: &[u8], width: usize, heigh
     let helper = helper().ok_or("the depth map needs the lcc-vision helper next to the app (macOS only)")?;
     let mut last = String::new();
     for attempt in 0..2 {
-        match run_helper_with(&helper, "depth", rgb, width, height, id, attempt, Some(model)) {
+        match run_helper_with(&helper, "depth", rgb, width, height, id, attempt, Some(model), SIDE) {
             Ok(Some(c)) => return Ok(c),
             Ok(None) => last = "the depth model gave no map".into(),
             Err(e) => last = e,
@@ -311,6 +387,7 @@ fn run_helper_with(
     id: PhotoId,
     attempt: usize,
     depth_model: Option<&std::path::Path>,
+    side: usize,
 ) -> Result<Option<Vec<u8>>, String> {
     static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -332,7 +409,7 @@ fn run_helper_with(
         .arg(width.to_string())
         .arg(height.to_string())
         .arg(&dst)
-        .arg(SIDE.to_string())
+        .arg(side.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -373,18 +450,18 @@ fn run_helper_with(
             return Err(if said.is_empty() { format!("lcc-vision stopped ({})", code.map_or("by a signal".to_string(), |c| format!("exit {c}"))) } else { said });
         }
     }
-    found.filter(|c| c.len() == SIDE * SIDE).map(Some).ok_or_else(|| "lcc-vision wrote no selection".to_string())
+    found.filter(|c| c.len() == side * side).map(Some).ok_or_else(|| "lcc-vision wrote no selection".to_string())
 }
 
 impl Session {
     /// The Vision selection `kind` of photo `id`: `Ok(None)` when nothing was found.
-    pub fn vision_seg(&mut self, id: PhotoId, kind: VisionKind) -> Result<Option<SegMask>, String> {
+    pub fn vision_seg(&mut self, id: PhotoId, kind: VisionKind) -> Result<Option<Selection>, String> {
         if let VisionKind::Scene(k) = kind {
             return Ok(self.scene_segs(id, &[k])?.pop().flatten());
         }
         let helper = helper().ok_or("Select Subject needs the lcc-vision helper next to the app (macOS only)")?;
         let (_, d) = self.segment_key(id).ok_or("no such photo")?;
-        let job = self.preview_job(id, INPUT_EDGE, INPUT_EDGE, false, &d).ok_or("no such photo")?;
+        let job = self.preview_job(id, FINE_EDGE, FINE_EDGE, false, &d).ok_or("no such photo")?;
         let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select Subject: {e}"))?.image;
         let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
@@ -411,10 +488,19 @@ impl Session {
         }
         let Some(cov) = cov else { return Err(if last.is_empty() { "Select Subject failed".into() } else { last }) };
         let sign = if kind == VisionKind::Background { -1.0 } else { 1.0 };
+        let cov: Vec<f32> = cov.iter().map(|&v| f32::from(v) / 255.0).collect();
+        // Vision's matte fades over a wide band (about 1.5 % of the frame for a subject, whatever the picture's
+        // size): the edge is fitted to the picture's own, which halves what spills past it. The small drawn parts
+        // of a face are left as they are.
+        #[cfg(feature = "sam")]
+        let cov = match kind {
+            VisionKind::Part(_) => cov,
+            _ => lightcraft_segment::segformer::fit_edges(&rgb, img.width, img.height, &cov, FINE_SIDE, 2.5),
+        };
         let mut logits: Vec<f32> = cov
             .iter()
             .map(|&v| {
-                let a = (f32::from(v) / 255.0).clamp(0.002, 0.998);
+                let a = v.clamp(0.002, 0.998);
                 (a / (1.0 - a)).ln() * 2.0
             })
             .collect();
@@ -422,17 +508,17 @@ impl Session {
         // made one solid shape (the small parts of a face are left as they are)
         #[cfg(feature = "sam")]
         match kind {
-            VisionKind::Subject | VisionKind::Background => lightcraft_segment::mask::despeckle(&mut logits, SIDE, &[], 12),
-            VisionKind::People => lightcraft_segment::mask::despeckle(&mut logits, SIDE, &[], 60),
+            VisionKind::Subject | VisionKind::Background => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 12),
+            VisionKind::People => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 60),
             VisionKind::Part(_) | VisionKind::Scene(_) => {}
         }
         logits.iter_mut().for_each(|v| *v *= sign);
-        Ok(Some(SegMask::from_logits(SIDE, &logits)))
+        Ok(Some(Selection::from_fine(FINE_SIDE, &logits)))
     }
 
     /// The mask shape of a Vision selection of photo `id`.
     pub fn vision_shape(&mut self, id: PhotoId, kind: VisionKind) -> Result<Option<MaskShape>, String> {
-        Ok(self.vision_seg(id, kind)?.map(|seg| MaskShape::Prompt { text: kind.text().into(), seg: Some(seg), detail: vec![], edge: 0.0 }))
+        Ok(self.vision_seg(id, kind)?.map(|s| MaskShape::Prompt { text: kind.text().into(), seg: Some(s.seg), detail: s.detail, edge: 0.0 }))
     }
 
     /// Fills in the masks of `masks` that describe a Vision selection without having one (an adaptive
@@ -442,12 +528,12 @@ impl Session {
         if !available() {
             return 0;
         }
-        let mut cache: Vec<(VisionKind, Result<Option<SegMask>, String>)> = Vec::new();
+        let mut cache: Vec<(VisionKind, Result<Option<Selection>, String>)> = Vec::new();
         let mut filled = 0;
         let mut drop = Vec::new();
         for (mi, m) in masks.iter_mut().enumerate() {
             for c in &mut m.components {
-                let MaskShape::Prompt { text, seg, .. } = &mut c.shape else { continue };
+                let MaskShape::Prompt { text, seg, detail, .. } = &mut c.shape else { continue };
                 if seg.is_some() {
                     continue;
                 }
@@ -462,7 +548,8 @@ impl Session {
                 };
                 match found {
                     Ok(Some(s)) => {
-                        *seg = Some(s);
+                        *seg = Some(s.seg);
+                        *detail = s.detail;
                         filled += 1;
                     }
                     // Vision looked and found none: the mask has nothing to select on this photo
@@ -568,8 +655,8 @@ mod tests {
         let empty = script("empty", "exit 0");
         assert!(run_helper(&empty, "subject", &rgb, 4, 4, PhotoId(1), 0).is_err());
         // a selection of the right size comes back whole
-        let good = script("good", &format!("head -c {} /dev/zero > \"$5\"", SIDE * SIDE));
-        assert_eq!(run_helper(&good, "subject", &rgb, 4, 4, PhotoId(1), 0).map(|c| c.map(|c| c.len())), Ok(Some(SIDE * SIDE)));
+        let good = script("good", &format!("head -c {} /dev/zero > \"$5\"", FINE_SIDE * FINE_SIDE));
+        assert_eq!(run_helper(&good, "subject", &rgb, 4, 4, PhotoId(1), 0).map(|c| c.map(|c| c.len())), Ok(Some(FINE_SIDE * FINE_SIDE)));
         for p in [none, bad, empty, good] {
             let _ = std::fs::remove_file(p);
         }
@@ -586,5 +673,35 @@ mod tests {
         assert!(is_vision(&done) && !pending(&done));
         assert!(!is_vision(&other) && !pending(&other), "a described object is SAM 3's, not Vision's");
         assert!(!is_vision(&mask("Sky", MaskShape::Sky)));
+    }
+
+    #[test]
+    fn a_fine_selection_keeps_its_edge_at_full_resolution() {
+        // a disc on the fine grid: surely in, surely out, a two-cell ramp between
+        let side = FINE_SIDE;
+        let (c, r) = (side as f32 * 0.4, side as f32 * 0.15);
+        let logits: Vec<f32> = (0..side * side)
+            .map(|i| {
+                let (x, y) = ((i % side) as f32 + 0.5, (i / side) as f32 + 0.5);
+                ((r - ((x - c).powi(2) + (y - c).powi(2)).sqrt()) * 6.0).clamp(-12.0, 12.0)
+            })
+            .collect();
+        let sel = Selection::from_fine(side, &logits);
+        assert_eq!(sel.seg.side as usize, SIDE);
+        assert_eq!(sel.detail.len(), 1, "the disc's edge fits one patch");
+        let patch = &sel.detail[0];
+        let rect = patch.bounds().expect("a rectangle");
+        // the patch covers the disc with a margin and no more than a stored grid of fine cells
+        assert!(rect[0] < 0.25 && rect[2] > 0.55 && rect[2] - rect[0] <= 0.5 + 1e-9, "{rect:?}");
+        // a fine cell on the edge reads the same from the patch
+        let got = patch.logits().expect("logits");
+        let (px, py) = (c + r, c);
+        let u = ((f64::from(px) / side as f64 - rect[0]) / (rect[2] - rect[0]) * SIDE as f64) as usize;
+        let v = ((f64::from(py) / side as f64 - rect[1]) / (rect[3] - rect[1]) * SIDE as f64) as usize;
+        assert!(got[v * SIDE + u].abs() < 4.0, "the edge is where it was: {}", got[v * SIDE + u]);
+        // a wide edge is split in four, and nothing at all gives no patches
+        let wide: Vec<f32> = (0..side * side).map(|i| (((i % side) as f32 - side as f32 / 2.0) / 200.0).clamp(-12.0, 12.0)).collect();
+        assert_eq!(Selection::from_fine(side, &wide).detail.len(), 4);
+        assert!(Selection::from_fine(side, &vec![-12.0; side * side]).detail.is_empty());
     }
 }

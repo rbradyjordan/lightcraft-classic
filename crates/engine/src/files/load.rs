@@ -104,6 +104,11 @@ fn load_bytes_now(
             }
             Err(Err(e)) => return Err(e),
         };
+        // LightCraft Classic: a camera Camera Raw's rendering was measured for is developed as Camera Raw develops it
+        // (Adobe Standard's colour, Adobe's exposure, the Adobe Color look, Lightroom's tone chain), not from a look
+        // fitted to the camera's JPEG
+        let adobe = if dcp.is_none() { camera_raw_base(&raw) } else { None };
+        let dcp = adobe.as_ref().map(|a| &*a.profile).or(dcp);
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
             let t = web_time::Instant::now();
@@ -128,7 +133,7 @@ fn load_bytes_now(
         // to its camera JPEG. (A chart pins colour, not a rendering: its curve would be a choice, and this one is the
         // camera's.)
         let kept_tone = match dcp {
-            Some(p) if p.color.profile.tone_curve.is_none() => raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve).or_else(|| {
+            Some(p) if adobe.is_none() && p.color.profile.tone_curve.is_none() => raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve).or_else(|| {
                 let own = raw.color.clone();
                 // the same proxy as the starting colour's fit below: the DNG's lens opcodes back in, no embedded lens
                 // (fitted with the file's baseline exposure on, as this profile's render keeps it: `applied_to` adds it)
@@ -150,6 +155,9 @@ fn load_bytes_now(
         let own_scale = dcp.map(|_| WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata));
         if let Some(p) = dcp {
             raw.color = p.applied_to(&raw.color);
+        }
+        if let Some(a) = &adobe {
+            raw.color.baseline_exposure += a.exposure;
         }
         // Which scale white balance is edited on, and the as-shot white on it, from the file's own colour tags or
         // the camera's measured matrices (`Photo::relative_wb` decides the same from the catalog's camera)
@@ -196,6 +204,10 @@ fn load_bytes_now(
         let hue_sat = camera_look.as_ref().and_then(|p| p.hue_sat.as_ref()).and_then(crate::camera_preview::HueSat::new);
         // A DNG's own profile look (hue/saturation map, look table), DNG spec chapter 6.
         let tables = lightcraft_raw::profile::ProfileTables::new(&raw.color.profile, lightcraft_raw::color::illuminant_weight(&raw.color, xy));
+        let tables = match (adobe.as_ref().and_then(|a| a.look.as_ref()), tables) {
+            (Some(look), Some(t)) => Some(t.with_extra_look(look.table.clone())),
+            (_, t) => t,
+        };
         let colour = CameraColourModel {
             wb: t.wb,
             matrix: camera_look.as_ref().map(|p| p.matrix.mul(&t.matrix)).unwrap_or(t.matrix),
@@ -256,8 +268,10 @@ fn load_bytes_now(
         );
         // Apple ProRAW's own profile curve renders in Lightroom's chain from process V17, whose
         // Contrast adapts to the image as decoded (at its own exposure, before any edit)
-        let proraw =
-            (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new);
+        let proraw = match &adobe {
+            Some(a) => camera_raw_tone(t.baseline_exposure as f32, &img.data, a.look.as_deref().map(|l| l.curve.as_slice())).map(Arc::new),
+            None => (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new),
+        };
         let local_tone = local_tone(&raw);
         let (temp, tint) = scale.as_shot(xy);
         return Ok((
@@ -381,6 +395,148 @@ pub(crate) fn adobe_standard_profile(make: Option<&str>, model: &str) -> Option<
 
 /// (LightCraft Classic) The as-shot white of a raw through the matrices of Camera Raw's installed Adobe Standard
 /// profile of its camera: only the white-balance scale is taken from it, never the colour.
+/// What [`camera_raw_base`] found for a raw: Adobe Standard for its camera, the exposure Adobe gives it over the
+/// file's own white level (EV), and the Adobe Color look when it is installed.
+struct CameraRawBase {
+    profile: Arc<lightcraft_raw::dcp::DcpProfile>,
+    exposure: f64,
+    look: Option<Arc<crate::adobe_table::Look>>,
+}
+
+/// Adobe's baseline exposure over the raw's own white level (EV) for `model` at `iso`: Camera Raw's
+/// `BaselineExposure` (read from Adobe DNG Converter's output for one raw at each ISO, Dec 12 2026) less the range between Canon's white
+/// level and the 14-bit top Adobe scales to. `None` for a camera that was not measured.
+fn camera_raw_exposure(model: &str, iso: u32) -> Option<f64> {
+    let table: &[(u32, f64)] = match model {
+        // (ISO 250 and 320 of the Mark II were not in the samples: taken to step where the R5 C's do)
+        "Canon EOS R5m2" | "Canon EOS R5 Mark II" => &[(100, 0.196), (125, 0.377), (320, 0.191)],
+        "Canon EOS R5 C" => &[(100, 0.436), (125, 0.517), (320, 0.431), (1250, 0.281)],
+        _ => return None,
+    };
+    // the nearest measured ISO at or below (the first one for anything lower)
+    Some(table.iter().rev().find(|(at, _)| *at <= iso).or(table.first())?.1)
+}
+
+/// How much of the lens data's vignetting correction (in stops) Camera Raw's lens profile applies: measured on
+/// four Canon RF 28-70mm F2 frames (f/2 to f/4.5) against Camera Raw 18 with and without its profile, 0.73 to 0.83.
+const CAMERA_RAW_VIGNETTE: f64 = 0.78;
+
+/// `v` refitted to its gain raised to [`CAMERA_RAW_VIGNETTE`], over the frame (`aspect`: short edge / long edge).
+pub(crate) fn camera_raw_vignette(v: &mut lightcraft_develop::EmbeddedVignette, aspect: f64) {
+    if !(v.radius > 0.0) || v.k.iter().all(|k| *k == 0.0) {
+        return;
+    }
+    let corner = 0.5 * (1.0 + aspect * aspect).sqrt() / v.radius;
+    let gain = |k: &[f64; 5], r2: f64| 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))));
+    // least squares on 48 radii: Σ kᵢ r^(2i+2) = gain^p − 1
+    let (mut a, mut b) = ([[0.0f64; 5]; 5], [0.0f64; 5]);
+    for i in 1..=48 {
+        let r2 = (corner * f64::from(i) / 48.0).powi(2);
+        let g = gain(&v.k, r2);
+        if !(g > 0.0) {
+            return;
+        }
+        let y = g.powf(CAMERA_RAW_VIGNETTE) - 1.0;
+        let basis: [f64; 5] = std::array::from_fn(|j| r2.powi(j as i32 + 1));
+        for j in 0..5 {
+            b[j] += basis[j] * y;
+            for l in 0..5 {
+                a[j][l] += basis[j] * basis[l];
+            }
+        }
+    }
+    // Gaussian elimination with partial pivoting
+    for c in 0..5 {
+        let p = (c..5).max_by(|x, y| a[*x][c].abs().total_cmp(&a[*y][c].abs())).unwrap_or(c);
+        a.swap(c, p);
+        b.swap(c, p);
+        if a[c][c].abs() < 1e-30 {
+            return;
+        }
+        for r in c + 1..5 {
+            let f = a[r][c] / a[c][c];
+            for l in c..5 {
+                a[r][l] -= f * a[c][l];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    let mut k = [0.0f64; 5];
+    for c in (0..5).rev() {
+        let s: f64 = (c + 1..5).map(|l| a[c][l] * k[l]).sum();
+        k[c] = (b[c] - s) / a[c][c];
+    }
+    // keep the camera's own correction when the refit strays from its target
+    let worst = (1..=48).map(|i| (corner * f64::from(i) / 48.0).powi(2)).map(|r2| (gain(&k, r2) - gain(&v.k, r2).powf(CAMERA_RAW_VIGNETTE)).abs()).fold(0.0, f64::max);
+    if k.iter().all(|x| x.is_finite()) && worst < 0.02 {
+        v.k = k;
+    }
+}
+
+/// The Adobe Color look of the Camera Raw installed on this Mac, read once.
+fn adobe_color_look() -> Option<Arc<crate::adobe_table::Look>> {
+    static LOOK: std::sync::OnceLock<Option<Arc<crate::adobe_table::Look>>> = std::sync::OnceLock::new();
+    LOOK.get_or_init(|| {
+        adobe_standard_dirs().into_iter().find_map(|dir| {
+            // …/CameraRaw/CameraProfiles/Adobe Standard → …/CameraRaw/Settings/Adobe/Profiles/Adobe Raw
+            let path = dir.parent()?.parent()?.join("Settings/Adobe/Profiles/Adobe Raw/Adobe Color.xmp");
+            let xmp = std::fs::read_to_string(path).ok()?;
+            crate::adobe_table::look_from_xmp(&xmp).map(Arc::new)
+        })
+    })
+    .clone()
+}
+
+/// Whether and how `raw` is developed as Camera Raw develops it: a raw without colour tags of its own from a
+/// measured camera ([`camera_raw_exposure`]) whose Adobe Standard profile is installed. `LIGHTCRAFT_ADOBE_BASE=0`
+/// turns it off (the look fitted to the camera's JPEG is used instead).
+fn camera_raw_base(raw: &lightcraft_raw::RawImage) -> Option<CameraRawBase> {
+    if std::env::var_os("LIGHTCRAFT_ADOBE_BASE").is_some_and(|v| v == "0") {
+        return None;
+    }
+    if !crate::camera_preview::file_local_look(raw.format) || lightcraft_raw::color::has_matrix(&raw.color) {
+        return None;
+    }
+    let model = raw.metadata.model.as_deref()?;
+    let exposure = camera_raw_exposure(model, raw.metadata.iso?)?;
+    let profile = adobe_standard_profile(raw.metadata.make.as_deref(), model)?;
+    Some(CameraRawBase { profile, exposure, look: adobe_color_look() })
+}
+
+/// Camera Raw's base curve for a profile without a tone curve of its own (Adobe Standard), as the profile curve of
+/// Lightroom's chain ([`lightcraft_pipeline::proraw`]): display-linear outputs at 128 inputs from 2⁻¹² to 1, evenly
+/// spaced in log2. Fitted to Camera Raw 18 renders of twelve Canon raws in Adobe Standard without lens corrections
+/// (Dec 12 2026): with Adobe's matrices, tables and baseline exposure the renders agree to 1.3 codes on average.
+const CAMERA_RAW_BASE: [f32; 128] = [
+    0.000405438, 0.000432881, 0.000462181, 0.000493465, 0.000526866, 0.000562527, 0.000600603, 0.000641256,
+    0.00068466, 0.000731002, 0.000780481, 0.000833309, 0.000889713, 0.000949935, 0.00101423, 0.00108288,
+    0.00115618, 0.00123444, 0.00131799, 0.0014072, 0.00150245, 0.00160415, 0.00171273, 0.00182865,
+    0.00195243, 0.00208458, 0.00222568, 0.00231895, 0.00236646, 0.00241587, 0.00250266, 0.00258534,
+    0.00267355, 0.00279724, 0.00288044, 0.00298579, 0.0031071, 0.00322933, 0.0033869, 0.00353794,
+    0.00368377, 0.003829, 0.00401987, 0.00421212, 0.00441793, 0.00464978, 0.0048606, 0.0051312,
+    0.00543732, 0.00576108, 0.00614843, 0.00654895, 0.0069906, 0.00748543, 0.00794672, 0.00852867,
+    0.00916459, 0.00982932, 0.0105869, 0.0114926, 0.0124319, 0.0133886, 0.0145314, 0.0157958,
+    0.0171591, 0.0186091, 0.0201161, 0.0221521, 0.0242625, 0.0264195, 0.0288806, 0.031465,
+    0.0343446, 0.03751, 0.0408454, 0.0446052, 0.0486986, 0.0531107, 0.0578189, 0.0633064,
+    0.0693916, 0.0759969, 0.0830004, 0.0911113, 0.0995696, 0.108574, 0.118394, 0.129131,
+    0.140863, 0.15366, 0.167589, 0.182725, 0.199106, 0.2167, 0.235503, 0.255537,
+    0.276531, 0.298434, 0.321199, 0.344701, 0.3691, 0.394136, 0.419728, 0.446148,
+    0.472793, 0.499759, 0.527019, 0.554421, 0.582705, 0.612008, 0.641583, 0.668899,
+    0.696689, 0.724624, 0.752063, 0.777578, 0.800732, 0.825834, 0.852715, 0.880038,
+    0.89344, 0.905022, 0.918699, 0.938924, 0.957089, 0.977262, 0.993625, 0.9995,
+];
+
+/// The tone of a raw developed as Camera Raw develops it: [`CAMERA_RAW_BASE`] in Lightroom's chain at the total
+/// baseline exposure `baseline_ev`, with the look's point curve (`None`: no look, an identity curve).
+fn camera_raw_tone(baseline_ev: f32, pixels: &[[f32; 3]], look_curve: Option<&[[f32; 2]]>) -> Option<lightcraft_pipeline::proraw::ProRawTone> {
+    use lightcraft_pipeline::proraw::{ProRawTone, lr_key};
+    let last = (CAMERA_RAW_BASE.len() - 1) as f32;
+    let knots = CAMERA_RAW_BASE.iter().enumerate().map(|(i, y)| [2f32.powf(-12.0 + 12.0 * i as f32 / last), *y]).collect();
+    let tone = ProRawTone::new(knots, baseline_ev, None)?;
+    let key = lr_key(pixels, tone.baseline_exposure());
+    tone.with_key(key).with_look_curve(look_curve.map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], <[_]>::to_vec))
+}
+
 fn adobe_standard_white(make: Option<&str>, model: &str, color: &lightcraft_raw::ColorData, wb_multipliers: Option<[f32; 3]>) -> Option<lightcraft_color::Xy> {
     if color.as_shot_white_xy.is_none() && color.as_shot_neutral.is_none() && wb_multipliers.is_none_or(|m| m.iter().any(|v| !(*v > 0.0 && v.is_finite()))) {
         return None;
@@ -657,5 +813,47 @@ mod lens_ops_tests {
         assert!(list.is_empty(), "the list is as it was");
         let seen = with_dng_lens_ops(&mut list, None, Some(&lens), same, |l, embedded| (l.len(), embedded.copied()));
         assert_eq!(seen, (0, Some(7)), "without DNG lens opcodes the embedded lens is used");
+    }
+}
+
+#[cfg(test)]
+mod camera_raw_tests {
+    use super::*;
+
+    #[test]
+    fn adobe_exposure_steps_with_the_iso_and_is_unknown_for_other_cameras() {
+        assert_eq!(camera_raw_exposure("Canon EOS R5m2", 100), Some(0.196));
+        assert_eq!(camera_raw_exposure("Canon EOS R5m2", 200), Some(0.377));
+        assert_eq!(camera_raw_exposure("Canon EOS R5m2", 6400), Some(0.191));
+        assert_eq!(camera_raw_exposure("Canon EOS R5 C", 800), Some(0.431));
+        assert_eq!(camera_raw_exposure("Canon EOS R5 C", 3200), Some(0.281));
+        // below the lowest measured ISO: the lowest one's
+        assert_eq!(camera_raw_exposure("Canon EOS R5 C", 50), Some(0.436));
+        assert_eq!(camera_raw_exposure("Canon EOS R6", 100), None);
+    }
+
+    #[test]
+    fn camera_raw_vignette_is_the_gain_to_the_fitted_power() {
+        let mut v = lightcraft_develop::EmbeddedVignette { k: [0.9, -0.4, 0.6, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+        let before = v;
+        camera_raw_vignette(&mut v, 2.0 / 3.0);
+        assert_ne!(v.k, before.k);
+        let gain = |k: &[f64; 5], r: f64| 1.0 + (0..5).map(|i| k[i] * r.powi(2 * i as i32 + 2)).sum::<f64>();
+        for r in [0.2, 0.5, 0.8, 1.0] {
+            let want = gain(&before.k, r).powf(CAMERA_RAW_VIGNETTE);
+            assert!((gain(&v.k, r) - want).abs() < 0.01, "at {r}: {} against {want}", gain(&v.k, r));
+        }
+        // no correction stays none
+        let mut none = lightcraft_develop::EmbeddedVignette { k: [0.0; 5], ..before };
+        camera_raw_vignette(&mut none, 1.0);
+        assert_eq!(none.k, [0.0; 5]);
+    }
+
+    #[test]
+    fn the_base_curve_rises_to_white() {
+        assert!(CAMERA_RAW_BASE.windows(2).all(|w| w[1] >= w[0]));
+        assert!(CAMERA_RAW_BASE[0] >= 0.0 && CAMERA_RAW_BASE[127] > 0.999 && CAMERA_RAW_BASE[127] <= 1.0);
+        let tone = camera_raw_tone(0.4, &[[0.18; 3]; 16], None).expect("a tone");
+        assert_eq!(tone.look_curve(), Some(&[[0.0, 0.0], [1.0, 1.0]][..]), "no look installed: an identity curve, still Camera Raw's chain");
     }
 }

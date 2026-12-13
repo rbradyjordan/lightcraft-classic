@@ -416,6 +416,8 @@ impl ProfileLookHueSat for ProfileLook {
 pub struct ProfileTables {
     hue_sat: Option<HsvTable>,
     look: Option<HsvTable>,
+    /// A second look table after the profile's own (a Camera Raw look profile's, on Adobe Standard).
+    extra: Option<HsvTable>,
     to_prophoto: [[f32; 3]; 3],
     from_prophoto: [[f32; 3]; 3],
 }
@@ -429,7 +431,12 @@ impl ProfileTables {
         }
         let to: Mat3 = PROPHOTO.from_xyz().mul(&bradford(D65, D50)).mul(&REC2020.to_xyz());
         let from = to.inverse()?;
-        Some(ProfileTables { hue_sat, look: look.look_table.clone(), to_prophoto: to.to_f32(), from_prophoto: from.to_f32() })
+        Some(ProfileTables { hue_sat, look: look.look_table.clone(), extra: None, to_prophoto: to.to_f32(), from_prophoto: from.to_f32() })
+    }
+
+    /// The same tables with `table` applied after the profile's own look table.
+    pub fn with_extra_look(self, table: HsvTable) -> ProfileTables {
+        ProfileTables { extra: Some(table), ..self }
     }
 
     /// Hue/saturation map, then `gain` (exposure compensation), then the look table:
@@ -443,6 +450,9 @@ impl ProfileTables {
         }
         p = p.map(|v| v * gain);
         if let Some(t) = &self.look {
+            p = t.apply(p);
+        }
+        if let Some(t) = &self.extra {
             p = t.apply(p);
         }
         let m = &self.from_prophoto;

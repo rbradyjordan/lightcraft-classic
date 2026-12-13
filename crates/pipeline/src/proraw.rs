@@ -367,6 +367,10 @@ pub struct ProRawTone {
     baseline_ev: f32,
     /// The image statistic Lightroom's Contrast adapts to ([`lr_key`]), when known.
     key: Option<f32>,
+    /// LightCraft Classic: set on a raw developed as Camera Raw develops it (Adobe Standard's colour and Camera
+    /// Raw's base curve as `knots`): the point curve of its Adobe Color look (sRGB-encoded in, out), which the curve
+    /// stage applies in place of the fitted Classic base ([`crate::curve_stage`]).
+    look_curve: Option<Vec<[f32; 2]>>,
 }
 
 /// [`ProRawTone`]'s serialised form, checked on the way in (smart previews carry it).
@@ -377,12 +381,18 @@ struct ProRawToneWire {
     baseline_ev: f32,
     #[serde(default)]
     key: Option<f32>,
+    #[serde(default)]
+    look_curve: Option<Vec<[f32; 2]>>,
 }
 
 impl TryFrom<ProRawToneWire> for ProRawTone {
     type Error = &'static str;
     fn try_from(w: ProRawToneWire) -> Result<Self, Self::Error> {
-        ProRawTone::new(w.knots, w.baseline_ev, w.key).ok_or("invalid ProRAW tone curve")
+        let tone = ProRawTone::new(w.knots, w.baseline_ev, w.key).ok_or("invalid ProRAW tone curve")?;
+        match w.look_curve {
+            Some(points) => tone.with_look_curve(points).ok_or("invalid look curve"),
+            None => Ok(tone),
+        }
     }
 }
 
@@ -402,7 +412,21 @@ impl ProRawTone {
         }
         let baseline_ev = if baseline_ev.is_finite() { baseline_ev.clamp(-10.0, 10.0) } else { 0.0 };
         let key = key.filter(|k| k.is_finite()).map(|k| k.clamp(-30.0, 10.0));
-        Some(Self { knots, baseline_ev, key })
+        Some(Self { knots, baseline_ev, key, look_curve: None })
+    }
+
+    /// The same curve as Camera Raw's base rendering with a look's point curve `points` (2 to 32 points from
+    /// (0, 0) to (1, 1), increasing in input; `[[0, 0], [1, 1]]` for a look without one).
+    pub fn with_look_curve(self, points: Vec<[f32; 2]>) -> Option<Self> {
+        let ends = points.first() == Some(&[0.0, 0.0]) && points.last() == Some(&[1.0, 1.0]);
+        let rising = points.windows(2).all(|w| w[1][0] > w[0][0]);
+        let unit = points.iter().flatten().all(|v| (0.0..=1.0).contains(v));
+        ((2..=32).contains(&points.len()) && ends && rising && unit).then(|| Self { look_curve: Some(points), ..self })
+    }
+
+    /// The look's point curve when this is Camera Raw's base rendering ([`ProRawTone::with_look_curve`]).
+    pub fn look_curve(&self) -> Option<&[[f32; 2]]> {
+        self.look_curve.as_deref()
     }
 
     /// The file's BaselineExposure (EV) this curve was built with.

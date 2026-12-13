@@ -329,6 +329,35 @@ fn guided(guide: &[Vec<f32>; 3], p: &[f32], w: usize, h: usize, r: usize, eps: f
     (0..n).map(|i| (ma[0][i] * guide[0][i] + ma[1][i] * guide[1][i] + ma[2][i] * guide[2][i] + mb[i]).clamp(0.0, 1.0)).collect()
 }
 
+/// A model's soft coverage (`side × side`, 0..1, over the picture stretched to a square) with its edge fitted to the
+/// edges of the `rgb` picture (`w × h`, 8-bit sRGB) it was made from and then made `steep` times as sharp: a matte
+/// that fades over many cells becomes one that turns where the picture's colours turn (LightCraft Classic). The
+/// window is `side / 170` cells, as for the scene model's selections.
+pub fn fit_edges(rgb: &[u8], w: usize, h: usize, cov: &[f32], side: usize, steep: f32) -> Vec<f32> {
+    if w == 0 || h == 0 || side == 0 || rgb.len() != w * h * 3 || cov.len() != side * side {
+        return cov.to_vec();
+    }
+    let guide = guide_of(rgb, w, h, side);
+    let fitted = guided(&guide, cov, side, side, (side / 170).max(2), 1e-4);
+    fitted.iter().map(|v| ((v - 0.5) * steep + 0.5).clamp(0.0, 1.0)).collect()
+}
+
+/// The picture's colours on a `side × side` grid: what edges are fitted to.
+fn guide_of(rgb: &[u8], w: usize, h: usize, side: usize) -> [Vec<f32>; 3] {
+    let mut guide = [vec![0f32; side * side], vec![0f32; side * side], vec![0f32; side * side]];
+    for y in 0..side {
+        let sy = ((y as f32 + 0.5) * h as f32 / side as f32) as usize;
+        for x in 0..side {
+            let sx = ((x as f32 + 0.5) * w as f32 / side as f32) as usize;
+            let i = (sy.min(h - 1) * w + sx.min(w - 1)) * 3;
+            for c in 0..3 {
+                guide[c][y * side + x] = f32::from(rgb[i + c]) / 255.0;
+            }
+        }
+    }
+    guide
+}
+
 impl SegFormer {
     /// The coverage (0..1, `side × side` over the picture stretched to a square) of each of `wanted` in an `rgb`
     /// picture (`w × h`, 8-bit sRGB); `None` for one the picture has none of. The model runs once for all of them,
@@ -339,17 +368,7 @@ impl SegFormer {
             return Err(Error::Model("the scene model gave no classes".into()));
         }
         // the picture's brightness on the stored grid: what the edges are fitted to
-        let mut guide = [vec![0f32; side * side], vec![0f32; side * side], vec![0f32; side * side]];
-        for y in 0..side {
-            let sy = ((y as f32 + 0.5) * h as f32 / side as f32) as usize;
-            for x in 0..side {
-                let sx = ((x as f32 + 0.5) * w as f32 / side as f32) as usize;
-                let i = (sy.min(h - 1) * w + sx.min(w - 1)) * 3;
-                for c in 0..3 {
-                    guide[c][y * side + x] = f32::from(rgb[i + c]) / 255.0;
-                }
-            }
-        }
+        let guide = guide_of(rgb, w, h, side);
         let mut out = Vec::with_capacity(wanted.len());
         for scene in wanted {
             let ids: Vec<usize> = self.labels.iter().enumerate().filter(|(_, l)| scene.classes().contains(&l.as_str())).map(|(i, _)| i).collect();

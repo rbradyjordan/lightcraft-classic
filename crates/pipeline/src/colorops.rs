@@ -29,6 +29,14 @@ impl ColorOps {
         }
         ColorOps(ops)
     }
+
+    /// [`ColorOps::new`] without LightCraft Classic's fitted base colour offsets: for a raw developed as Camera
+    /// Raw develops it, whose colour is already Adobe's.
+    pub fn without_base(s: &DevelopSettings) -> ColorOps {
+        let mut ops = ColorOps::new(s);
+        ops.0.clear_base();
+        ops
+    }
 }
 
 /// How much of V6's tint the global colour-grading wheel keeps under V13.

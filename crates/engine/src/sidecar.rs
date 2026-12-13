@@ -328,6 +328,22 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                     fields: other.into_iter().map(str::to_string).collect(),
                 });
             }
+            // LightCraft Classic: the Look the photo carries is used, so it is no longer something left out
+            let mut partial = partial;
+            if let Some(name) = crate::profile_refs::adopt_embedded_look(xmp, &mut partial, target) {
+                use crate::import::ImportWarningCode as Code;
+                let of_look = |f: &String| f == "Look" || f == "RGBTable" || f.starts_with("Table_");
+                for w in &mut out.warnings {
+                    if matches!(w.code, Code::UnmappedXmp) {
+                        w.fields.retain(|f| !of_look(f));
+                    }
+                }
+                out.warnings.retain(|w| match w.code {
+                    Code::CameraProfile => w.profile.as_deref() != Some(name.as_str()),
+                    Code::UnmappedXmp => !w.fields.is_empty(),
+                    _ => true,
+                });
+            }
             Some(DevelopPatch::Partial(partial))
         }
         None => None,

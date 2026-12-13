@@ -444,6 +444,9 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // carries over, and `LensProfileEnable=0` (the default in most presets) leaves ours as it is.
     if boolean(props, "crs:LensProfileEnable") == Some(true) {
         put(o, "optics.lens_profile", json!(true));
+        // the profile's vignetting strength (Lens Corrections: Amount, 0 to 200); distortion stays: the file's own
+        // correction is the one Camera Raw always applies, whatever that amount says
+        n(o, "LensProfileVignettingScale", "optics.profile_vignetting");
     }
     if let Some(b) = boolean(props, "crs:AutoLateralCA") {
         put(o, "optics.remove_ca", json!(b));

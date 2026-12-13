@@ -18,7 +18,7 @@ let a = CommandLine.arguments
 let w = a.count == 7 ? (Int(a[3]) ?? 0) : 0
 let h = a.count == 7 ? (Int(a[4]) ?? 0) : 0
 let side = a.count == 7 ? (Int(a[6]) ?? 0) : 0
-guard a.count == 7, w > 0, h > 0, side > 0, side <= 1024 else {
+guard a.count == 7, w > 0, h > 0, side > 0, side <= 2048 else {
     fail("usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>", 64)
 }
 let mode = a[1]

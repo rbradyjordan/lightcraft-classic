@@ -382,7 +382,8 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.f("AIR_PRE", fp.air_pre);
     p.f("TONE_MEAN", fp.tone_stats[0]);
     p.f("TONE_MEDIAN", fp.tone_stats[1]);
-    p.f("HS_ADAPTIVE", if fp.hs_adaptive { 1.0 } else { 0.0 });
+    // (2: the table for a raw developed as Camera Raw develops it)
+    p.f("HS_ADAPTIVE", if !fp.hs_adaptive { 0.0 } else if fp.look_curve.is_some() { 2.0 } else { 1.0 });
     p.f("HL", fp.hl);
     p.f("SH", fp.sh);
     p.f("CLAR", fp.clar);

@@ -594,6 +594,16 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
     Some(Imported { preset: Preset { id, name, group, settings, favorite: false, builtin: false }, unmapped })
 }
 
+/// LightCraft Classic: a preset that carries its profile whole (`crs:Look` with the colour table in its parameters)
+/// brings the profile with it ([`crate::profile_refs::adopt_embedded_look`]). A Look profile's own file is left to
+/// `profile.import`.
+fn with_embedded_look(mut i: Imported, xmp: &str) -> Imported {
+    if crate::profile_refs::adopt_embedded_look(xmp, &mut i.preset.settings, crate::crs::Target::Any).is_some() {
+        i.unmapped.retain(|u| u != "Look" && u != "RGBTable" && !u.starts_with("Table_") && !u.starts_with("Profile "));
+    }
+    i
+}
+
 /// Read the presets in file `name` (`bytes`); `group` names the group when the file doesn't
 /// (its folder). Zip bundles are read recursively.
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
@@ -644,13 +654,13 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
             let d = lightcraft_meta::parse_xmp(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
             let props = &d.properties;
             let name = props.get("crs:Name").and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or(stem);
-            build(props, &d.values, name, group, false).map(|i| vec![i]).ok_or_else(|| "no develop settings in this XMP file".into())
+            build(props, &d.values, name, group, false).map(|i| vec![with_embedded_look(i, &text)]).ok_or_else(|| "no develop settings in this XMP file".into())
         }
         // a photo carrying its edits (mobile "DNG presets", edited JPEG / TIFF)
         "dng" | "jpg" | "jpeg" | "tif" | "tiff" => {
             let xmp = embedded_xmp(bytes).ok_or("this photo carries no edits (no XMP)")?;
             let d = lightcraft_meta::parse_xmp(&xmp).map_err(|e| e.to_string())?;
-            build(&d.properties, &d.values, stem, group, true).map(|i| vec![i]).ok_or_else(|| "this photo carries no edits we can use".into())
+            build(&d.properties, &d.values, stem, group, true).map(|i| vec![with_embedded_look(i, &xmp)]).ok_or_else(|| "this photo carries no edits we can use".into())
         }
         _ => crate::presets::parse_preset_file(name, bytes).map(|v| {
             v.into_iter()
