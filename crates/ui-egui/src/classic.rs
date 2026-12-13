@@ -426,16 +426,20 @@ pub fn keymap() -> Keymap {
     KEYS.iter().map(|(id, key)| ((*id).to_string(), (*key).to_string())).collect()
 }
 
-/// What a first run of LightCraft Classic starts with: the Classic theme and layout, with the
-/// left panel group showing, when there was no settings file (`fresh`), and the Classic keys
-/// when the keymap holds none of the user's own. Upstream's defaults are left as they are, so
+/// What a first run of LightCraft Classic starts with: the Classic theme (dark) and layout, with
+/// the left panel group showing, when there was no settings file (`fresh`) or the file was never
+/// opened by Classic (written by upstream LightCraft, which shares the settings folder, or by a
+/// build from before Classic), and the Classic keys when the keymap holds none of the user's own.
+/// Once seeded, the user's own theme choice stays. Upstream's defaults are left as they are, so
 /// its tests and a merged upstream keep passing.
 pub fn seed(ui: &mut crate::state::UiState, fresh: bool) {
-    if fresh {
+    if fresh || !ui.settings.classic_seeded {
         ui.settings.dark_theme = crate::state::DarkTheme::Classic;
+        ui.settings.appearance_mode = crate::state::AppearanceMode::Dark;
         ui.settings.classic_layout = true;
         ui.left_panel = true;
     }
+    ui.settings.classic_seeded = true;
     if ui.settings.keymap.is_empty() {
         ui.settings.keymap = keymap();
     } else if ui.settings.classic_layout {
@@ -516,15 +520,40 @@ mod tests {
     fn seeding_respects_a_users_keymap() {
         let mut s = crate::state::UiState::default();
         s.settings.keymap.insert("panel.crop".into(), "Shift+R".into());
+        s.settings.classic_seeded = true;
         seed(&mut s, false);
         assert_eq!(s.settings.keymap.len(), 1);
-        assert_eq!(s.settings.dark_theme, crate::state::DarkTheme::default(), "an existing settings file keeps its theme");
+        assert_eq!(s.settings.dark_theme, crate::state::DarkTheme::default(), "a settings file Classic has opened keeps its theme");
         let mut fresh = crate::state::UiState::default();
         seed(&mut fresh, true);
         assert_eq!(fresh.settings.keymap, keymap());
         assert_eq!(fresh.settings.dark_theme, crate::state::DarkTheme::Classic);
         assert!(fresh.settings.classic_layout);
         assert!(fresh.left_panel);
+    }
+
+    /// Brady, 13 Dec 2026: a fresh install of Classic didn't open in the Classic theme. Upstream LightCraft
+    /// shares the settings folder, so its `ui.json` (Charcoal, no Classic layout, maybe light) was already there
+    /// and the first run wasn't counted as one. A file Classic never opened gets the Classic look once; a theme
+    /// the user picks afterwards stays.
+    #[test]
+    fn a_settings_file_classic_never_opened_gets_the_classic_look() {
+        let upstream: crate::state::UiState = serde_json::from_value(serde_json::json!({
+            "settings": {"darkTheme": "charcoal", "appearanceMode": "light", "classicLayout": false}
+        }))
+        .expect("an upstream settings file reads");
+        assert!(!upstream.settings.classic_seeded, "upstream files have no Classic marker");
+        let mut s = upstream;
+        seed(&mut s, false);
+        assert_eq!(s.settings.dark_theme, crate::state::DarkTheme::Classic);
+        assert_eq!(s.settings.appearance_mode, crate::state::AppearanceMode::Dark);
+        assert!(s.settings.classic_layout && s.left_panel && s.settings.classic_seeded);
+        // the user picks another theme; the next launch keeps it
+        s.settings.dark_theme = crate::state::DarkTheme::Midnight;
+        let saved: crate::state::UiState = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        let mut again = saved;
+        seed(&mut again, false);
+        assert_eq!(again.settings.dark_theme, crate::state::DarkTheme::Midnight);
     }
 }
 
