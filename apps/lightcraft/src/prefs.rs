@@ -62,26 +62,48 @@ fn shared_prefs_path() -> Option<std::path::PathBuf> {
 }
 
 /// The settings a first run of LightCraft Classic starts from when it has no file of its own yet: upstream
-/// LightCraft's (or Classic 0.22.0's) `ui.json`, read and never set aside or changed here, so only what
+/// LightCraft's (or Classic 0.22.0's) `ui.json`, read and never set aside here, so only what
 /// `classic::carry_over` takes from it (the library, language, GPU and display choices) is used.
 pub(crate) fn shared_prefs() -> Option<UiState> {
-    shared_prefs_at(&shared_prefs_path()?)
+    shared_prefs_at(&shared_prefs_path()?, lightcraft_engine::library::default_dir().as_deref())
 }
 
-pub(crate) fn shared_prefs_at(path: &std::path::Path) -> Option<UiState> {
-    let bytes = std::fs::read(path).ok()?;
-    match decode_saved_ui(&bytes) {
-        Ok((ui, _)) => Some(ui.sanitized()),
-        Err(e) => {
-            log::info!("first run: LightCraft's own settings (ui.json) aren't readable here ({e}); starting from defaults");
-            None
-        }
+/// [`shared_prefs`] from `path`. Upstream can't read a `ui.json` Classic 0.22.0 wrote with its theme, so it may
+/// have set that file aside as `ui.json.corrupt-<time>` and started a new one on its default library: when
+/// `path` names no library of the user's own (none, or `default`), the newest such Classic file that names one
+/// is used instead, so the library location isn't lost.
+pub(crate) fn shared_prefs_at(path: &std::path::Path, default: Option<&std::path::Path>) -> Option<UiState> {
+    let read = |p: &std::path::Path| std::fs::read(p).ok().and_then(|b| decode_saved_ui(&b).ok()).map(|(ui, _)| ui.sanitized());
+    let own_library = |ui: &UiState| !ui.settings.library_path.is_empty() && default != Some(std::path::Path::new(&ui.settings.library_path));
+    let current = read(path);
+    if current.as_ref().is_some_and(own_library) {
+        return current;
     }
+    let dir = path.parent()?;
+    let mut set_aside: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ui.json.corrupt-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    set_aside.sort();
+    let classic = set_aside
+        .into_iter()
+        .rev()
+        .filter_map(|(_, p)| read(&p))
+        .find(|ui| ui.settings.dark_theme == lightcraft_ui_egui::state::DarkTheme::Classic && own_library(ui));
+    if let Some(ui) = &classic {
+        log::info!("first run: the library ({}) comes from Classic 0.22.0's settings that LightCraft set aside", ui.settings.library_path);
+    }
+    classic.or(current)
 }
 
-/// LightCraft Classic up to 0.22.0 saved its settings in upstream's `ui.json`, theme and all, and upstream
-/// can't read the Classic theme: it would set the whole file aside and lose the library location. Put the
-/// dark theme back to upstream's default there (nothing else changes). Not in a `--memory` session.
+/// LightCraft Classic up to 0.22.0 saved its settings in upstream's `ui.json`. Undo what upstream can't live
+/// with, nothing else: a dark theme of "classic" (upstream can't read it and would set the whole file aside,
+/// losing the library location) goes back to Charcoal, and the Lightroom Classic keys 0.22.0 seeded into an
+/// empty keymap (they would stay upstream's shortcuts: Cmd+C opening Copy Settings…) are taken out again. The
+/// keys come out only when nearly all of them are there exactly as seeded, so a key the user set stays. Not in a
+/// `--memory` session.
 pub(crate) fn repair_shared_prefs() {
     if let Some(path) = shared_prefs_path() {
         repair_shared_prefs_at(&path);
@@ -89,22 +111,36 @@ pub(crate) fn repair_shared_prefs() {
 }
 
 pub(crate) fn repair_shared_prefs_at(path: &std::path::Path) {
-    let Ok(bytes) = std::fs::read(path) else { return };
-    let Ok(mut saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
-    let Some(theme) = saved.pointer_mut("/settings/darkTheme") else { return };
-    if theme.as_str() != Some("classic") {
+    // only a plain file: a link to a file elsewhere is not replaced by a copy
+    if std::fs::symlink_metadata(path).map_or(true, |m| !m.is_file()) {
         return;
     }
-    *theme = serde_json::Value::String("charcoal".into());
-    let Ok(text) = serde_json::to_vec_pretty(&saved) else { return };
-    let tmp = path.with_file_name("ui.json.classic-repair");
-    let wrote = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path));
-    match wrote {
-        Ok(()) => log::info!("LightCraft's own settings ({}) had the Classic theme, which it can't read: set back to Charcoal", path.display()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            log::warn!("LightCraft's own settings ({}) couldn't be repaired: {e}", path.display());
+    let Ok(bytes) = std::fs::read(path) else { return };
+    let Ok(mut saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
+    let mut changed = Vec::new();
+    if let Some(theme) = saved.pointer_mut("/settings/darkTheme")
+        && theme.as_str() == Some("classic")
+    {
+        *theme = serde_json::Value::String("charcoal".into());
+        changed.push("the Classic theme");
+    }
+    if let Some(keys) = saved.pointer_mut("/settings/keymap").and_then(serde_json::Value::as_object_mut) {
+        let seeded = lightcraft_ui_egui::classic::keymap();
+        let same: Vec<String> = seeded.iter().filter(|(id, key)| keys.get(id.as_str()).and_then(|v| v.as_str()) == Some(key.as_str())).map(|(id, _)| id.clone()).collect();
+        if !seeded.is_empty() && same.len() * 10 >= seeded.len() * 9 {
+            for id in &same {
+                keys.remove(id);
+            }
+            changed.push("Lightroom Classic's keys");
         }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    let Ok(text) = serde_json::to_vec_pretty(&saved) else { return };
+    match write_atomic(path, &text) {
+        Ok(()) => log::info!("LightCraft's own settings ({}) had {} from LightCraft Classic 0.22.0: taken out", path.display(), changed.join(" and ")),
+        Err(e) => log::warn!("LightCraft's own settings ({}) couldn't be repaired: {e}", path.display()),
     }
 }
 

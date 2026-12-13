@@ -1430,7 +1430,7 @@ fn classic_puts_upstreams_theme_back_and_reads_its_library() {
     let saved = serde_json::json!({"seenVersion": "0.22.0", "unknownToUs": 7,
         "settings": {"darkTheme": "classic", "classicLayout": true, "libraryPath": "/Volumes/Photos/Lib", "gpu": false}});
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let carried = prefs::shared_prefs_at(&path).expect("readable");
+    let carried = prefs::shared_prefs_at(&path, None).expect("readable");
     assert_eq!(carried.settings.library_path, "/Volumes/Photos/Lib");
     assert!(!carried.settings.gpu);
     prefs::repair_shared_prefs_at(&path);
@@ -1445,5 +1445,55 @@ fn classic_puts_upstreams_theme_back_and_reads_its_library() {
         assert_eq!(std::fs::read(&path).unwrap(), text);
     }
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file left");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Classic 0.22.0 also seeded Lightroom Classic's keys into upstream's empty keymap (theme left alone): they
+/// come out again, and a key the user set (one Classic didn't seed, or a Classic one changed) stays. A keymap
+/// holding only a few of Classic's keys is the user's and is left alone.
+#[test]
+fn classic_takes_its_seeded_keys_out_of_upstreams_keymap() {
+    let d = dir("classic-keys");
+    let path = d.join("ui.json");
+    let mut keys = serde_json::Map::new();
+    for (id, key) in lightcraft_ui_egui::classic::keymap() {
+        keys.insert(id, key.into());
+    }
+    let (changed, _) = keys.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
+    keys.insert(changed.clone(), "Cmd+Alt+Shift+F9".into());
+    keys.insert("my.ownCommand".into(), "F12".into());
+    std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"settings": {"darkTheme": "charcoal", "keymap": keys}})).unwrap()).unwrap();
+    prefs::repair_shared_prefs_at(&path);
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(after["settings"]["keymap"], serde_json::json!({changed: "Cmd+Alt+Shift+F9", "my.ownCommand": "F12"}));
+    assert_eq!(after["settings"]["darkTheme"], "charcoal");
+    // a few Classic keys among the user's own: left as they are
+    let few = serde_json::json!({"settings": {"keymap": {"panel.crop": "R", "my.ownCommand": "F12"}}});
+    std::fs::write(&path, serde_json::to_vec(&few).unwrap()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    prefs::repair_shared_prefs_at(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Upstream may already have set a Classic 0.22.0 `ui.json` aside (it can't read the theme) and started a new one
+/// on its default library: a Classic first run takes the library from the newest set-aside Classic file instead.
+#[test]
+fn classic_finds_the_library_in_a_file_upstream_set_aside() {
+    let d = dir("classic-set-aside");
+    let path = d.join("ui.json");
+    let default = d.join("LightCraft Library");
+    let write = |name: &str, v: serde_json::Value| std::fs::write(d.join(name), serde_json::to_vec(&v).unwrap()).unwrap();
+    write("ui.json.corrupt-100", serde_json::json!({"settings": {"darkTheme": "classic", "libraryPath": "/Volumes/Old/Lib"}}));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write("ui.json.corrupt-200", serde_json::json!({"settings": {"darkTheme": "classic", "libraryPath": "/Volumes/Photos/Lib", "recentLibraries": ["/Volumes/Photos/Lib"]}}));
+    write("ui.json.corrupt-300", serde_json::json!({"settings": {"darkTheme": "charcoal", "libraryPath": "/Volumes/Upstream/Lib"}}));
+    write("ui.json", serde_json::json!({"settings": {"darkTheme": "charcoal", "libraryPath": default.to_string_lossy()}}));
+    let carried = prefs::shared_prefs_at(&path, Some(&default)).unwrap();
+    assert_eq!(carried.settings.library_path, "/Volumes/Photos/Lib");
+    assert_eq!(carried.settings.recent_libraries, ["/Volumes/Photos/Lib"]);
+    // a library of the user's own in ui.json wins
+    write("ui.json", serde_json::json!({"settings": {"libraryPath": "/Volumes/Mine/Lib"}}));
+    assert_eq!(prefs::shared_prefs_at(&path, Some(&default)).unwrap().settings.library_path, "/Volumes/Mine/Lib");
     let _ = std::fs::remove_dir_all(&d);
 }
