@@ -20,6 +20,7 @@ pub mod import;
 pub mod keys;
 pub mod setup;
 pub mod shell;
+pub mod wheel;
 
 use crate::shortcuts::Keymap;
 use crate::theme::Tokens;

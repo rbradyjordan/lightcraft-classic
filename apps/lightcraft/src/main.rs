@@ -641,15 +641,19 @@ fn main() -> eframe::Result {
         size: lightcraft_ui_egui::window_place::DEFAULT_SIZE,
         zoomed: true,
     }));
+    // LightCraft Classic: the system title bar above the window (traffic lights and "<library> - LightCraft Classic -
+    // <module>"), as Lightroom Classic has it; it follows the system's light or dark appearance. The stock layout keeps
+    // its title bar drawn into the top bar. Read at launch: switching the layout takes effect after a restart.
+    let classic_titlebar = prefs.as_ref().is_none_or(|ui| ui.settings.classic_layout);
     let options = eframe::NativeOptions {
         renderer,
         viewport: as_remembered(egui::ViewportBuilder::default().with_title("LightCraft Classic"), opens_as, MAXIMIZE_LATER)
             .with_min_inner_size(lightcraft_ui_egui::window_place::MIN_SIZE)
             .with_drag_and_drop(true)
             .with_transparent(window_gpu::composes_window(compose_window, window_renderer))
-            .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
-            .with_title_shown(false)
+            .with_fullsize_content_view(!classic_titlebar)
+            .with_titlebar_shown(classic_titlebar)
+            .with_title_shown(classic_titlebar)
             .with_icon(app_icon())
             // Wayland matches the window to packaging/linux/ai.storyteller.lightcraft.desktop by this id
             .with_app_id(app_id()),
@@ -716,7 +720,7 @@ fn main() -> eframe::Result {
                 }
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
-                app.integrated_titlebar = cfg!(target_os = "macos");
+                app.integrated_titlebar = cfg!(target_os = "macos") && !classic_titlebar;
                 app.notices.extend(prefs_warning);
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice);

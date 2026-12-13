@@ -139,8 +139,29 @@ fn apply_folds(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The window's title as Lightroom Classic's ("Global.lrcat - Adobe Photoshop Lightroom Classic - Develop"):
+/// "<library> - LightCraft Classic - <module>", without the library while none is open on disk.
+pub fn window_title(app: &LightcraftApp) -> String {
+    let module = crate::i18n::tr(layout::current(app).label());
+    match crate::panels::settings::open_library_name(app).filter(|name| !name.is_empty()) {
+        Some(library) => format!("{library} - LightCraft Classic - {module}"),
+        None => format!("LightCraft Classic - {module}"),
+    }
+}
+
+/// Sends the window title when the library or the module changed (G, E, D, the Module Picker or any command).
+fn sync_title(app: &LightcraftApp, ctx: &egui::Context) {
+    let title = window_title(app);
+    let id = egui::Id::unique("classic-window-title");
+    if ctx.data(|d| d.get_temp::<String>(id)).as_deref() != Some(title.as_str()) {
+        ctx.data_mut(|d| d.insert_temp(id, title.clone()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+}
+
 /// The whole window below the system title bar.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    sync_title(app, ui.ctx());
     apply_folds(app, ui.ctx());
     super::keys::track_crop(app);
     // (Previous Import is the last import alone, as Lightroom's is)
@@ -277,7 +298,15 @@ struct Scrolled {
 fn rail_scroll(ui: &egui::Ui, side: &str, salt: &str) -> egui::ScrollArea {
     let area = egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     let goto_id = egui::Id::unique(("classic-rail-goto", side));
-    match ui.ctx().data_mut(|d| d.remove_temp::<f32>(goto_id)) {
+    let mut goto = ui.ctx().data_mut(|d| d.remove_temp::<f32>(goto_id));
+    // the wheel over the group, taken from the raw input so no value control in it sees it (`super::wheel`)
+    if let Some(dy) = super::wheel::take(ui.ctx(), side)
+        && let Some(s) = ui.ctx().data(|d| d.get_temp::<Scrolled>(egui::Id::unique(("classic-rail", side))))
+    {
+        let max = (s.content - s.view.height()).max(0.0);
+        goto = Some((goto.unwrap_or(s.offset) - dy).clamp(0.0, max));
+    }
+    match goto {
         Some(y) => area.vertical_scroll_offset(y),
         None => area,
     }
@@ -374,7 +403,8 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
     let left = match (app.integrated_titlebar, app.window_is_fullscreen) {
         (true, false) => 78,
         (true, true) => 16,
-        (false, _) => 10,
+        // under the system title bar: the badge 20 pt in, as Lightroom's plate
+        (false, _) => 14,
     };
     egui::Panel::top("top_bar")
         .exact_size(TOP_H)
@@ -1390,10 +1420,12 @@ fn develop_left(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
             let h = if closed { view_h - used - below - 16.0 } else { view_h * 0.28 };
             let h = h.max(120.0);
             panel_box(ui, c, |ui| {
-                ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
+                let list = ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
                     ui.set_min_height(h);
                     crate::panels::presets::show(app, ui);
                 });
+                // the Presets list scrolls on its own: it keeps its wheel
+                super::wheel::nested(ui.ctx(), list.response.rect.intersect(ui.clip_rect()));
             });
         }
         let snap_top = ui.cursor().min;
@@ -1423,6 +1455,7 @@ fn develop_left(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
         end_sliding(ui);
     });
     note_scroll(ui, "left", &out);
+    super::wheel::view(ui.ctx(), "left", out.inner_rect);
 }
 
 /// Machine Learning Presets: what the library's own edits suggest for the photo in front (`classic_suggest`), each
@@ -1743,6 +1776,9 @@ fn right_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrom
             lrc::paint(ui.painter(), "SmallFlourish", end.center(), 1.0);
         });
         note_scroll(ui, "right", &out);
+        if module == Module::Develop {
+            super::wheel::view(ui.ctx(), "right", out.inner_rect);
+        }
     });
     match module {
         // (with several photos selected Lightroom's Previous becomes Sync…: the active photo's settings to the rest)

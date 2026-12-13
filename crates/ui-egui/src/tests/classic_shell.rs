@@ -174,3 +174,28 @@ fn the_identity_plate_shows_a_task_and_stops_it() {
     assert!(!has(&h, "plate:task"));
     assert!(h.painted_text().iter().any(|t| t == "LightCraft Classic"), "the plate is itself again");
 }
+
+// (kept out of `tests::titlebar`, whose upstream tests share the process-wide Classic switch)
+// Scenario: LightCraft Classic keeps the system title bar (macOS draws it, light or dark as the system is): the top
+// bar is no window handle, and the title names the library, the product and the module, as Lightroom Classic's
+#[test]
+fn the_classic_window_title_names_the_module_under_the_system_bar() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1512.0, 982.0], 1.0);
+    for (c, p) in [("view.theme", json!({"theme": "classic"})), ("view.classicLayout", json!({"on": true}))] {
+        let r = h.request("engine.execute", json!({"command": c, "params": p}), T);
+        assert_eq!(r["ok"], true, "{c}: {r}");
+    }
+    h.settle(SETTLE);
+    assert!(!h.app.integrated_titlebar);
+    assert!(h.app.widgets.iter().all(|(w, _)| w != "region:titlebar"), "the Classic top bar is not a window handle");
+    // (the demo library is not on disk, so no library name leads the title)
+    let r = h.request("engine.execute", json!({"command": "view.detail", "params": {"develop": true}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.window_title(), "LightCraft Classic - Develop");
+    crate::classic::layout::switch(&mut h.app, crate::classic::layout::Module::Library);
+    h.settle(SETTLE);
+    assert_eq!(h.app.window_title(), "LightCraft Classic - Library");
+}

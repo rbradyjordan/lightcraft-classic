@@ -263,6 +263,8 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     let (id, enabled, value, scrub_rate) = (props.id, props.enabled, props.value, props.scrub_rate);
     let name = props.name.clone();
     // A vertical wheel edits only a row a press selected; a sideways swipe edits the row under the pointer.
+    // (LightCraft Classic: over the Develop panels the wheel never reaches a row; `crate::classic::wheel` takes it out
+    // of the raw input for the panel. Directional, not Gated: a focused value field must not take the wheel elsewhere.)
     let out = with_env(
         ui,
         |set| {

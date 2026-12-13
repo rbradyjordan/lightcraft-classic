@@ -394,6 +394,9 @@ impl LightcraftApp {
 
     /// "LightCraft — <library name>" (just the channel's name for a library that isn't saved).
     pub fn window_title(&self) -> String {
+        if crate::classic::layout::on(self) {
+            return crate::classic::shell::window_title(self);
+        }
         crate::channel::window_title(panels::settings::open_library_name(self).as_deref())
     }
 
