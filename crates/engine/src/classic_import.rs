@@ -37,10 +37,8 @@ fn files_in(dir: &Path, exts: &[&str], depth: usize, out: &mut Vec<PathBuf>) {
                     files_in(&p, exts, depth - 1, out);
                 }
             }
-            Ok(t) if t.is_file() => {
-                if p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.iter().any(|e| e.eq_ignore_ascii_case(x))) {
-                    out.push(p);
-                }
+            Ok(t) if t.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.iter().any(|e| e.eq_ignore_ascii_case(x))) => {
+                out.push(p);
             }
             _ => {}
         }

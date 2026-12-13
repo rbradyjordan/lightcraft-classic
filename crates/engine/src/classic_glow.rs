@@ -399,7 +399,7 @@ pub fn apply(
             let small_req = RenderRequest { apply_crop: req.apply_crop, space: req.space, quality: req.quality, ..RenderRequest::fit(pw, ph) };
             let small = plain(&without, &small_req);
             let mut img = Img::new(small.image.width, small.image.height, 3);
-            for (o, px) in img.d.chunks_exact_mut(3).zip(&small.image.data) {
+            for (o, px) in img.d.as_chunks_mut::<3>().0.iter_mut().zip(&small.image.data) {
                 for c in 0..3 {
                     o[c] = srgb_decode(f32::from(px[c]) / 255.0);
                 }
@@ -472,7 +472,7 @@ pub fn apply(
         let (dw, trc) = (deep.width.max(1), deep.space.trc());
         match &mut deep.samples {
             DeepSamples::F32(d) => d.par_chunks_mut(dw * 3).enumerate().for_each(|(y, row)| {
-                for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let mut lin = [px[0], px[1], px[2]];
                     over_all(&made, ((x + ox) as f32 + 0.5) / fw, ((y + oy) as f32 + 0.5) / fh, &mut lin);
                     // (an HDR render keeps what is above SDR white)
@@ -482,7 +482,7 @@ pub fn apply(
                 }
             }),
             DeepSamples::U16(d) => d.par_chunks_mut(dw * 3).enumerate().for_each(|(y, row)| {
-                for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let mut lin = [0.0f32; 3];
                     for c in 0..3 {
                         lin[c] = trc.decode(f32::from(px[c]) / 65535.0);

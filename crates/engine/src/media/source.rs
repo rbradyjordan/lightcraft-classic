@@ -21,7 +21,8 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// 10: Calibration primaries ahead of the camera profile's tables, as Camera Raw applies them (measured Dec 2026).
 /// 11: Fujifilm and Sony raws on Camera Raw's base; a file's own vignetting correction applied in full.
 /// 12: Bloom and Halation lit from an HDR render, Glow refitted; Lens Blur by depth rank, bokeh shapes, Cat Eye.
-const CLASSIC_RENDER: u64 = 12;
+/// 13: Lens Blur's depth edges fitted to the photo; raws on Camera Raw's base edit white balance in Kelvin.
+const CLASSIC_RENDER: u64 = 13;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

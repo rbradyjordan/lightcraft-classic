@@ -256,7 +256,7 @@ pub(crate) fn prepare(app: &LightcraftApp, ui: &mut egui::Ui) {
 }
 
 /// The width a dialog first takes (its content may be wider).
-fn dialog_width(dlg: &Dialog) -> f32 {
+fn dialog_width(ctx: &egui::Context, dlg: &Dialog) -> f32 {
     match dlg {
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
         Dialog::SmartRules { .. } => 680.0,
@@ -269,7 +269,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
-        Dialog::Export { .. } if crate::classic::shell_on() => 820.0,
+        Dialog::Export { .. } if crate::classic::shell_on_in(ctx) => 820.0,
         Dialog::Export { .. } => 599.2,
         _ => 380.0,
     }
@@ -531,7 +531,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let widest = if settings { ctx.data(|d| d.get_temp::<f32>(widest_id)).unwrap_or(0.0).min(screen.width() * 0.9) } else { 0.0 };
     // (the body's width: the dialog's padding comes on top of it)
     let room = screen.width() - 2.0 * DIALOG_SCREEN_MARGIN - DIALOG_PADDING;
-    let width = if import { import_size[0] } else { dialog_width(&dlg) }.min(room).max(widest).max(1.0);
+    let width = if import { import_size[0] } else { dialog_width(&ctx, &dlg) }.min(room).max(widest).max(1.0);
     // As the old window did, the dialog starts at its width and grows to what its content needs, never to the
     // window's: a field that fills the width it is given fills the dialog's.
     let grown_id = id.with("grown");

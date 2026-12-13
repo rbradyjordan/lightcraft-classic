@@ -560,3 +560,18 @@ fn a_scan_cannot_clear_pending_behind_a_newer_marker_for_another_database() {
     assert!(look_checked(&dir), "a stable scan with the recorded key clears pending");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_write_under_the_folder_identity_the_marker_holds_keeps_the_scan() {
+    // The preview writer passes the folder identity it captured (not the proxy's per-camera key), so a build for a
+    // camera with Camera Raw data does not force the next open to look through the folder again.
+    let dir = temp("lens-marker-folder-key");
+    mark_look_checked(&dir).unwrap();
+    assert!(look_checked(&dir));
+    invalidate_look_check_for_write(&dir, crate::lens_profiles::folder_key()).unwrap();
+    assert!(look_checked(&dir), "a write under the recorded folder identity leaves the scan current");
+    let camera = proxy_key(crate::lens_profiles::cache_key(), 7);
+    invalidate_look_check_for_write(&dir, camera).unwrap();
+    assert!(!look_checked(&dir), "a write under any other identity still invalidates it");
+    std::fs::remove_dir_all(dir).unwrap();
+}

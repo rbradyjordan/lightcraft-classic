@@ -39,7 +39,7 @@ pub(super) fn crop_overlay(
         }
         None => d,
     };
-    let lr = app.ui.settings.crop_lightroom();
+    let lr = crate::classic::shell::crop_lightroom(app);
     let pan = app.ui.crop_pan;
     let angle = d.crop.geometry.angle;
     let r = d.crop.geometry.rect;
@@ -547,7 +547,7 @@ fn crop_keys(
     frame: &Frame,
 ) -> bool {
     let pan = app.ui.crop_pan;
-    let lr = app.ui.settings.crop_lightroom();
+    let lr = crate::classic::shell::crop_lightroom(app);
     let r = d.crop.geometry.rect;
     let centre = if pts.len() == 4 { pts.iter().fold(Pos2::ZERO, |acc, q| acc + q.to_vec2() / 4.0) } else { return false };
     let pct = |v: f64| if v.is_finite() { (v * 100.0).round() as i64 } else { 0 };

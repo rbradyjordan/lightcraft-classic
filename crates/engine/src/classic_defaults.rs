@@ -87,7 +87,7 @@ pub fn reset_controls(s: &mut Session, p: &Value) -> Result<Value> {
     let mut unknown = Vec::new();
     for c in &list {
         if c.starts_with("wb.") {
-            d.wb = base.wb.clone();
+            d.wb = base.wb;
             continue;
         }
         match controls::find(c) {

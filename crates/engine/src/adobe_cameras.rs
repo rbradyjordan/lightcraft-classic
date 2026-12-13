@@ -3,14 +3,15 @@
 //! Camera Raw gives each camera a `BaselineExposure` and adjusts it per raw format. Adobe ships no data file for it:
 //! the values are code in Adobe DNG Converter. `packaging/macos/classic-adobe-cameras.py` reads the converter installed
 //! on the owner's Mac in place and writes them to `~/Library/Application Support/LightCraft Classic/adobe-cameras.json`
-//! (`LIGHTCRAFT_ADOBE_CAMERAS` names another file; empty or `off` turns this off; unit tests read none). The values are
+//! (`LIGHTCRAFT_ADOBE_CAMERAS` names another file; empty or `off` turns this off; tests read none,
+//! [`crate::host_data_off`]). The values are
 //! Adobe's: they stay on that Mac and are never part of the repository or of a packaged app. Without the file the
 //! engine uses the values measured on our rig (`files::load`), then an estimate from the camera's own JPEGs
 //! ([`crate::exposure_estimate`]).
 //!
 //! What Camera Raw adds to a raw's exposure, from the converter's code (checked against its DNGs, Dec 2026):
 //! - Fujifilm, the bodies whose RAFs record `RawExposureBias` (the table marks them): the camera's value plus the
-//!   rule's offset (−0.5) less the bias. The decoder already turns the bias into the file's baseline exposure, so only
+//!   rule's offset less the bias. The decoder already turns the bias into the file's baseline exposure, so only
 //!   the camera's value plus the offset is added here ([`fujifilm`]).
 //! - Canon CR3: the camera's value plus a step per ISO, plus log2 of the stated white level (capped at the body's
 //!   nominal white) over the nominal white, above black, rounded to 0.01 as the converter rounds it; the DNG then
@@ -146,12 +147,12 @@ impl Table {
 }
 
 /// Where the table is read from: `LIGHTCRAFT_ADOBE_CAMERAS` (empty or `off`: nowhere), else the user's Application
-/// Support on macOS; nowhere in unit tests.
+/// Support on macOS; nowhere in tests ([`crate::host_data_off`]).
 pub fn path() -> Option<PathBuf> {
     match std::env::var_os("LIGHTCRAFT_ADOBE_CAMERAS") {
         Some(v) if v.is_empty() || v == "off" => None,
         Some(v) => Some(PathBuf::from(v)),
-        None if cfg!(test) || !cfg!(target_os = "macos") => None,
+        None if crate::host_data_off() || !cfg!(target_os = "macos") => None,
         None => Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/LightCraft Classic/adobe-cameras.json")),
     }
 }
@@ -160,9 +161,11 @@ struct State {
     checked: Option<Instant>,
     stamp: Option<(u64, SystemTime)>,
     table: Option<Arc<Table>>,
+    /// A hash of the table file's text (0: none): the same table written again (Setup's Read Again) keeps it.
+    content: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { checked: None, stamp: None, table: None });
+static STATE: Mutex<State> = Mutex::new(State { checked: None, stamp: None, table: None, content: 0 });
 
 /// The table, read again when its file changes (looked at no more than every [`RECHECK`]).
 pub fn table() -> Option<Arc<Table>> {
@@ -175,12 +178,18 @@ pub fn table() -> Option<Arc<Table>> {
     let Some(p) = path() else {
         st.stamp = None;
         st.table = None;
+        st.content = 0;
         return None;
     };
     let stamp = std::fs::metadata(&p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
     if stamp != st.stamp {
         st.stamp = stamp;
-        st.table = stamp.and_then(|_| std::fs::read_to_string(&p).ok()).and_then(|t| Table::parse(&t)).map(Arc::new);
+        let text = stamp.and_then(|_| std::fs::read_to_string(&p).ok());
+        st.table = text.as_deref().and_then(Table::parse).map(Arc::new);
+        st.content = match (&st.table, &text) {
+            (Some(_), Some(t)) => lightcraft_preview::Hasher128::new().str("adobe-cameras-v2").str(t).finish().0 as u64 | 1,
+            _ => 0,
+        };
     }
     st.table.clone()
 }
@@ -190,22 +199,25 @@ pub fn reload() {
     STATE.lock().unwrap_or_else(PoisonError::into_inner).checked = None;
 }
 
-/// Identity of the table in use (0: none), for render cache keys: a render of a camera the table newly covers is
-/// not the one cached before it.
+/// Identity of the table in use (0: none): a hash of its text, so writing the same table again changes nothing.
+/// Only the smart previews' folder check takes it whole ([`folded`]); renders take their own camera's part
+/// ([`camera_key`], through `files::camera_raw_key`).
 pub(crate) fn cache_key() -> u64 {
     let _ = table();
-    let st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    match (&st.table, st.stamp) {
-        (Some(t), Some((len, at))) => {
-            let secs = at.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-            lightcraft_preview::Hasher128::new().str("adobe-cameras-v1").u64(len).u64(secs).u64(t.len() as u64).finish().0 as u64
-        }
-        _ => 0,
-    }
+    STATE.lock().unwrap_or_else(PoisonError::into_inner).content
 }
 
-/// `key` with the Camera Raw data in use folded in ([`cache_key`] and the JPEG estimates); `key` itself when there is
-/// none, so a build without it keeps every key it had.
+/// What the table says about one camera (0: nothing), for the render keys of that camera's photos alone: a table that
+/// newly covers, or changes, one camera re-renders that camera's photos and no others.
+pub(crate) fn camera_key(make: Option<&str>, model: &str) -> u64 {
+    let Some(t) = table() else { return 0 };
+    let Some(c) = t.find(make, model).filter(|c| c.rule(make).is_some()) else { return 0 };
+    lightcraft_preview::Hasher128::new().str("adobe-camera-v1").str(&format!("{c:?}")).finish().0 as u64 | 1
+}
+
+/// `key` with all the Camera Raw data in use folded in ([`cache_key`] and the JPEG estimates); `key` itself when there
+/// is none, so a build without it keeps every key it had. For the smart previews' folder check: a change sends it
+/// through the folder again, where only the proxies of the cameras that changed are rebuilt.
 pub(crate) fn folded(key: u64) -> u64 {
     let (a, e) = (cache_key(), crate::exposure_estimate::cache_key());
     if a == 0 && e == 0 {
@@ -453,19 +465,20 @@ pub fn read_in_background(again: bool) {
 mod tests {
     use super::*;
 
-    /// A table as the tool writes it, cut to the cameras the tests use (the values are the converter's for them).
+    /// A table as the tool writes it, with made-up cameras and values (Adobe's own stay on the owner's Mac: the
+    /// ignored test below checks them against our measurements, reading the converter at run time).
     fn sample() -> Table {
         Table::parse(
             r#"{"format": "lightcraft-classic-adobe-cameras", "version": 1, "cameras": [
-              {"id": 119, "name": "Canon EOS R5 Mark II", "baseline_exposure": 0.66, "exif": [{"make": "Canon", "model": "Canon EOS R5m2"}],
-               "canon_cr3": {"iso": [[50, -0.85], [64, 0.0], [400, -0.15]], "nominal_white": 16384}},
-              {"id": 120, "name": "Canon EOS R5 C", "baseline_exposure": 0.75, "exif": [{"make": "Canon", "model": "Canon EOS R5 C"}],
-               "canon_cr3": {"iso": [[50, -0.85], [64, 0.0], [100, 0.15], [125, 0.05], [320, 0.0], [1250, -0.15]], "nominal_white": 16384}},
-              {"id": 172, "name": "Fujifilm X100VI", "baseline_exposure": -0.2, "exif": [{"make": "FUJIFILM", "model": "X100VI"}], "fujifilm_bias": {"offset": -0.5}},
-              {"id": 206, "name": "Fujifilm X-T2", "baseline_exposure": 0.15, "exif": [{"make": "FUJIFILM", "model": "X-T2"}]},
-              {"id": 696, "name": "Sony ILCE-7M4", "baseline_exposure": 0.35},
-              {"id": 390, "name": "Nikon Z 6_2", "baseline_exposure": 0.0, "exif": [{"make": "NIKON CORPORATION", "model": "NIKON Z 6_2"}]},
-              {"id": 9, "name": "Canon EOS 5D", "baseline_exposure": 0.25, "exif": [{"make": "Canon", "model": "Canon EOS 5D", "prefix": true}]}
+              {"id": 1, "name": "Canon EOS Test", "baseline_exposure": 0.5, "exif": [{"make": "Canon", "model": "Canon EOS Tst"}],
+               "canon_cr3": {"iso": [[50, -0.5], [80, 0.0], [500, -0.25]], "nominal_white": 16000}},
+              {"id": 2, "name": "Canon EOS Test C", "baseline_exposure": 0.4, "exif": [{"make": "Canon", "model": "Canon EOS Test C"}],
+               "canon_cr3": {"iso": [[50, -0.5], [80, 0.0], [200, 0.1]], "nominal_white": 16000}},
+              {"id": 3, "name": "Fujifilm X-Test", "baseline_exposure": -0.3, "exif": [{"make": "FUJIFILM", "model": "X-Test"}], "fujifilm_bias": {"offset": -0.4}},
+              {"id": 4, "name": "Fujifilm X-Plain", "baseline_exposure": 0.2, "exif": [{"make": "FUJIFILM", "model": "X-Plain"}]},
+              {"id": 5, "name": "Sony ILCE-TEST", "baseline_exposure": 0.3},
+              {"id": 6, "name": "Nikon Z Test", "baseline_exposure": 0.0, "exif": [{"make": "NIKON CORPORATION", "model": "NIKON Z Test"}]},
+              {"id": 7, "name": "Canon EOS Prefix", "baseline_exposure": 0.1, "exif": [{"make": "Canon", "model": "Canon EOS Prefix", "prefix": true}]}
             ]}"#,
         )
         .expect("sample table")
@@ -475,13 +488,13 @@ mod tests {
     fn a_table_finds_cameras_by_their_exif_names_and_adobes_names() {
         let t = sample();
         let name = |make: &str, model: &str| t.find(Some(make), model).map(|c| c.name.as_str());
-        assert_eq!(name("Canon", "Canon EOS R5m2"), Some("Canon EOS R5 Mark II"));
-        assert_eq!(name("FUJIFILM", "X100VI"), Some("Fujifilm X100VI"));
-        assert_eq!(name("SONY", "ILCE-7M4"), Some("Sony ILCE-7M4"), "by Adobe's name: the converter picks Sony bodies by number");
-        assert_eq!(name("Canon", "Canon EOS R5 C"), Some("Canon EOS R5 C"));
-        assert_eq!(name("Canon", "Canon EOS 5D Mark IV"), Some("Canon EOS 5D"), "a prefix test");
-        assert_eq!(name("SONY", "X100VI"), None, "the make must be the camera's");
-        assert_eq!(t.find(None, "X100VI").map(|c| c.name.as_str()), None);
+        assert_eq!(name("Canon", "Canon EOS Tst"), Some("Canon EOS Test"));
+        assert_eq!(name("FUJIFILM", "X-Test"), Some("Fujifilm X-Test"));
+        assert_eq!(name("SONY", "ILCE-TEST"), Some("Sony ILCE-TEST"), "by Adobe's name: the converter picks Sony bodies by number");
+        assert_eq!(name("Canon", "Canon EOS Test C"), Some("Canon EOS Test C"));
+        assert_eq!(name("Canon", "Canon EOS Prefix Mark IV"), Some("Canon EOS Prefix"), "a prefix test");
+        assert_eq!(name("SONY", "X-Test"), None, "the make must be the camera's");
+        assert_eq!(t.find(None, "X-Test").map(|c| c.name.as_str()), None);
         assert!(Table::parse(r#"{"format": "other", "version": 1, "cameras": []}"#).is_none());
         assert!(Table::parse(r#"{"format": "lightcraft-classic-adobe-cameras", "version": 2, "cameras": [{"name": "A B", "baseline_exposure": 0}]}"#).is_none());
     }
@@ -490,35 +503,36 @@ mod tests {
     fn only_the_rules_read_from_the_converter_apply() {
         let t = sample();
         let rule = |make: &str, model: &str| t.find(Some(make), model).and_then(|c| c.rule(Some(make))).map(|r| matches!(r, Rule::Fujifilm { .. }));
-        assert_eq!(rule("FUJIFILM", "X100VI"), Some(true));
-        assert_eq!(rule("FUJIFILM", "X-T2"), None, "a body without the bias rule");
-        assert_eq!(rule("NIKON CORPORATION", "NIKON Z 6_2"), None, "a make whose rules were not read");
-        assert_eq!(rule("SONY", "ILCE-7M4"), Some(false));
+        assert_eq!(rule("FUJIFILM", "X-Test"), Some(true));
+        assert_eq!(rule("FUJIFILM", "X-Plain"), None, "a body without the bias rule");
+        assert_eq!(rule("NIKON CORPORATION", "NIKON Z Test"), None, "a make whose rules were not read");
+        assert_eq!(rule("SONY", "ILCE-TEST"), Some(false));
     }
 
-    /// The values the engine measured on the rig for these bodies (`files::load`'s table) come out of Adobe's own:
-    /// R5 Mark II levels from its raws (ISO 100: black 512, stated white 14008; ISO 125: black 512, white 14888;
-    /// ISO 800: black 2048, white 14888), X100VI and X-T30 II at −0.70 / −0.60, the ILCE-7M4's linear raws at 0.397.
+    /// The rules' arithmetic, on made-up values.
     #[test]
-    fn adobes_values_reproduce_the_measured_ones() {
-        let r5m2 = [(50, -0.85), (64, 0.0), (400, -0.15)];
-        let c = |iso, black, white, ev| canon_cr3(0.66, &r5m2, Some(16384.0), Some(iso), black, white, ev).unwrap();
-        assert!((c(100, 512.0, 14008.0, 0.0) - 0.196).abs() < 0.006, "{}", c(100, 512.0, 14008.0, 0.0));
-        assert!((c(125, 512.0, 14888.0, 0.0) - 0.377).abs() < 0.006, "{}", c(125, 512.0, 14888.0, 0.0));
-        assert!((c(800, 2048.0, 14888.0, 0.0) - 0.191).abs() < 0.006, "{}", c(800, 2048.0, 14888.0, 0.0));
+    fn the_rules_add_up() {
+        let steps = [(50, -0.5), (80, 0.0), (500, -0.25)];
+        let c = |iso, black, white, ev| canon_cr3(0.5, &steps, Some(16000.0), Some(iso), black, white, ev).unwrap();
+        // the camera's value, the ISO's step and the stated white over the nominal one, rounded as the converter
+        // rounds, then the stated white over the nominal once more
+        let expect = |step: f64, black: f64, white: f64| {
+            let ratio = (white - black) / (16000.0 - black);
+            hundredths(0.5 + step + ratio.log2()) + ratio.log2()
+        };
+        assert!((c(100, 500.0, 14000.0, 0.0) - expect(0.0, 500.0, 14000.0)).abs() < 1e-12);
+        assert!((c(800, 2000.0, 15000.0, 0.0) - expect(-0.25, 2000.0, 15000.0)).abs() < 1e-12);
+        assert!((c(40, 500.0, 14000.0, 0.0) - expect(-0.5, 500.0, 14000.0)).abs() < 1e-12, "below the first step: the first");
         // the decoder's raised white (and the stops it added for it) give the same
-        let raised = 512.0 + (14008.0 - 512.0) * 2f64.powf(0.2);
-        assert!((c(100, 512.0, raised, 0.2) - c(100, 512.0, 14008.0, 0.0)).abs() < 1e-9);
-        // DNG Converter's BaselineExposure for these files: 0.43 at ISO 100, 0.35 at ISO 800 (white 16384 in the DNG)
-        assert!((c(100, 512.0, 14008.0, 0.0) - (0.43 + (13496.0f64 / 15872.0).log2())).abs() < 1e-9);
-        assert!((c(800, 2048.0, 14888.0, 0.0) - (0.35 + (12840.0f64 / 14336.0).log2())).abs() < 1e-9);
-        assert_eq!(canon_cr3(0.66, &r5m2, Some(16384.0), None, 512.0, 14008.0, 0.0), None, "stepped by ISO: the ISO is needed");
-        assert_eq!(canon_cr3(0.5, &[], None, None, 512.0, 14008.0, 0.0), Some(0.5));
-        assert!((fujifilm(-0.2, -0.5) - -0.70).abs() < 1e-12);
-        assert!((fujifilm(-0.1, -0.5) - -0.60).abs() < 1e-12);
-        assert!((fujifilm(-0.15, -0.5) - -0.65).abs() < 1e-12);
-        assert!((sony(0.35, true, 1024.0, 16895.0) - 0.397).abs() < 0.001);
-        assert_eq!(sony(0.35, false, 512.0, 16383.0), 0.35);
+        let raised = 500.0 + (14000.0 - 500.0) * 2f64.powf(0.2);
+        assert!((c(100, 500.0, raised, 0.2) - c(100, 500.0, 14000.0, 0.0)).abs() < 1e-9);
+        // a stated white above the nominal one is capped at it in the rounded part
+        assert!((c(100, 500.0, 17000.0, 0.0) - (0.5 + (16500.0f64 / 15500.0).log2())).abs() < 1e-9);
+        assert_eq!(canon_cr3(0.5, &steps, Some(16000.0), None, 500.0, 14000.0, 0.0), None, "stepped by ISO: the ISO is needed");
+        assert_eq!(canon_cr3(0.5, &[], None, None, 500.0, 14000.0, 0.0), Some(0.5));
+        assert!((fujifilm(-0.3, -0.4) - -0.70).abs() < 1e-12);
+        assert!((sony(0.3, true, 1024.0, 16896.0) - (0.3 + (15872.0f64 / 15360.0).log2())).abs() < 1e-12);
+        assert_eq!(sony(0.3, false, 512.0, 16383.0), 0.3);
     }
 
     /// The app's own run of the tool against the installed converter, writing where `LIGHTCRAFT_ADOBE_CAMERAS` says
@@ -540,8 +554,23 @@ mod tests {
         let ReadStatus::Done(n) = read_status() else { panic!("{:?}", read_status()) };
         assert!(n > 500, "{n} cameras");
         let t = table().expect("the table it wrote");
-        assert!(t.find(Some("FUJIFILM"), "X100VI").is_some_and(|c| (c.baseline_exposure - -0.2).abs() < 1e-9));
-        assert!(t.find(Some("SONY"), "ILCE-7M4").is_some_and(|c| (c.baseline_exposure - 0.35).abs() < 1e-9));
+        // what the converter's values give reproduces what we measured on the rig (`files::load`'s table): the R5
+        // Mark II from its raws' levels (ISO 100: black 512, stated white 14008; ISO 125: black 512, white 14888;
+        // ISO 800: black 2048, white 14888), the X100VI and X-T30 II at −0.70 / −0.60, the ILCE-7M4's linear raws at
+        // 0.397
+        let r5 = t.find(Some("Canon"), "Canon EOS R5m2").expect("R5 Mark II");
+        let Some(Rule::Canon { iso, nominal_white }) = r5.rule(Some("Canon")) else { panic!("R5 Mark II rule") };
+        let c = |at, black, white| canon_cr3(r5.baseline_exposure, iso, nominal_white, Some(at), black, white, 0.0).unwrap();
+        assert!((c(100, 512.0, 14008.0) - 0.196).abs() < 0.006, "{}", c(100, 512.0, 14008.0));
+        assert!((c(125, 512.0, 14888.0) - 0.377).abs() < 0.006, "{}", c(125, 512.0, 14888.0));
+        assert!((c(800, 2048.0, 14888.0) - 0.191).abs() < 0.006, "{}", c(800, 2048.0, 14888.0));
+        for (model, measured) in [("X100VI", -0.70), ("X-T30 II", -0.60)] {
+            let cam = t.find(Some("FUJIFILM"), model).expect(model);
+            let Some(Rule::Fujifilm { offset }) = cam.rule(Some("FUJIFILM")) else { panic!("{model} rule") };
+            assert!((fujifilm(cam.baseline_exposure, offset) - measured).abs() < 0.02, "{model}");
+        }
+        let a7 = t.find(Some("SONY"), "ILCE-7M4").expect("ILCE-7M4");
+        assert!((sony(a7.baseline_exposure, true, 1024.0, 16895.0) - 0.397).abs() < 0.01);
         // the table records the converter it came from: a later launch finds it current and leaves it alone
         let binary = std::fs::metadata(converter_binary()).unwrap();
         assert_eq!(table_is_current(&out, &binary), Some(n));

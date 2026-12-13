@@ -171,9 +171,16 @@ pub fn stamp(db: &LensDb) -> String {
 /// was loaded. The loader bounds file count/size and sorts paths; vector order is significant
 /// because equally good matches use the first profile. No directory path or timestamps enter it.
 ///
-/// LightCraft Classic: Camera Raw's per-camera data in use is folded in (none: the key is the database's alone), so
-/// renders, sources and smart previews of a camera it newly covers are not the ones kept from before.
+/// (LightCraft Classic: Camera Raw's per-camera data is not part of it: a camera's photos take their own camera's
+/// part in their decode keys, `files::camera_raw_key`, so other photos keep their renders when it changes.)
 pub(crate) fn cache_key() -> u64 {
+    database_key()
+}
+
+/// [`cache_key`] with all of Camera Raw's per-camera data in use folded in (none: the same), for the smart previews'
+/// folder check (`smart::look_checked`): when that data changes the folder is looked through again, and only the
+/// proxies of the cameras it changed for are rebuilt (`smart::proxy_key`).
+pub(crate) fn folder_key() -> u64 {
     crate::adobe_cameras::folded(database_key())
 }
 

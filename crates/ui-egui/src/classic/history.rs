@@ -81,7 +81,7 @@ pub(super) fn snapshots_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tok
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
     let interactive = ui.is_enabled() && app.session.active() == Some(id);
     let mut shown: Vec<(usize, &lightcraft_catalog::Version)> = p.versions.iter().enumerate().filter(|(_, v)| !v.auto).collect();
-    shown.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()));
+    shown.sort_by_key(|a| a.1.name.to_lowercase());
     let mut run: Option<(&str, serde_json::Value)> = None;
     ui.add_space(2.0);
     for (i, v) in &shown {

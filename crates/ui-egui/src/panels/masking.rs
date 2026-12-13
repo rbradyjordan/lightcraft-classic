@@ -17,6 +17,7 @@ pub(in crate::panels) mod controls;
 use controls::{Fill, Hit, measuring};
 #[path = "mask_people.rs"]
 mod people;
+pub(crate) use people::take_escape as take_people_escape;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 
@@ -719,6 +720,7 @@ fn classic_check(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool,
 /// everything a mask can select), the masks (newest first) with the selected one's components and its Add and Subtract
 /// under it, and Show Overlay. While Select Objects waits for its stroke, Lightroom's placeholder "New Mask" /
 /// "New Objects" stands in the list.
+#[allow(clippy::cognitive_complexity)] // Lightroom's Masks panel top: the mask list, its rows and menus.
 fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings, t: &Tokens) {
     use crate::classic::mask_icons::{self, MaskIcon};
     use egui::Color32;
@@ -1030,7 +1032,7 @@ fn classic_object_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
             }
             let spec = ControlSpec { id, label, section: Section::Light, min, max, default, step: 1.0, decimals: 0, track };
             let current = f64::from([app.ui.object_size, app.ui.object_feather, app.ui.object_edge][i]);
-            let hit = format!("slider:mask{}", &id[..1].to_uppercase().chars().chain(id[1..].chars()).collect::<String>());
+            let hit = format!("slider:mask{}", id[..1].to_uppercase().chars().chain(id[1..].chars()).collect::<String>());
             let row = classic_row(ui, ui.scope_id().with(("classic-object-row", id)), &[hit], &spec, current);
             if let Some(v) = row.value {
                 let v = v as f32;
@@ -1143,7 +1145,7 @@ fn classic_component(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_
 
 /// LightCraft's own Create New Mask grid and mask list.
 fn stock_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings, t: &Tokens) {
-    let t = t.clone();
+    let t = *t;
     header(ui, "Masking");
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 10 }).show(ui, |ui| {
         ui.label(egui::RichText::new(crate::i18n::tr("Create New Mask")).color(t.text_dim));
@@ -2663,7 +2665,7 @@ pub(crate) fn begin_ai(app: &mut LightcraftApp, kind: &str, op: &str) -> Result<
     let photo = app.session.active();
     match kind {
         // LightCraft Classic: back to Select Objects waiting for its stroke, now the model is there
-        "object" if crate::classic::shell_on() && photo.is_some() => {
+        "object" if crate::classic::layout::on(app) && photo.is_some() => {
             let Some(photo) = photo else { return Ok(serde_json::Value::Null) };
             if op == "new" {
                 let _ = app.run("mask.select", json!({"id": null}));

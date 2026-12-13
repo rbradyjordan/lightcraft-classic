@@ -97,7 +97,7 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
                 false
             }
             egui::Key::ArrowLeft | egui::Key::ArrowRight => {
-                if !crate::shortcuts::bound(app, *modifiers, *key) {
+                if !crate::shortcuts::bound(app, ctx, *modifiers, *key) {
                     return true;
                 }
                 if *pressed {

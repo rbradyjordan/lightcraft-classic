@@ -6,7 +6,7 @@
 //! #d8d8d8 to #bebebe with black type, other type #e1e1e1; filter bar 26 pt, #676767; cells #929292, the active
 //! one #cbcbcb, a dark line and a light one between cells; toolbar 41 pt.
 
-use super::*;
+use super::{json, Rect, Color32, pos2, Stroke, vec2, CornerRadius, StrokeKind, Tokens, Sense, register, rgb, Align2, text_shadowed, LightcraftApp, Chrome, rail_scroll, header, shown, HEADER_H, end_sliding, note_scroll, lrc, TOOLBAR_H, ViewMode};
 use lightcraft_catalog::{AlbumId, FolderNode, SortKey};
 use lightcraft_engine::{LibrarySource, SelectionState};
 
@@ -215,7 +215,7 @@ fn catalog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut pick: Option<serde_json::Value> = None;
     let mut line = |ui: &mut egui::Ui, id: &str, name: &str, count: Option<usize>, selected: bool, to: serde_json::Value| {
         let name = crate::i18n::tr(name);
-        let r = Row { id: format!("catalog:{id}"), depth: 0, open: None, glyph: Glyph::None, name: &name, count, selected, enabled: true };
+        let r = Row { id: format!("catalog:{id}"), depth: 0, open: None, glyph: Glyph::None, name, count, selected, enabled: true };
         if row(ui, t, &r).clicked {
             pick = Some(to);
         }
@@ -379,7 +379,7 @@ fn album_level(
         if a.set && (hit.toggled || hit.clicked) {
             set_open(ui, key, !open);
         } else if hit.clicked {
-            *pick = Some(a.id.0 as u64);
+            *pick = Some(a.id.0);
         }
         if open && depth < 24 {
             album_level(ui, t, all, Some(a.id), depth + 1, counts, src, pick);

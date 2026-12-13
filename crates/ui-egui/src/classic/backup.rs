@@ -37,6 +37,29 @@ pub struct Sheet {
     pub error: Option<String>,
     /// The interval as chosen in the sheet (saved when Back Up or a Skip is pressed).
     pub interval: Option<Interval>,
+    /// Esc or Return, taken for the sheet by [`take_keys`] and answered when it is next drawn.
+    pub key: Option<egui::Key>,
+}
+
+/// The sheet's keys, from the keyboard shortcuts (which do nothing else while it is up): an Escape no component
+/// took reaches the app as the window's Cancel (the runtime keeps it from egui's input), and Return. An open menu
+/// (the interval's) keeps its own Esc.
+pub fn take_keys(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some(sheet) = app.classic_backup.sheet.as_mut() else { return };
+    if sheet.key.is_some() || egui::Popup::is_any_open(ctx) || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys) {
+        return;
+    }
+    use craft::ui::runtime::keys::{Intent, with_window_intents};
+    if with_window_intents(ctx, false, |w| w.take(Intent::Cancel)) {
+        sheet.key = Some(egui::Key::Escape);
+        return;
+    }
+    for k in [egui::Key::Escape, egui::Key::Enter] {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k)) {
+            sheet.key = Some(k);
+            return;
+        }
+    }
 }
 
 /// The backups' state on the app.
@@ -333,7 +356,7 @@ pub fn at_quit(app: &mut LightcraftApp) -> Value {
 
 fn button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, r: Rect, primary: bool, enabled: bool) -> bool {
     let resp = ui.interact(r, egui::Id::unique(("classic-backup-button", id)), if enabled { Sense::click() } else { Sense::hover() });
-    register(ui, &format!("button:backup.{id}"), r);
+    register(ui, format!("button:backup.{id}"), r);
     let hot = enabled && resp.hovered();
     let fill = if !enabled {
         rgb(0x4a4a4a)
@@ -351,7 +374,7 @@ fn check(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool, at: egu
     let text = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), t.font(12.0), rgb(0xd8d8d8));
     let r = Rect::from_min_size(pos2(at.x, at.y - 9.0), vec2(22.0 + text.size().x, 18.0));
     let resp = ui.interact(r, egui::Id::unique(("classic-backup-check", id)), Sense::click());
-    register(ui, &format!("check:backup.{id}"), r);
+    register(ui, format!("check:backup.{id}"), r);
     let b = Rect::from_center_size(pos2(r.left() + 7.0, r.center().y), vec2(14.0, 14.0));
     let p = ui.painter();
     if on {
@@ -482,14 +505,16 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
         }
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && answer_with.is_none() {
+    let key = |k: egui::Key| sheet.key == Some(k) || ctx.input(|i| i.key_pressed(k));
+    if key(egui::Key::Escape) && answer_with.is_none() {
         answer_with = Some("cancel");
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && answer_with.is_none() && !sheet.running && !sheet.quick && sheet.error.is_none() {
+    if key(egui::Key::Enter) && answer_with.is_none() && !sheet.running && !sheet.quick && sheet.error.is_none() {
         answer_with = Some("backUp");
     }
     if let Some(sheet_now) = app.classic_backup.sheet.as_mut() {
         sheet_now.interval = sheet.interval;
+        sheet_now.key = None;
     }
     if let Some(p) = settings_after
         && let Err(e) = app.run("classic.catalog.backupSettings", p)

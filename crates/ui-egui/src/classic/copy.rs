@@ -107,7 +107,7 @@ fn check(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, tick: Tick, at: e
     let text = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), font, ink);
     let r = Rect::from_min_size(pos2(at.x, at.y - 10.0), vec2(22.0 + text.size().x, 20.0));
     let resp = ui.interact(r, egui::Id::unique("classic-copy").with(id), Sense::click());
-    crate::widgets::register(ui, &format!("copy:{id}"), r);
+    crate::widgets::register(ui, format!("copy:{id}"), r);
     let b = Rect::from_center_size(pos2(r.left() + 7.0, r.center().y), vec2(14.0, 14.0));
     let p = ui.painter();
     let on = tick != Tick::Off;
@@ -129,7 +129,7 @@ fn check(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, tick: Tick, at: e
 /// A push button: whether it was clicked.
 fn button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, r: Rect, primary: bool) -> bool {
     let resp = ui.interact(r, egui::Id::unique("classic-copy").with(id), Sense::click());
-    crate::widgets::register(ui, &format!("button:copy.{id}"), r);
+    crate::widgets::register(ui, format!("button:copy.{id}"), r);
     let hot = resp.hovered();
     let fill = if primary {
         Color32::from_rgb(if hot { 0x3d } else { 0x2f }, if hot { 0x8b } else { 0x7d }, if hot { 0xf2 } else { 0xe6 })

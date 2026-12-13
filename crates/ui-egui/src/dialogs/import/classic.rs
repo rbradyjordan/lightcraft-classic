@@ -59,8 +59,23 @@ pub struct ClassicChoices {
     pub device_root: String,
     /// The window took its choices from what it remembers (once, when it opened).
     pub remembered: bool,
+    /// Add to Collection was set by what the window was opened for, not by the last import ([`remember_into`]).
+    #[serde(skip)]
+    pub collection_from_context: Option<CollectionFromContext>,
     /// A scan of the current source has ended (its photos are the candidates, none if it found none).
     pub scanned: bool,
+}
+
+/// An Add to Collection the window took from what it was opened for (photos dropped on a collection, an import from
+/// one): it applies to this import only, so the one remembered for the next stays the last import's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectionFromContext {
+    /// What the context set: the album, or (`None`) a new one named `new_collection`.
+    pub collection: Option<u64>,
+    pub new_collection: String,
+    /// The last import's Add to Collection, collection and new collection's name: remembered in its place unless the
+    /// choice is changed in the window.
+    pub last: (bool, Option<u64>, String),
 }
 
 /// Destination ▸ Date Format: key and folder template, as Lightroom lists them (the menu shows each for today).
@@ -334,11 +349,26 @@ pub(crate) fn remember_into(app: &mut LightcraftApp, d: &mut ImportDialog, devic
     }
     d.classic.remembered = true;
     d.classic.device_root = device_of(&d.sources).or_else(|| device.then(|| d.sources.first().cloned()).flatten()).unwrap_or_default();
-    if let Some(last) = app.ui.settings.classic_import.last.clone() {
-        apply(app, d, &last);
-    } else {
-        sync(d);
+    // an album the review was opened for (photos dropped on a collection, an import from one) is kept: the window's
+    // Add to Collection takes it, whatever the last import did
+    let opened_for = (d.album, d.new_album.trim().to_string());
+    let last = app.ui.settings.classic_import.last.clone();
+    if let Some(last) = &last {
+        apply(app, d, last);
     }
+    if opened_for.0.is_some() || !opened_for.1.is_empty() {
+        d.classic.add_to_collection = true;
+        d.classic.collection = opened_for.0;
+        d.classic.new_collection = if opened_for.0.is_none() { opened_for.1 } else { String::new() };
+        // (for this import only: the next window still opens with the last import's collection)
+        let last = last.unwrap_or_default();
+        d.classic.collection_from_context = Some(CollectionFromContext {
+            collection: d.classic.collection,
+            new_collection: d.classic.new_collection.clone(),
+            last: (last.add_to_collection, last.collection, last.new_collection),
+        });
+    }
+    sync(d);
     d.classic.scanned = !d.candidates.is_empty() || d.classic.scanned;
 }
 
@@ -348,7 +378,17 @@ pub(crate) fn started(app: &mut LightcraftApp, d: &ImportDialog) -> Option<Strin
     if !crate::classic::layout::on(app) {
         return None;
     }
-    let settings = settings_of(app, d);
+    let mut settings = settings_of(app, d);
+    // a collection the window was opened for is not the one the next import goes to: unless it was changed in the
+    // window, the last import's choice is remembered in its place
+    let c = &d.classic;
+    if let Some(ctx) = &c.collection_from_context
+        && c.add_to_collection
+        && c.collection == ctx.collection
+        && (c.collection.is_some() || c.new_collection.trim() == ctx.new_collection.trim())
+    {
+        (settings.add_to_collection, settings.collection, settings.new_collection) = ctx.last.clone();
+    }
     let prefs = &mut app.ui.settings.classic_import;
     prefs.last = Some(settings);
     if d.classic.device_root.is_empty() {
@@ -1470,7 +1510,12 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d: &mut 
     let mut naming: Option<Naming> = ui.data(|m| m.get_temp(naming_id()));
     if let Some(n) = naming.as_mut() {
         controls::text(ui, "field:importPresetName", "Preset name", &mut n.text, "Preset name", 180.0);
-        let named = !n.text.trim().is_empty();
+        // a rename can't take another preset's name (two presets of one name, and the menu picks the first)
+        let taken = {
+            let prefs = &app.ui.settings.classic_import;
+            n.rename && n.text.trim() != prefs.preset && prefs.presets.iter().any(|p| p.name == n.text.trim())
+        };
+        let named = !n.text.trim().is_empty() && !taken;
         let ok = ui.add_enabled_ui(named, |ui| button(ui, "importPresetName-ok", if n.rename { "Rename" } else { "Save" }, false)).inner;
         let cancel = button(ui, "importPresetName-cancel", "Cancel", false);
         if ok.clicked() {
@@ -1482,6 +1527,7 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d: &mut 
                 if let Some(p) = prefs.presets.iter_mut().find(|p| p.name == old) {
                     p.name = name.clone();
                 }
+                prefs.presets.sort_by(|a, b| lightcraft_catalog::query::cmp_name(&a.name, &b.name));
             } else {
                 prefs.presets.retain(|p| p.name != name);
                 prefs.presets.push(NamedImport { name: name.clone(), settings });
@@ -1640,6 +1686,40 @@ mod tests {
         sync(&mut d);
         assert!(d.copy && !d.move_files);
         assert_eq!(mode_of(&d), "copy");
+    }
+
+    /// A window opened for a collection (photos dropped on it) adds this import to it, but the next window still opens
+    /// with the last import's Add to Collection; one changed in the window is remembered.
+    #[test]
+    fn a_collection_the_window_was_opened_for_is_not_remembered_for_the_next_import() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        app.ui.settings.classic_layout = true;
+        let before = ImportSettings { add_to_collection: true, collection: None, new_collection: "Shoot".into(), ..Default::default() };
+        app.ui.settings.classic_import.last = Some(before.clone());
+        let opened = |app: &mut crate::LightcraftApp| {
+            let mut d = ImportDialog::new(Vec::new());
+            d.album = Some(42);
+            remember_into(app, &mut d, false);
+            d
+        };
+        let d = opened(&mut app);
+        assert_eq!((d.classic.add_to_collection, d.classic.collection), (true, Some(42)), "this import goes to the collection");
+        started(&mut app, &d);
+        let last = app.ui.settings.classic_import.last.clone().unwrap();
+        assert_eq!((last.add_to_collection, last.collection, last.new_collection.as_str()), (true, None, "Shoot"), "the last import's stays");
+        // changed in the window: that choice is the one remembered
+        let mut d = opened(&mut app);
+        (d.classic.collection, d.classic.new_collection) = (None, "Trip".into());
+        started(&mut app, &d);
+        let last = app.ui.settings.classic_import.last.clone().unwrap();
+        assert_eq!((last.add_to_collection, last.collection, last.new_collection.as_str()), (true, None, "Trip"));
+        // a window opened without a context remembers what it had
+        let mut d = ImportDialog::new(Vec::new());
+        remember_into(&mut app, &mut d, false);
+        assert!(d.classic.collection_from_context.is_none());
+        d.classic.add_to_collection = false;
+        started(&mut app, &d);
+        assert!(!app.ui.settings.classic_import.last.clone().unwrap().add_to_collection);
     }
 
     /// An Import Preset keeps the choices and gives them back.

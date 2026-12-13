@@ -622,6 +622,7 @@ const NEIGHBOURS: [(isize, isize, f32); 8] =
 
 /// The people of a photo told apart, from the helper's report and the picture it saw (`rgb`, `w × h`).
 /// Deterministic: the same input gives the same people in the same order.
+#[allow(clippy::cognitive_complexity)] // One numbered pipeline (steps 1–6) over shared work-grid planes; split apart it reads worse.
 pub fn split(raw: &PeopleRaw, rgb: &[u8], w: usize, h: usize) -> PeopleSplit {
     let s = WORK as f32 / w.max(h).max(1) as f32;
     let ww = ((w as f32 * s).round() as usize).max(1);
@@ -769,7 +770,8 @@ pub fn split(raw: &PeopleRaw, rgb: &[u8], w: usize, h: usize) -> PeopleSplit {
             Source::Crop(i) => &crops[*i],
             Source::Inst(i) => &insts[*i],
             Source::Seg => &seg,
-            Source::Head(_) => unreachable!("a head is added after the own regions"),
+            // (never a person's first source: a head is added after the own regions)
+            Source::Head(_) => &seg,
         }
     };
     let base: Vec<Vec<f32>> = people.iter().map(|p| plane_of(&p.sources[0]).clone()).collect();

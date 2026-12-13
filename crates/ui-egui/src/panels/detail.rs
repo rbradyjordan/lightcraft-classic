@@ -440,7 +440,7 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
 /// anything but a crop gesture: undo, Reset, a command, the keyboard). `on` is false in the
 /// Photoshop-style crop, where the image is drawn straight.
 fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, crop_tool: bool, id: PhotoId) -> (bool, egui::Vec2, f64) {
-    let lr = crop_tool && app.ui.settings.crop_lightroom() && app.ui.tool != "guidedUpright";
+    let lr = crop_tool && crate::classic::shell::crop_lightroom(app) && app.ui.tool != "guidedUpright";
     let angle = crop::display_angle(d.crop.geometry.angle, d.crop.flip_h, d.crop.flip_v);
     // a pan survives the release but belongs to the photo it was made on: switching photos
     // (while the crop tool stays open, in either crop style) clears it, so the new photo is not

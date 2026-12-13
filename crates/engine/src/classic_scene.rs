@@ -212,7 +212,7 @@ impl Session {
     /// The work of making photo `id`'s depth map and finding its subject's range in it ([`DepthFound`]), to run on
     /// any thread.
     pub(crate) fn depth_job(&mut self, id: PhotoId) -> Result<impl FnOnce() -> Result<DepthFound, String> + Send + 'static, String> {
-        let model = depth_model().filter(|_| depth_installed()).ok_or("the depth model isn't installed (Help ▸ Setup Assistant…)")?;
+        let model = depth_model().filter(|_| depth_installed()).ok_or("the depth model isn't installed (Setup Assistant, in the Help menu)")?;
         let helper = crate::classic_vision::helper().ok_or("the Vision helper isn't installed")?;
         let (_, mut d) = self.segment_key(id).ok_or("no such photo")?;
         // the depth of the photo itself: not of its blur or its glow

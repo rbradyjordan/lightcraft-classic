@@ -476,11 +476,11 @@ fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifie
 
 /// Whether the chord `mods` + `key` is a command binding the shortcut pass would act on: a bindable command's
 /// shortcut or an alias, not one the native menu bar takes itself.
-pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {
+pub(crate) fn bound(app: &LightcraftApp, ctx: &egui::Context, mods: Modifiers, key: Key) -> bool {
     let native = |sc: &str| app.native_shortcuts.contains(sc);
     let keymap = &app.ui.settings.keymap;
     let assigned = bindable().iter().filter_map(|b| binding(keymap, b.id, b.default));
-    let aliases = ALIASES.iter().chain(crate::classic::aliases()).map(|(sc, _, _)| *sc);
+    let aliases = ALIASES.iter().chain(crate::classic::aliases(ctx)).map(|(sc, _, _)| *sc);
     assigned.chain(aliases).any(|sc| !native(sc) && parse(sc).is_some_and(|(m, k)| key_matches(key, Some(key), mods, m, k)))
 }
 
@@ -629,6 +629,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         crate::classic::setup::take_keys(app, ctx);
         return;
     }
+    // LightCraft Classic's catalog backup sheet covers the window too: its Esc and Return are its own, and no
+    // shortcut acts on the catalog behind it
+    if app.classic_backup.sheet.is_some() {
+        crate::classic::backup::take_keys(app, ctx);
+        return;
+    }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
     }
@@ -642,6 +648,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(held)));
     } else {
         ctx.input_mut(|i| i.events.extend(held));
+    }
+    // Select People's picker closes on Esc, as Lightroom's does, before Esc's own command (Back) can read it
+    if !egui::Popup::is_any_open(ctx) && !craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys) {
+        crate::panels::masking::take_people_escape(app, ctx);
     }
     let (mut fire, aliased, h_press) = pressed_commands(app, ctx, clips);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
@@ -696,7 +706,7 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open);
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, crate::classic::aliases(ctx));
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -738,7 +748,9 @@ fn pressed_commands(
         !window_edits.is_empty()
     });
     let popup_open = popup_open(app, ctx);
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open))
+    // (read before `ctx.input`: the window's data can't be read while its input is)
+    let classic = crate::classic::aliases(ctx);
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, classic))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
@@ -758,13 +770,14 @@ fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
 
 /// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
 /// (see [`pressed_commands`]). `window_edits` are the clipboard events the window took as edit commands and
-/// `window_escape` an Escape it took as Cancel.
+/// `window_escape` an Escape it took as Cancel; `classic` the Classic shell's aliases ([`crate::classic::aliases`]).
 fn pressed_in(
     app: &LightcraftApp,
     i: &egui::InputState,
     window_edits: &[egui::Event],
     window_escape: bool,
     popup_open: bool,
+    classic: &'static [(&'static str, &'static str, &'static str)],
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
     let mut fire: Vec<String> = Vec::new();
     // shortcuts the native menu bar handles (it consumes those key presses itself)
@@ -810,7 +823,7 @@ fn pressed_in(
                 }
             }
         }
-        for (sc, id, params) in ALIASES.iter().chain(crate::classic::aliases()) {
+        for (sc, id, params) in ALIASES.iter().chain(classic) {
             if let Some((m, k)) = parse(sc).filter(|_| !native(sc))
                 && !(k == Key::Escape && popup_open)
                 && !(k == Key::Space && space_repeat)

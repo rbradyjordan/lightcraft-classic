@@ -150,14 +150,18 @@ pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
 /// out even before catalog rechecking finishes, and distinguish sensor from preview-only
 /// pixels after Reload. Other formats keep their existing keys. This is deliberately not
 /// part of `content_key`: smart previews and denoise products identify the original file.
+///
+/// (LightCraft Classic) The Camera Raw data a raw's decode takes for its camera is part of it too
+/// ([`crate::files::camera_raw_key`]; 0, so no change, for every other photo).
 pub(super) fn decoder_key(p: &Photo) -> u64 {
+    let camera_raw = crate::files::camera_raw_key(p);
     if !p.format.eq_ignore_ascii_case("ORF") {
-        return 0;
+        return camera_raw;
     }
     // Spread the status bit: this salt is XORed with frontend dimensions, so adjacent
     // integers could cancel a small resize occurring at the same time as a recheck.
     let h = Hasher128::new().str("orf-withdrawal-v1").u64(u64::from(p.preview_only.is_some())).finish();
-    ((h.0 as u64) ^ ((h.0 >> 64) as u64)) | 1
+    (((h.0 as u64) ^ ((h.0 >> 64) as u64)) | 1) ^ camera_raw.rotate_left(23)
 }
 
 /// Which decode of a photo a loaded source is: its file's content, decoder identity and database lens profile

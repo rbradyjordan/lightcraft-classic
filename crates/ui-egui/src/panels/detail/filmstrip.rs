@@ -278,6 +278,7 @@ pub(crate) fn film_spoken(file_name: &str, failed: bool) -> String {
 /// Lightroom Classic's filmstrip marks on one cell: the stack count in its box at the photo's top left, the
 /// badges at its lower right (cropped, developed), the virtual copy's turned corner at its lower left, and
 /// the stars under it. Returns the stack box's response (a click expands or collapses the stack).
+#[allow(clippy::too_many_arguments)] // one cell's marks: its place, its photo and the photo's state
 fn classic_marks(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,

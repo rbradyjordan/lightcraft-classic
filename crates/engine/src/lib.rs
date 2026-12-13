@@ -32,6 +32,14 @@ pub mod contact_sheet;
 pub mod adobe_table;
 pub mod adobe_cameras;
 pub(crate) mod exposure_estimate;
+
+/// (LightCraft Classic) Whether this build reads nothing of the owner's Mac by default: Adobe's camera profiles, the
+/// table read from Adobe DNG Converter, the JPEG exposure estimates. Off in this crate's unit tests and in builds
+/// with the `test-isolation` feature (other crates' tests turn it on as a dev-dependency feature, so their renders
+/// don't depend on what the machine they run on has installed). The environment overrides still apply.
+pub const fn host_data_off() -> bool {
+    cfg!(test) || cfg!(feature = "test-isolation")
+}
 pub mod crs;
 pub mod crs_masks;
 pub mod demo;
@@ -610,6 +618,8 @@ impl Session {
     }
 
     pub fn new() -> Session {
+        // (LightCraft Classic) the catalog's white-balance scale follows the cameras developed on Camera Raw's base
+        crate::files::install_kelvin_cameras();
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             auto_sync: false,

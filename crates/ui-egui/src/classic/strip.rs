@@ -69,6 +69,7 @@ fn run(app: &mut LightcraftApp, ctx: &egui::Context, params: serde_json::Value) 
     }
 }
 
+#[allow(clippy::cognitive_complexity)] // Lightroom's filmstrip bar is one strip of controls laid out left to right.
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, r: Rect) {
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, rgb(0x000000));

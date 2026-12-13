@@ -104,7 +104,9 @@ pub const SOURCE_VERSION: u32 = 1 + CLASSIC_SOURCE * 1000;
 /// `media::source`'s `CLASSIC_RENDER`).
 /// 1: Fujifilm and Sony raws on Camera Raw's base, Sony's linear raws with their own white balance (Dec 2026); the
 /// Canon base before it had no bump here.
-const CLASSIC_SOURCE: u32 = 1;
+/// 2: the white balance each camera on Camera Raw's base is stored with is classified per camera (Fujifilm and the
+/// others no longer keep relative white balance in the stored source), so proxies stamped at 1 are rebuilt.
+const CLASSIC_SOURCE: u32 = 2;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";
@@ -512,6 +514,11 @@ fn complete_header(path: &Path) -> Option<serde_json::Value> {
 /// left alone (rebuilding it here would only undo that build's work), as is one that can't be
 /// read: those are [`is_valid`]'s business.
 pub fn is_stale_for(path: &Path, look: bool) -> bool {
+    stale_against(path, look, crate::lens_profiles::cache_key())
+}
+
+/// [`is_stale_for`] against lens identity `lens_key`.
+fn stale_against(path: &Path, look: bool, lens_key: u64) -> bool {
     use std::io::Read;
     if !is_valid(path) {
         return false;
@@ -525,7 +532,7 @@ pub fn is_stale_for(path: &Path, look: bool) -> bool {
     let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
     rest.get(..nl)
         .and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok())
-        .is_some_and(|h| header_is_stale(&h, look, crate::lens_profiles::cache_key()))
+        .is_some_and(|h| header_is_stale(&h, look, lens_key))
 }
 
 /// Compare only identities from the same fit/encoding generation. Newer proxies remain usable,
@@ -538,6 +545,21 @@ fn header_is_stale(head: &serde_json::Value, look: bool, lens_key: u64) -> bool 
         || (look
             && (fit < current_fit
                 || (fit == current_fit && enc == ENCODE_VERSION && head.get(LENS_FIELD).and_then(serde_json::Value::as_u64) != Some(lens_key))))
+}
+
+/// (LightCraft Classic) The lens identity a proxy of a photo is written with and checked against: the database's
+/// (`lens_key`), with what Camera Raw's data says about the photo's camera folded in (`camera`,
+/// `files::camera_raw_key`; 0: the database's alone, as before).
+pub(crate) fn proxy_key(lens_key: u64, camera: u64) -> u64 {
+    if camera == 0 {
+        return lens_key;
+    }
+    lightcraft_preview::Hasher128::new().str("proxy-with-camera-raw").u64(lens_key).u64(camera).finish().0 as u64
+}
+
+/// [`is_stale_for`] for a photo whose camera's Camera Raw data is `camera` ([`proxy_key`]).
+pub(crate) fn is_stale_for_camera(path: &Path, look: bool, camera: u64) -> bool {
+    stale_against(path, look, proxy_key(crate::lens_profiles::cache_key(), camera))
 }
 
 /// [`is_stale_for`] for a photo that takes the per-file camera look: both conditions apply.
@@ -610,7 +632,7 @@ fn mark(dir: &Path, name: &str, versions: &[u64], lens_key: Option<u64>) -> Resu
 /// camera-look fit version and encode version (or newer ones), and at the loaded lens database
 /// identity. A proxy written with a different database after the scan also forces another scan.
 pub fn look_checked(dir: &Path) -> bool {
-    !dir.join(LOOK_PENDING).try_exists().unwrap_or(true) && marker_is_current(&marker(dir, LOOK_MARKER), crate::lens_profiles::cache_key())
+    !dir.join(LOOK_PENDING).try_exists().unwrap_or(true) && marker_is_current(&marker(dir, LOOK_MARKER), crate::lens_profiles::folder_key())
 }
 
 fn marker_is_current(versions: &[u64], lens_key: u64) -> bool {
@@ -628,7 +650,7 @@ pub fn source_checked(dir: &Path) -> bool {
 /// Record that the proxies in `dir` were checked at this build's camera-look fit version and encode
 /// version (newer ones recorded stay).
 pub fn mark_look_checked(dir: &Path) -> Result<(), String> {
-    mark_look_checked_with_lens_key(dir, crate::lens_profiles::cache_key())
+    mark_look_checked_with_lens_key(dir, crate::lens_profiles::folder_key())
 }
 
 /// Stamp the identity captured before scanning, so a later database is never marked checked.
@@ -647,10 +669,12 @@ pub(crate) fn mark_look_checked_with_lens_key(dir: &Path, lens_key: u64) -> Resu
 
 /// Invalidate an earlier LensDB scan before replacing a proxy, under the preview writer's lock.
 /// Keep the recorded versions and identity for newer builds. Only a stable scan can clear the flag.
+/// `folder_key` is the folder identity the writer captured (`lens_profiles::folder_key`, what the marker records),
+/// not the proxy's own per-camera key (`proxy_key`), which never matches the marker for a camera with Camera Raw data.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn invalidate_look_check_for_write(dir: &Path, lens_key: u64) -> Result<(), String> {
+pub(crate) fn invalidate_look_check_for_write(dir: &Path, folder_key: u64) -> Result<(), String> {
     let pending = dir.join(LOOK_PENDING);
-    if !pending.exists() && marker(dir, LOOK_MARKER).get(2) != Some(&lens_key) {
+    if !pending.exists() && marker(dir, LOOK_MARKER).get(2) != Some(&folder_key) {
         lightcraft_catalog::safe_file::write_atomic(&pending, b"").map_err(|e| format!("{}: {e}", pending.display()))?;
     }
     Ok(())

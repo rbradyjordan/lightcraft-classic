@@ -3891,11 +3891,13 @@ fn smart_previews_from_a_newer_build_are_never_downgraded() {
     assert!(before == after, "enc {} rewritten", enc + 1);
     // markers from a newer build stay as they are, version by version
     std::fs::write(f.dir.join("look-version"), b"99 97\n").unwrap();
-    std::fs::write(f.dir.join("source-version"), b"98\n").unwrap();
+    // (a version above this build's, LightCraft Classic's included)
+    let newer_source = (crate::smart::SOURCE_VERSION + 97).to_string();
+    std::fs::write(f.dir.join("source-version"), format!("{newer_source}\n")).unwrap();
     crate::smart::mark_look_checked(&f.dir).unwrap();
     crate::smart::mark_source_checked(&f.dir).unwrap();
     assert_eq!(std::fs::read_to_string(f.dir.join("look-version")).unwrap().trim(), "99 97");
-    assert_eq!(std::fs::read_to_string(f.dir.join("source-version")).unwrap().trim(), "98");
+    assert_eq!(std::fs::read_to_string(f.dir.join("source-version")).unwrap().trim(), newer_source);
     std::fs::write(f.dir.join("look-version"), b"99\n").unwrap();
     crate::smart::mark_look_checked(&f.dir).unwrap();
     assert_eq!(

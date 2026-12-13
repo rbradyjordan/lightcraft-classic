@@ -480,7 +480,21 @@ pub fn relative_wb_format(format: &str) -> bool {
 /// whatever the file's fit gives (issue #730). A camera in `lightcraft_raw::kelvin_presets` does the same through
 /// its own presets. The engine's render path (`files.rs`) decides the same way from the file; both must agree.
 pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
-    relative_wb_format(format) && lightcraft_raw::spectral::find_camera(camera).is_none() && !lightcraft_raw::kelvin_presets::covers_camera(camera)
+    relative_wb_format(format)
+        && lightcraft_raw::spectral::find_camera(camera).is_none()
+        && !lightcraft_raw::kelvin_presets::covers_camera(camera)
+        && !KELVIN_CAMERAS.get().is_some_and(|kelvin| kelvin(camera))
+}
+
+/// (LightCraft Classic) The engine's say on which other cameras edit in Kelvin ([`set_kelvin_cameras`]).
+static KELVIN_CAMERAS: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
+
+/// (LightCraft Classic) Name more cameras whose raws edit white balance in Kelvin, by [`Meta::camera`]: the engine's
+/// cameras developed on Camera Raw's base, whose Kelvin scale comes from Adobe's matrices installed on the Mac (so it
+/// can change while the app runs, and [`relative_wb_camera`] asks each time). Set once per process; later calls are
+/// ignored.
+pub fn set_kelvin_cameras(kelvin: fn(&str) -> bool) {
+    let _ = KELVIN_CAMERAS.set(kelvin);
 }
 
 /// This build's version: what a photo's [`Photo::preview_checked`] stamp is compared with. Every

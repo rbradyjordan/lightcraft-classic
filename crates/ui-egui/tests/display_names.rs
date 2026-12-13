@@ -123,6 +123,12 @@ fn check_tree(path: &Path, failures: &mut Vec<String>) {
             if path.file_name().is_some_and(|name| name == "tests") {
                 continue;
             }
+            // LightCraft Classic: `src/classic/` is the private Lightroom Classic restyle, whose panels carry
+            // Lightroom Classic's own labels on purpose (the Transform panel's "Upright" group, the Copy
+            // Settings list). It only shows behind the Classic switch; upstream's surfaces stay guarded.
+            if path.file_name().is_some_and(|name| name == "classic") && path.parent().is_some_and(|p| p.ends_with("src")) {
+                continue;
+            }
             check_tree(&path, failures);
         }
     } else if path.extension().is_some_and(|ext| ext == "rs") {

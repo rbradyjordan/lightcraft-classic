@@ -11,7 +11,7 @@
 //! panel only draws them Lightroom's way. Upstream's own Crop panel (with its Geometry section) is unchanged outside
 //! the Classic shell; in it, Geometry is the Transform panel, as in Lightroom.
 
-use super::*;
+use super::{json, LightcraftApp, layout, Rect, Color32, vec2, pos2, Stroke, rgb, Sense, register, Tokens, CornerRadius, Align2, StrokeKind, lrc, PhotoId, text_shadowed, pill_button, RightPanel, DevelopSettings, group_title, group_title_reset, edit};
 use crate::panels::detail::Gesture;
 use crate::state::CropOverlay;
 
@@ -59,6 +59,13 @@ pub(crate) const GUIDES: [(Guide, &str, &str); 7] = [
 
 /// The ratio chips: (label, `crop.aspect` value).
 const CHIPS: [(&str, &str); 5] = [("Original", "original"), ("1:1", "1x1"), ("4:5", "4x5"), ("2:3", "2x3"), ("16:9", "16x9")];
+
+/// Whether the crop works as Lightroom's does (the box stays, the photo turns and moves under it): the setting, and
+/// always under the Classic layout, whose panel offers no other style (Lightroom has none) and whose Crop Frame tool
+/// draws the box that way.
+pub(crate) fn crop_lightroom(app: &LightcraftApp) -> bool {
+    app.ui.settings.crop_lightroom() || crate::classic::layout::on(app)
+}
 
 pub(crate) fn current_guide(app: &LightcraftApp) -> Guide {
     if app.ui.settings.classic_crop.aspects { Guide::Aspects } else { Guide::Std(app.ui.crop_overlay) }
@@ -191,6 +198,7 @@ fn row(ui: &mut egui::Ui, h: f32) -> Rect {
 }
 
 /// Lightroom's popup value: the text, then its little up / down arrows (no box). `left` or `right` anchors it.
+#[allow(clippy::too_many_arguments)] // a painted widget: its place, look and state
 fn popup_face(ui: &mut egui::Ui, id: &str, text: &str, font: egui::FontId, col: Color32, at: egui::Pos2, right: bool, enabled: bool) -> egui::Response {
     let g = ui.painter().layout_no_wrap(text.to_string(), font.clone(), col);
     let w = g.size().x + 16.0;
@@ -403,6 +411,12 @@ fn chip(ui: &mut egui::Ui, id: &str, label: &str, on: bool, w: f32, tip: &str, d
 }
 
 /// Whether the locked ratio `aspect` (× 100) is `x : y` in either orientation.
+/// A preset's `WxH` value as numbers.
+fn ratio_of(value: &str) -> Option<(f64, f64)> {
+    let (x, y) = value.split_once('x')?;
+    Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?))
+}
+
 fn same_ratio(aspect: Option<(u32, u32)>, x: f64, y: f64) -> bool {
     let Some((w, h)) = aspect.filter(|(w, h)| *w > 0 && *h > 0) else { return false };
     let (r, q) = (w as f64 / h as f64, x / y);
@@ -453,6 +467,7 @@ fn custom_entry(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, salt: &
 // ------------------------------------------------------------------------------------------------ the panel
 
 /// The Crop & Straighten panel for photo `id` (`panels::right::crop` hands over to it under the Classic shell).
+#[allow(clippy::cognitive_complexity)] // Lightroom's panel, row by row, top to bottom.
 pub(crate) fn crop_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -503,7 +518,18 @@ pub(crate) fn crop_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId
         }
     }
     shadow(ui, pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, "Aspect :", 11.5, rgb(0xbababa));
-    let label = crate::panels::right::aspect_label(aspect, original);
+    // a ratio picked by name (a chip or the menu) keeps its name while the crop holds it, even when it is the photo's
+    // own shape (2 × 3 on a 3:2 camera's photo reads 2 × 3, not Original)
+    let chip_mem = egui::Id::unique(("classic-crop-chip", id.0));
+    let chosen: Option<String> = ui.ctx().data(|dd| dd.get_temp::<String>(chip_mem));
+    let named: Option<&str> = chosen
+        .as_deref()
+        .filter(|v| !matches!(*v, "original" | "free"))
+        .filter(|v| ratio_of(v).is_some_and(|(x, y)| same_ratio(aspect, x, y)));
+    let label = match named.and_then(|v| crate::panels::right::ASPECT_PRESETS.iter().find(|(_, k)| *k == v)) {
+        Some((l, _)) => l.to_string(),
+        None => crate::panels::right::aspect_label(aspect, original),
+    };
     let face = popup_face(ui, "cropAspect", crate::i18n::tr(&label), t.font(11.5), rgb(0xbababa), pos2(r.right() - 53.0, r.center().y), true, live);
     egui::Popup::menu(&face).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         let mut picked = None;
@@ -517,6 +543,9 @@ pub(crate) fn crop_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId
         let set = custom_entry(app, ui, id, "");
         if let Some(value) = picked {
             let _ = app.run("crop.aspect", json!({"aspect": value}));
+            ui.ctx().data_mut(|dd| dd.insert_temp(chip_mem, value.to_string()));
+        } else if set {
+            ui.ctx().data_mut(|dd| dd.remove::<String>(chip_mem));
         }
         if picked.is_some() || set {
             ui.close();
@@ -540,12 +569,15 @@ pub(crate) fn crop_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId
     for (text, value) in CHIPS {
         let on = match value {
             "original" => label == "Original",
-            // (the photo's own shape reads as Original only)
+            // (the chip picked lights, also on the photo's own shape)
+            _ if named.is_some() => named == Some(value),
+            // (otherwise the photo's own shape reads as Original only)
             _ if label == "Original" => false,
-            _ => value.split_once('x').and_then(|(x, y)| Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?))).is_some_and(|(x, y)| same_ratio(aspect, x, y)),
+            _ => ratio_of(value).is_some_and(|(x, y)| same_ratio(aspect, x, y)),
         };
         if chip(&mut chips, &format!("cropChip:{value}"), text, on, 0.0, "", None) && live {
             let _ = app.run("crop.aspect", json!({"aspect": value}));
+            ui.ctx().data_mut(|dd| dd.insert_temp(chip_mem, value.to_string()));
         }
     }
     let dots = |p: &egui::Painter, r: Rect, ink: Color32| {
@@ -650,9 +682,12 @@ pub(crate) fn crop_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId
     let r = row(ui, 32.0);
     row_rule(ui, r);
     shadow(ui, pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, "Tool Overlay :", 11.5, rgb(0xbababa));
+    // the value starts a clear gap after the label (Lightroom: "Tool Overlay :  Always"), however long it is translated
+    let label_w = ui.painter().layout_no_wrap(crate::i18n::tr("Tool Overlay :").to_string(), t.font(11.5), rgb(0xbababa)).size().x;
     let mode = app.ui.settings.classic_crop.guides.clone();
     let mode_label = GUIDE_MODES.iter().find(|(k, _)| *k == mode).map_or("Always", |(_, l)| *l);
-    let face = popup_face(ui, "cropGuides", crate::i18n::tr(mode_label), t.font(11.5), rgb(0xe6e6e6), pos2(r.left() + 83.0, r.center().y), false, live);
+    let face_x = (r.left() + 6.0 + label_w + 10.0).max(r.left() + 92.0);
+    let face = popup_face(ui, "cropGuides", crate::i18n::tr(mode_label), t.font(11.5), rgb(0xe6e6e6), pos2(face_x, r.center().y), false, live);
     let face = face.on_hover_text(crate::i18n::tr("When the guides show: always, only while the crop is dragged, or never"));
     egui::Popup::menu(&face).show(|ui| {
         for (k, l) in GUIDE_MODES {

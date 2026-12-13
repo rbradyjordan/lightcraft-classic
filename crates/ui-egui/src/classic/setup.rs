@@ -220,7 +220,7 @@ fn pill_at(ui: &mut egui::Ui, t: &Tokens, live: bool, id: &str, label: &str, lef
     let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
     let r = Rect::from_min_size(pos2(left, y), vec2(g.size().x + if h < 30.0 { 26.0 } else { 34.0 }, h));
     let resp = ui.interact(r, egui::Id::unique("classic-setup").with(id), if live { Sense::click() } else { Sense::hover() });
-    crate::widgets::register(ui, &format!("button:setup.{id}"), r);
+    crate::widgets::register(ui, format!("button:setup.{id}"), r);
     let hot = resp.hovered() && live;
     let round = CornerRadius::same((h / 2.0) as u8);
     let (fill, ink) = if solid {
@@ -561,6 +561,7 @@ fn column(page: usize) -> f32 {
 }
 
 /// Draw the setup over the window when it is open.
+#[allow(clippy::cognitive_complexity)] // The Setup Assistant's pages in one painter pass, as the other Classic dialogs.
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(mut st) = app.ui.classic_setup.take() else {
         return;
@@ -801,7 +802,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                             )
                         };
                         let label = if f.preset_files == 0 { "Choose…" } else { "Import All" };
-                        if l.card("presets", Some(Glyph::Presets), "Presets and profiles", &about, st.said.as_deref().filter(|_| f.preset_files > 0), st.said.is_none().then_some(label).or(Some(label).filter(|_| f.preset_files == 0)), None) {
+                        if l.card("presets", Some(Glyph::Presets), "Presets and profiles", &about, st.said.as_deref().filter(|_| f.preset_files > 0), st.said.is_none().then_some(label).or((f.preset_files == 0).then_some(label)), None) {
                             act = Some(if f.preset_files == 0 { Act::Run("file.importPresets") } else { Act::Presets });
                         }
                     }
@@ -1031,7 +1032,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 let c = pos2(r.center().x + (i as f32 - (PAGES as f32 - 1.0) / 2.0) * 16.0, fy + 16.0);
                 let hit = Rect::from_center_size(c, vec2(14.0, 18.0));
                 let resp = ui.interact(hit, egui::Id::unique("classic-setup").with(("dot", i)), if live { Sense::click() } else { Sense::hover() });
-                crate::widgets::register(ui, &format!("button:setup.dot{i}"), hit);
+                crate::widgets::register(ui, format!("button:setup.dot{i}"), hit);
                 let on = i == st.page;
                 ui.painter().circle_filled(c, if on { 3.5 } else { 2.5 }, white(a * if on { 0.95 } else if resp.hovered() && live { 0.75 } else { 0.40 }));
                 if resp.clicked() && !on {

@@ -65,7 +65,7 @@ impl Context {
             + (!self.lens.is_empty() && self.lens == o.lens) as u32
             + band(self.iso, o.iso, 2)
             + band(self.hour, o.hour, 2)
-            + band(self.focal, o.focal, 1) * 1
+            + band(self.focal, o.focal, 1)
             + (self.flash == o.flash) as u32
     }
 
@@ -361,7 +361,7 @@ pub fn classic_suggest_run(input: SuggestInput) -> Value {
     };
     // photos like this one: the most alike first, at most 60 of them
     let mut like: Vec<&(u32, bool, Arc<Taste>)> = edits.iter().filter(|e| e.0 >= 6).collect();
-    like.sort_by(|a, b| b.0.cmp(&a.0));
+    like.sort_by_key(|a| std::cmp::Reverse(a.0));
     like.truncate(60);
     if like.len() >= 3 {
         let set: Vec<&Taste> = like.iter().map(|e| &*e.2).collect();

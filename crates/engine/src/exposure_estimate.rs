@@ -88,9 +88,10 @@ fn median(mut v: Vec<f64>) -> f64 {
     if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
 }
 
-/// Where the estimates are kept (none in unit tests, or when `LIGHTCRAFT_EXPOSURE_ESTIMATE=off`).
+/// Where the estimates are kept (none in unit tests, other crates' tests included ([`crate::host_data_off`]), or when
+/// `LIGHTCRAFT_EXPOSURE_ESTIMATE=off`).
 fn path() -> Option<PathBuf> {
-    if cfg!(test) || std::env::var_os("LIGHTCRAFT_EXPOSURE_ESTIMATE").is_some_and(|v| v == "off" || v == "0") {
+    if crate::host_data_off() || std::env::var_os("LIGHTCRAFT_EXPOSURE_ESTIMATE").is_some_and(|v| v == "off" || v == "0") {
         return None;
     }
     Some(crate::config::config_dir()?.join("camera_raw").join("exposure-estimates.json"))
@@ -152,17 +153,34 @@ pub(crate) fn cache_key() -> u64 {
     if any { h.finish().0 as u64 } else { 0 }
 }
 
+/// Identity of one camera's estimate (0: none), for the render keys of that camera's photos alone
+/// (`files::camera_raw_key`).
+pub(crate) fn camera_key(make: Option<&str>, model: &str) -> u64 {
+    let (a, b) = (estimate(make, model, false), estimate(make, model, true));
+    if a.is_none() && b.is_none() {
+        return 0;
+    }
+    let bits = |v: Option<f64>| v.map_or(u64::MAX, f64::to_bits);
+    lightcraft_preview::Hasher128::new().str("exposure-estimate-v1").u64(bits(a)).u64(bits(b)).finish().0 as u64
+}
+
 /// One measurement at a time.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    /// The exposure the Camera Raw base takes while a frame is measured on this thread.
-    static FORCED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+/// Frames whose measurement failed for a reason that may pass (no Camera Raw base yet, a decode error), this run: not
+/// tried again until the next launch, and never recorded as skipped.
+fn tried() -> &'static Mutex<std::collections::HashSet<String>> {
+    static TRIED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    TRIED.get_or_init(Default::default)
 }
 
-/// The exposure forced on this thread's Camera Raw base while a frame is measured.
-pub(crate) fn forced() -> Option<f64> {
-    FORCED.with(std::cell::Cell::get)
+/// Why a frame was not measured.
+#[derive(Debug)]
+enum Skip {
+    /// Something about the frame itself (blown, contrast, framing, too few midtones): recorded, never measured again.
+    Frame(String),
+    /// Something that may pass (the base or the file could not be read this time): measured again on a later run.
+    Passing(String),
 }
 
 /// A stand-in for a file: its size and a hash of its first 256 KiB.
@@ -180,7 +198,7 @@ fn measuring() -> bool {
 /// Offer a decoded raw of a camera that has no exposure yet: measured in the background when the camera still needs
 /// frames and nothing else is being measured. `bytes` is the whole file.
 pub(crate) fn offer(raw: &lightcraft_raw::RawImage, bytes: &[u8]) {
-    if forced().is_some() || !measuring() || path().is_none() {
+    if !measuring() || path().is_none() {
         return;
     }
     let Some(model) = raw.metadata.model.clone() else { return };
@@ -200,6 +218,9 @@ pub(crate) fn offer(raw: &lightcraft_raw::RawImage, bytes: &[u8]) {
             return;
         }
     }
+    if tried().lock().unwrap_or_else(PoisonError::into_inner).contains(&id) {
+        return;
+    }
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -214,8 +235,12 @@ pub(crate) fn offer(raw: &lightcraft_raw::RawImage, bytes: &[u8]) {
             let c = s.cameras.entry(k).or_default();
             match result {
                 Ok(ev) => c.add(id, ev),
-                Err(why) => {
+                Err(Skip::Frame(why)) => {
                     c.skipped.insert(id, why);
+                }
+                Err(Skip::Passing(why)) => {
+                    log::debug!("exposure estimate: {id} not measured this session: {why}");
+                    tried().lock().unwrap_or_else(PoisonError::into_inner).insert(id);
                 }
             }
             s.version = 1;
@@ -286,34 +311,37 @@ fn jpeg_at(jpeg: &lightcraft_raster::Rgba8, w: usize, h: usize) -> Vec<Option<f6
 }
 
 /// The Camera Raw base of `bytes` rendered at exposure `ev`, as linear luminance, with its size.
-fn render_at(bytes: &[u8], ev: f64, wb: (f64, f64)) -> Result<lightcraft_raster::Rgba8, String> {
-    FORCED.with(|f| f.set(Some(ev)));
-    let loaded = crate::files::load_bytes(bytes, EDGE * 2);
-    FORCED.with(|f| f.set(None));
-    let (img, info) = loaded?;
+fn render_at(bytes: &[u8], ev: f64, wb: (f64, f64)) -> Result<lightcraft_raster::Rgba8, Skip> {
+    let (img, info) = crate::files::load_bytes_at_exposure(bytes, EDGE * 2, ev).map_err(Skip::Passing)?;
     if info.proraw.is_none() {
-        return Err("no Camera Raw base".into());
+        return Err(Skip::Passing("no Camera Raw base".into()));
     }
-    let settings = lightcraft_develop::DevelopSettings::for_raw(wb.0, wb.1);
+    // As Shot on the scale the decode reads it on (a camera that reads in Kelvin: its Kelvin as-shot white)
+    let mut settings = lightcraft_develop::DevelopSettings::for_raw(wb.0, wb.1);
+    if !info.relative_wb {
+        (settings.wb.temp, settings.wb.tint) = (info.as_shot_temp, info.as_shot_tint);
+        settings.wb.scale = lightcraft_develop::WbScale::Kelvin;
+    }
     Ok(lightcraft_pipeline::render(&img, &info, &settings, &lightcraft_pipeline::RenderRequest::fit(EDGE, EDGE)).image)
 }
 
 /// One frame's estimate (EV): the median exposure at which the render matches the JPEG's mid-grey pixels.
-fn measure(bytes: &[u8]) -> Result<f64, String> {
-    let probe = crate::files::probe_bytes("estimate.raw", bytes)?;
+fn measure(bytes: &[u8]) -> Result<f64, Skip> {
+    let frame = |why: String| Err(Skip::Frame(why));
+    let probe = crate::files::probe_bytes("estimate.raw", bytes).map_err(Skip::Passing)?;
     let wb = probe.as_shot_wb.unwrap_or((5500.0, 0.0));
-    let jpeg = crate::files::embedded_preview_srgb(bytes, EDGE * 2).ok_or("no embedded JPEG")?;
+    let Some(jpeg) = crate::files::embedded_preview_srgb(bytes, EDGE * 2) else { return frame("no embedded JPEG".into()) };
     let mut ev = 0.0;
     for pass in 0..2 {
         let lo = render_at(bytes, ev, wb)?;
         let hi = render_at(bytes, ev + STEP, wb)?;
         let (w, h) = (lo.width, lo.height);
         if hi.width != w || hi.height != h || w < 16 || h < 16 {
-            return Err("renders differ in size".into());
+            return Err(Skip::Passing("renders differ in size".into()));
         }
         let (a_r, a_j) = (w as f64 / h as f64, jpeg.width as f64 / jpeg.height as f64);
         if (a_r / a_j - 1.0).abs() > 0.04 {
-            return Err(format!("JPEG framing differs ({a_j:.3} vs {a_r:.3})"));
+            return frame(format!("JPEG framing differs ({a_j:.3} vs {a_r:.3})"));
         }
         let j = jpeg_at(&jpeg, w, h);
         let mut evs = Vec::new();
@@ -340,7 +368,7 @@ fn measure(bytes: &[u8]) -> Result<f64, String> {
         if pass == 0 {
             let blown = blown_share(&jpeg);
             if blown > MAX_CLIPPED {
-                return Err(format!("{:.0} % of the JPEG blown to white", 100.0 * blown));
+                return frame(format!("{:.0} % of the JPEG blown to white", 100.0 * blown));
             }
             let spread = |v: &mut Vec<f64>| {
                 v.sort_by(f64::total_cmp);
@@ -348,19 +376,19 @@ fn measure(bytes: &[u8]) -> Result<f64, String> {
                 v[n * 4 / 5] - v[n / 5]
             };
             if lj.len() < 500 {
-                return Err("too few midtones".into());
+                return frame("too few midtones".into());
             }
             let contrast = spread(&mut lj) / spread(&mut lr).max(1e-6);
             if !(CONTRAST.0..=CONTRAST.1).contains(&contrast) {
-                return Err(format!("JPEG contrast {contrast:.2} of the render's"));
+                return frame(format!("JPEG contrast {contrast:.2} of the render's"));
             }
         }
         if evs.len() < 200 {
-            return Err("too few mid-grey pixels".into());
+            return frame("too few mid-grey pixels".into());
         }
         let m = median(evs);
         if !m.is_finite() || m.abs() > 4.0 {
-            return Err(format!("estimate out of range ({m})"));
+            return frame(format!("estimate out of range ({m})"));
         }
         if pass == 0 {
             // the second pass brackets the first estimate, where the interpolation is exact
@@ -369,7 +397,8 @@ fn measure(bytes: &[u8]) -> Result<f64, String> {
             return Ok(m);
         }
     }
-    unreachable!()
+    // (never reached: the second pass returns above)
+    frame("no second pass".into())
 }
 
 #[cfg(test)]

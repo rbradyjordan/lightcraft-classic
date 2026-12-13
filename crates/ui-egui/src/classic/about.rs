@@ -68,7 +68,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             let g = p.layout_no_wrap(label.to_string(), t.semibold(13.0), Color32::WHITE);
             let r = Rect::from_min_size(pos2(left, y), vec2(g.size().x + 34.0, 32.0));
             let resp = ui.interact(r, egui::Id::unique("classic-about").with(id), Sense::click());
-            crate::widgets::register(ui, &format!("button:about.{id}"), r);
+            crate::widgets::register(ui, format!("button:about.{id}"), r);
             let hot = resp.hovered();
             let (fill, ink) = if solid {
                 (white(a * if hot { 1.0 } else { 0.92 }), Color32::from_rgba_unmultiplied(16, 16, 40, (a * 255.0) as u8))

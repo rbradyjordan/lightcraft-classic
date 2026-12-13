@@ -523,7 +523,7 @@ fn component_outline(
                 }
             }
             // LightCraft Classic: Lightroom's third line through the middle, with the gradient's pin on it
-            if crate::classic::shell_on() {
+            if crate::classic::shell_on_in(ui.ctx()) {
                 let mid = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
                 for run in linear_guide(map, *start, *end, mid) {
                     p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(a1))));
@@ -1060,7 +1060,7 @@ fn brush_tool(
     let red = if all { visible } else { mask.is_none_or(|m| overlay_shown(app, m)) } && !(colored && app.ui.mask_overlay_opacity <= 0.0);
     // LightCraft Classic: a stroke that takes away (Erase, ⌥, or painting into a Subtract component) can't be shown
     // by tinting what it covers, so it goes to the photo as it is painted and the overlay shrinks under the brush
-    let takes_away = crate::classic::shell_on()
+    let takes_away = crate::classic::shell_on_in(ui.ctx())
         && ((app.ui.brush_erase != ui.input(|i| i.modifiers.alt))
             || mask.is_some_and(|m| m.components.last().is_some_and(|c| c.op != lightcraft_engine::develop::MaskOp::Add)));
     let red = red && !takes_away;

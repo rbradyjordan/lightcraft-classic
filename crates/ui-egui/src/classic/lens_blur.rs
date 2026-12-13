@@ -7,7 +7,7 @@
 //! 100 (farthest) depth scale ([`lightcraft_pipeline::lens_blur::DepthScale`]). Upstream's Lens Blur section (and its
 //! Transition slider, which the outer handles stand in for here) is unchanged outside the Classic shell.
 
-use super::*;
+use super::{json, DevelopSettings, LightcraftApp, Tokens, register, edit, group_title, vec2, Sense, pos2, lrc, Stroke, rgb, text_shadowed, Align2, Rect, CornerRadius, StrokeKind, Color32, layout};
 use crate::panels::detail::CanvasMap;
 use lightcraft_develop::Bokeh;
 use lightcraft_pipeline::lens_blur::{DepthView, focal_range, ramp_of};
@@ -205,6 +205,7 @@ struct RangeDrag {
 }
 
 /// Focal Range: the Subject and point buttons, the slider over the depth histogram, Near … Far.
+#[allow(clippy::cognitive_complexity)] // One row of Lightroom's panel: buttons, the histogram slider and its labels.
 fn focal_range_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d: &DevelopSettings, on: bool) {
     let b = &d.lens_blur;
     let view = depth_view(ui.ctx(), d);
@@ -269,7 +270,7 @@ fn focal_range_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d: &D
         let text = if !on {
             crate::i18n::tr("Apply Lens Blur to see the photo's depth")
         } else if !lightcraft_engine::classic_scene::depth_installed() {
-            crate::i18n::tr("Depth needs the depth model (Help ▸ Setup Assistant…)")
+            crate::i18n::tr("Depth needs the depth model: Setup Assistant, in the Help menu")
         } else {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
             crate::i18n::tr("Finding the depth…")

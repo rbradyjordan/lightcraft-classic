@@ -50,7 +50,7 @@ mod crop;
 mod lens_blur;
 pub(crate) use lens_blur::{POINT_TOOL as LENS_BLUR_POINT_TOOL, loupe_overlay as lens_blur_loupe_overlay, point_tool as lens_blur_point_tool};
 pub use crop::CropPrefs;
-pub(crate) use crop::{crop_frame_armed, crop_frame_take, crop_guides, crop_panel, cycle_crop_overlay};
+pub(crate) use crop::{crop_frame_armed, crop_frame_take, crop_guides, crop_lightroom, crop_panel, cycle_crop_overlay};
 #[cfg(test)]
 pub(crate) use crop::{aspect_paths, crop_size};
 pub(crate) use library::{filter_bar as library_filter_bar, grid_cell, grid_thumb_frame};
@@ -557,7 +557,7 @@ fn develop_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &C
             let ba = app.ui.before_after;
             // the black rule between the photo and the toolbar, and the light bevel under it
             let bar = ui.max_rect().expand2(vec2(12.0, 0.0));
-            ui.painter().line_segment([pos2(bar.left(), bar.top() + 0.5), pos2(bar.right(), bar.top() + 0.5)], Stroke::new(1.0, rgb(0x000000)));
+            ui.painter().line_segment([pos2(bar.left(), bar.top() + 0.5), pos2(bar.right(), bar.top() + 0.5)], Stroke::new(1.0, c.rule));
             ui.painter().line_segment([pos2(bar.left(), bar.top() + 1.5), pos2(bar.right(), bar.top() + 1.5)], Stroke::new(1.0, rgb(0x5e5e5e)));
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1384,7 +1384,7 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
             };
             let (row, resp) = ui.allocate_exact_size(vec2(w, 27.0), Sense::click());
             let ring = row.shrink2(vec2(6.0, 2.0));
-            register(ui, &format!("button:ml.{key}"), ring);
+            register(ui, format!("button:ml.{key}"), ring);
             let p = ui.painter();
             // the ring: a strip of colour from left to right, with the row's own fill over all but its edge
             let mut mesh = egui::Mesh::default();
@@ -1399,7 +1399,7 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
             p.rect_filled(inner, CornerRadius::ZERO, if resp.hovered() { rgb(0x4A4A4A) } else { c.box_fill });
             let plus = Rect::from_min_size(pos2(inner.right() - 22.0, inner.top()), vec2(22.0, inner.height()));
             let plus_resp = ui.interact(plus, ui.scope_id().with(("ml-save", &key)), Sense::click());
-            register(ui, &format!("button:ml.save.{key}"), plus);
+            register(ui, format!("button:ml.save.{key}"), plus);
             let name = s["name"].as_str().unwrap_or_default();
             let g = p.layout(name.to_string(), t.font(11.5), rgb(0xE6E6E6), f32::INFINITY);
             p.with_clip_rect(Rect::from_min_max(inner.min, pos2(plus.left() - 2.0, inner.bottom()))).galley(pos2(inner.left() + 7.0, inner.center().y - g.size().y / 2.0), g, rgb(0xE6E6E6));
@@ -2121,7 +2121,7 @@ pub(crate) fn heal_header(app: &mut LightcraftApp, ui: &mut egui::Ui, interactiv
                 ("remove", "Remove", "Remove: paints the distraction out"),
             ] {
                 let on = app.ui.tool == tool;
-                let resp = pill_button(ui, &t, &format!("healMode:{tool}"), &crate::i18n::tr(label), on).on_hover_text(crate::i18n::tr(tip));
+                let resp = pill_button(ui, &t, &format!("healMode:{tool}"), crate::i18n::tr(label), on).on_hover_text(crate::i18n::tr(tip));
                 if resp.clicked() && interactive {
                     app.ui.tool = tool.to_owned();
                 }
@@ -2136,7 +2136,7 @@ pub(crate) fn heal_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, interactiv
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 8 }).show(ui, |ui| {
         ui.horizontal(|ui| {
-            if pill_button(ui, &t, "healFindDust", &crate::i18n::tr("Find Dust"), false)
+            if pill_button(ui, &t, "healFindDust", crate::i18n::tr("Find Dust"), false)
                 .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
                 .clicked()
                 && interactive
@@ -2151,11 +2151,11 @@ pub(crate) fn heal_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, interactiv
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pill_button(ui, &t, "healClose", &crate::i18n::tr("Close"), false).clicked() {
+                if pill_button(ui, &t, "healClose", crate::i18n::tr("Close"), false).clicked() {
                     app.ui.tool.clear();
                     let _ = app.run("panel.edit", json!({}));
                 }
-                if pill_button(ui, &t, "healReset", &crate::i18n::tr("Reset"), false)
+                if pill_button(ui, &t, "healReset", crate::i18n::tr("Reset"), false)
                     .on_hover_text(crate::i18n::tr("Delete every spot on this photo"))
                     .clicked()
                     && interactive

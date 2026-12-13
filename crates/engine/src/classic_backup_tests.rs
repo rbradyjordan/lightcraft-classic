@@ -255,3 +255,58 @@ fn the_backup_just_made_is_never_the_one_rotation_removes() {
     assert_eq!(l[1].zip, made[2], "then the one before: {names:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A backup cut off between writing its zip and its backup.json (a crash or force quit during the test) is never
+/// listed or rotated; the next backup takes it away, but only this library's and only folders this code wrote.
+#[test]
+fn an_unfinished_backup_is_swept_by_the_next_and_nothing_else_is() {
+    let root = scratch("unfinished");
+    let lib = library(&root);
+    let other = root.join("Other Library");
+    std::fs::create_dir_all(&other).unwrap();
+    let folder = root.join("Backups");
+    // the folder as a backup cut off before its backup.json leaves it, with or without the unfinished marker
+    let unfinish = |o: &Outcome, marked: Option<&Path>| {
+        let dir = o.zip.parent().unwrap().to_path_buf();
+        std::fs::remove_file(dir.join(MARKER)).unwrap();
+        if let Some(l) = marked {
+            std::fs::write(dir.join(PARTIAL_MARKER), json!({"format": FORMAT, "library": l.to_string_lossy()}).to_string()).unwrap();
+        }
+        dir
+    };
+    // marked as this library's unfinished backup, as `run` leaves it until backup.json is written
+    let a = run(job(&lib, &folder, 3, 1, 10), &Control::default(), &delete).unwrap();
+    let marked = unfinish(&a, Some(&lib));
+    // one an earlier build left with no marker at all: the zip's own backup.json says whose it is
+    let b = run(job(&lib, &folder, 3, 2, 10), &Control::default(), &delete).unwrap();
+    let legacy = unfinish(&b, None);
+    // another library's unfinished backup, and a dated folder holding something this code never writes
+    let c = run(job(&other, &folder, 2, 3, 10), &Control::default(), &delete).unwrap();
+    let foreign = unfinish(&c, Some(&other));
+    let d = run(job(&lib, &folder, 3, 4, 10), &Control::default(), &delete).unwrap();
+    let extra = unfinish(&d, Some(&lib));
+    std::fs::write(extra.join("notes.txt"), b"mine").unwrap();
+    std::fs::create_dir_all(folder.join("2026-01-01 0000")).unwrap();
+    assert_eq!(list(&folder, &lib).len(), 0, "none of them is listed");
+
+    // a recent one is left (another process may still be testing it)
+    let ten_min = std::time::Duration::from_secs(600);
+    assert!(sweep_unfinished(&folder, &lib, ten_min, &delete).is_empty());
+    let mut gone = sweep_unfinished(&folder, &lib, std::time::Duration::ZERO, &delete);
+    gone.sort();
+    assert_eq!(gone, [marked.clone(), legacy.clone()]);
+    assert!(foreign.is_dir() && extra.join("notes.txt").is_file() && folder.join("2026-01-01 0000").is_dir(), "nothing else is touched");
+
+    // `run` sweeps one left alone long enough before making its own, and the finished one has no marker left
+    let e = run(job(&lib, &folder, 3, 5, 10), &Control::default(), &delete).unwrap();
+    let stale = unfinish(&e, Some(&lib));
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(UNFINISHED_AFTER + 60);
+    for f in std::fs::read_dir(&stale).unwrap().flatten() {
+        std::fs::File::options().write(true).open(f.path()).unwrap().set_modified(old).unwrap();
+    }
+    let f = run(job(&lib, &folder, 3, 6, 10), &Control::default(), &delete).unwrap();
+    assert!(!stale.exists(), "swept by the next backup");
+    assert!(!f.zip.parent().unwrap().join(PARTIAL_MARKER).exists());
+    assert_eq!(list(&folder, &lib).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}

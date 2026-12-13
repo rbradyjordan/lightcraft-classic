@@ -35,7 +35,7 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         // LightCraft Classic: the Landscape masks: {kind: "landscape", class: "mountains" | "architecture" | "vegetation" | "water" | "natural ground" | "artificial ground" | "sky"}
         "landscape" => {
             let class = str_param(p, "class").unwrap_or_default();
-            let Some(k) = crate::classic_scene::SceneKind::parse(&class) else { return Err(bad(c, format!("unknown landscape class `{class}`"))) };
+            let Some(k) = crate::classic_scene::SceneKind::parse(class) else { return Err(bad(c, format!("unknown landscape class `{class}`"))) };
             if !crate::classic_scene::scene_installed() {
                 return Err(bad(c, "Landscape masks need the scene model (Help ▸ Setup Assistant… ▸ Intelligent features)"));
             }

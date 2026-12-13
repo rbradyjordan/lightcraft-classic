@@ -20,6 +20,9 @@
 //! looked at (a dated name and a `backup.json` naming this library), and the newest backup that passed is never
 //! removed. A backup that failed or did not pass removes nothing.
 //!
+//! Until its `backup.json` is written a backup's folder holds `backup.partial.json` naming the library; one left that
+//! way by a crash or a force quit is taken away (as rotation does) by the next backup into that folder.
+//!
 //! The settings are kept per library in `<library>/classic-backup.json` (Lightroom keeps them in the catalog). The
 //! backup job runs on a thread of its own; one at a time.
 
@@ -38,6 +41,12 @@ use crate::{Result, Session};
 pub const SETTINGS_FILE: &str = "classic-backup.json";
 /// What a backup says it is (inside the zip and beside it).
 pub const MARKER: &str = "backup.json";
+/// Beside the zip while a backup is still being written or tested: names the library, so a folder left by a crash or a
+/// force quit can be told apart as this code's own and swept by the next backup ([`sweep_unfinished`]).
+const PARTIAL_MARKER: &str = "backup.partial.json";
+/// An unfinished backup folder is swept only once it has been left alone this long (seconds), so a backup another
+/// process is still testing is never taken away.
+const UNFINISHED_AFTER: u64 = 6 * 3600;
 pub const FORMAT: &str = "lightcraft-classic-backup";
 /// The default backup folder's name inside the library's folder (Lightroom's).
 pub const DEFAULT_FOLDER: &str = "Backups";
@@ -486,7 +495,10 @@ pub fn run(job: Job, ctl: &Control, remove: &dyn Fn(&Path) -> std::io::Result<()
     std::fs::create_dir_all(&job.folder).map_err(|e| format!("can't make the backup folder {}: {e}", job.folder.display()))?;
     let dir = dated_folder(&job.folder, &job.when);
     std::fs::create_dir(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-    let made = (|| -> std::result::Result<(PathBuf, u64, Meta), String> {
+    let made = (|| -> std::result::Result<(PathBuf, u64, Meta, Vec<u8>), String> {
+        // the folder is marked as this library's unfinished backup until its backup.json is written
+        let partial_marker = json!({"format": FORMAT, "library": job.library.to_string_lossy()});
+        std::fs::write(dir.join(PARTIAL_MARKER), partial_marker.to_string()).map_err(|e| format!("{}: {e}", dir.display()))?;
         let zip = dir.join(zip_name(&job.library));
         let partial = zip.with_extension("zip.partial");
         let file = std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
@@ -535,11 +547,10 @@ pub fn run(job: Job, ctl: &Control, remove: &dyn Fn(&Path) -> std::io::Result<()
         file.sync_all().map_err(|e| format!("{}: {e}", partial.display()))?;
         drop(file);
         std::fs::rename(&partial, &zip).map_err(|e| format!("{}: {e}", zip.display()))?;
-        std::fs::write(dir.join(MARKER), &meta_bytes).map_err(|e| format!("{}: {e}", dir.display()))?;
         let bytes = std::fs::metadata(&zip).map(|m| m.len()).unwrap_or(0);
-        Ok((zip, bytes, meta))
+        Ok((zip, bytes, meta, meta_bytes))
     })();
-    let (zip, bytes, meta) = match made {
+    let (zip, bytes, meta, meta_bytes) = match made {
         Ok(v) => v,
         Err(e) => {
             // nothing half-made is left behind
@@ -548,18 +559,41 @@ pub fn run(job: Job, ctl: &Control, remove: &dyn Fn(&Path) -> std::io::Result<()
         }
     };
     ctl.step(850);
+    // a backup stopped, or one that fails its test, is not left behind looking like a backup
+    let drop_it = |e: String| -> std::result::Result<Outcome, String> {
+        let _ = std::fs::remove_dir_all(&dir);
+        Err(if ctl.cancelled() { "cancelled".into() } else { e })
+    };
+    if ctl.cancelled() {
+        return drop_it("cancelled".into());
+    }
     let verified = if job.verify {
+        // (the read back is not stopped part way: it is checked for a stop after)
         match verify_zip(&zip) {
             Ok(v) if v.photos == meta.photos && v.seq == meta.seq => true,
-            Ok(v) => return Err(format!("the backup didn't pass its test: {} photos at {} in it, {} at {} written", v.photos, v.seq, meta.photos, meta.seq)),
-            Err(e) => return Err(format!("the backup didn't pass its test: {e}")),
+            Ok(v) => return drop_it(format!("the backup didn't pass its test: {} photos at {} in it, {} at {} written", v.photos, v.seq, meta.photos, meta.seq)),
+            Err(e) => return drop_it(format!("the backup didn't pass its test: {e}")),
         }
     } else {
         false
     };
+    if ctl.cancelled() {
+        return drop_it("cancelled".into());
+    }
+    // the folder's own backup.json marks it a finished backup: written only now it is known good
+    if let Err(e) = std::fs::write(dir.join(MARKER), &meta_bytes) {
+        return drop_it(format!("{}: {e}", dir.display()));
+    }
+    // (a folder with backup.json is finished whether or not this goes: a leftover is harmless)
+    let _ = std::fs::remove_file(dir.join(PARTIAL_MARKER));
     ctl.step(960);
     // only a backup that is known good makes room
-    let removed = if verified || !job.verify { rotate_keeping(&job.folder, &job.library, job.keep, remove, zip.parent()) } else { Vec::new() };
+    let mut removed = if verified || !job.verify { rotate_keeping(&job.folder, &job.library, job.keep, remove, zip.parent()) } else { Vec::new() };
+    // a backup an earlier run left unfinished (a crash or force quit while writing or testing) is never listed or
+    // rotated: it goes too, but only once this one is known good (a backup that fails removes nothing)
+    if verified || !job.verify {
+        removed.extend(sweep_unfinished(&job.folder, &job.library, std::time::Duration::from_secs(UNFINISHED_AFTER), remove));
+    }
     ctl.step(1000);
     Ok(Outcome {
         same_disk: same_disk(&job.folder, &job.library),
@@ -661,6 +695,56 @@ fn rotate_keeping(folder: &Path, library: &Path, keep: u32, remove: &dyn Fn(&Pat
         match remove(&e.dir) {
             Ok(()) => removed.push(e.dir.clone()),
             Err(err) => log::warn!("backup rotation: {}: {err}", e.dir.display()),
+        }
+    }
+    removed
+}
+
+/// Take away (with `remove`, as rotation does) this library's backups in `folder` that were never finished, which
+/// [`list`] and rotation never see: a dated folder with no `backup.json` beside the zip, holding only files a backup
+/// writes (the zip, its `.zip.partial`, the unfinished marker), named as this library's by the unfinished marker or,
+/// for one an earlier build left without that marker, by the `backup.json` inside its zip. An empty folder or one
+/// holding anything else is left alone (nothing says it is ours), and so is one changed within `min_age`. Gives what
+/// was removed.
+pub fn sweep_unfinished(folder: &Path, library: &Path, min_age: std::time::Duration, remove: &dyn Fn(&Path) -> std::io::Result<()>) -> Vec<PathBuf> {
+    let lib = library.to_string_lossy();
+    let zip = zip_name(library);
+    let partial_zip = format!("{zip}.partial");
+    let ours = |m: &Meta| m.format == FORMAT && m.library == lib;
+    let mut removed = Vec::new();
+    let Ok(rd) = std::fs::read_dir(folder) else { return removed };
+    for e in rd.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) || !is_dated_name(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let dir = e.path();
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut names = Vec::new();
+        let mut only_files = true;
+        for f in entries.flatten() {
+            if !f.file_type().is_ok_and(|t| t.is_file()) {
+                only_files = false;
+                break;
+            }
+            names.push(f.file_name().to_string_lossy().to_string());
+        }
+        // (a finished backup has its backup.json here, which is not one of these names)
+        if !only_files || names.is_empty() || names.iter().any(|n| *n != zip && *n != partial_zip && n != PARTIAL_MARKER) {
+            continue;
+        }
+        let read_meta = |b: Vec<u8>| serde_json::from_slice::<Meta>(&b).ok();
+        let marked = std::fs::read(dir.join(PARTIAL_MARKER)).ok().and_then(read_meta).is_some_and(|m| ours(&m));
+        let inside = || open_zip(&dir.join(&zip)).ok().and_then(|mut a| a.read(MARKER, 1 << 20).ok().flatten()).and_then(read_meta).is_some_and(|m| ours(&m));
+        if !(marked || inside()) {
+            continue;
+        }
+        let age = names.iter().filter_map(|n| std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).ok()).max().and_then(|t| t.elapsed().ok());
+        if !age.is_some_and(|a| a >= min_age) {
+            continue;
+        }
+        match remove(&dir) {
+            Ok(()) => removed.push(dir),
+            Err(err) => log::warn!("unfinished backup: {}: {err}", dir.display()),
         }
     }
     removed

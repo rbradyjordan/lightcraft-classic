@@ -81,7 +81,18 @@ pub(crate) fn shell_on() -> bool {
     SHELL_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn set_shell_on(on: bool, develop: bool) {
+/// Whether the Classic shell is what `ctx`'s window shows. Prefer it to [`shell_on`] where a `Context` is at hand:
+/// the process-wide switch follows whichever window drew last (in the test suite, another test's).
+pub(crate) fn shell_on_in(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(shell_on_id())).unwrap_or(false)
+}
+
+fn shell_on_id() -> egui::Id {
+    egui::Id::unique("classic-shell-on")
+}
+
+pub(crate) fn set_shell_on(ctx: &egui::Context, on: bool, develop: bool) {
+    ctx.data_mut(|d| d.insert_temp(shell_on_id(), on));
     SHELL_ON.store(on, std::sync::atomic::Ordering::Relaxed);
     // (the engine's Classic behaviours: Reset to the camera default, no whole-view preview build while editing)
     lightcraft_engine::classic_defaults::CLASSIC_SHELL.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -416,9 +427,9 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Shift+-", "view.thumbSizeDown", r#"{"classicBig": true}"#),
 ];
 
-/// [`ALIASES`] while the Classic shell is on, else none.
-pub(crate) fn aliases() -> &'static [(&'static str, &'static str, &'static str)] {
-    if shell_on() { ALIASES } else { &[] }
+/// [`ALIASES`] while the Classic shell is on in `ctx`'s window, else none.
+pub(crate) fn aliases(ctx: &egui::Context) -> &'static [(&'static str, &'static str, &'static str)] {
+    if shell_on_in(ctx) { ALIASES } else { &[] }
 }
 
 /// A keymap holding [`KEYS`]: what a new settings file starts with.

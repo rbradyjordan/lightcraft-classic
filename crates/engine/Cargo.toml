@@ -69,6 +69,9 @@ winapi-util = { workspace = true }
 sam = ["dep:lightcraft-segment", "lightcraft-gpu/sam"]
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime", "lightcraft-gpu/denoise"]
 rawnind-model = ["denoise", "lightcraft-denoise/rawnind-model", "lightcraft-denoise-core/rawnind-model"]
+# (LightCraft Classic) Read nothing of the machine's Adobe install or Classic data by default (`host_data_off`): for
+# other crates' tests (a dev-dependency feature), never for an app build.
+test-isolation = []
 
 [dev-dependencies]
 # Construct RAW errors using the same TIFF package as craft-raw.

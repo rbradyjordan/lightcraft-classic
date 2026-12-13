@@ -57,6 +57,11 @@ const MAX_CELLS: usize = 3_000_000;
 const FOCUS_WEIGHT: f32 = 1e-4;
 /// The brightest highlights grow this much brighter at Boost 100 before they are spread.
 const BOOST_GAIN: f32 = 4.0;
+/// LightCraft Classic: the depth map's blur is fitted to the photo's own edges ([`fit_to_photo`]) from the depth
+/// cells this many cells around each pixel, those whose brightness is within about this many stops of the pixel's
+/// counting most.
+const EDGE_CELLS: usize = 2;
+const EDGE_STOPS: f32 = 0.5;
 
 /// Whether `s` renders a lens blur (switched on, with some amount, and its section's eye open).
 pub fn active(s: &DevelopSettings) -> bool {
@@ -626,6 +631,10 @@ pub fn apply_with(
     };
     let shape = BokehShape::of(s, frame, w, h);
     if let Some(mut coc) = by_depth.filter(|c| c.len() == img.data.len()) {
+        // the depth map is coarse (one cell spans several output pixels): its edges are fitted to the photo's
+        if let Some((side, _)) = depth_of(s) {
+            crate::timed("lens blur edges", || fit_to_photo(&mut coc, img, px_per_long / side as f64, origin));
+        }
         let b = &s.lens_blur;
         let chosen = focus_mask(s).is_some() || b.focus_area(s.crop_center()).is_some();
         if chosen || !b.focus_strokes.is_empty() || !b.blur_strokes.is_empty() {
@@ -684,6 +693,97 @@ pub fn apply_with(
         }
         blur(img, &coc, r, boost_of(a.lens_blur_boost), origin, &BokehShape::CIRCLE);
     }
+}
+
+/// Fit a circle of confusion taken from the coarse depth map (`cell_px` output pixels a cell) to the photo's own
+/// edges, by joint bilateral upsampling: each pixel takes the blur of the depth cells around it (out to
+/// [`EDGE_CELLS`] cells), weighted by how near they are and by how close their brightness is to its own (the
+/// photo's log luminance, within about [`EDGE_STOPS`] stops). Without it the subject's outline follows the depth
+/// map's cells, stair-stepped, and flips by a pixel between renders whose pixels differ a little. The result stays
+/// within the blur the depth map has close by (a dark speck in a far background is not taken for the subject).
+/// `origin`: where the window's pixel (0, 0) sits in the whole output, so a zoomed view's cells are the whole
+/// render's.
+fn fit_to_photo(coc: &mut [f32], img: &Rgb32f, cell_px: f64, origin: (usize, usize)) {
+    let (w, h) = (img.width, img.height);
+    if !(cell_px.is_finite() && cell_px >= 1.5) || w < 2 || h < 2 || coc.len() != w * h || img.data.len() != w * h {
+        return;
+    }
+    let k = (cell_px.round() as usize).clamp(2, 64);
+    let shift = (origin.0 % k, origin.1 % k);
+    let (gw, gh) = ((w + shift.0).div_ceil(k), (h + shift.1).div_ceil(k));
+    let lum = |p: [f32; 3]| {
+        let l = crate::local::log_lum(p);
+        if l.is_finite() { l } else { 0.0 }
+    };
+    // each cell's mean brightness and blur, and its least and greatest blur
+    let (mut li, mut lp, mut cnt) = (vec![0f32; gw * gh], vec![0f32; gw * gh], vec![0f32; gw * gh]);
+    let (mut clo, mut chi) = (vec![f32::INFINITY; gw * gh], vec![f32::NEG_INFINITY; gw * gh]);
+    for y in 0..h {
+        let cy = (y + shift.1) / k;
+        for x in 0..w {
+            let c = cy * gw + (x + shift.0) / k;
+            let p = coc[y * w + x];
+            let p = if p.is_finite() { p } else { 0.0 };
+            li[c] += lum(img.data[y * w + x]);
+            lp[c] += p;
+            cnt[c] += 1.0;
+            clo[c] = clo[c].min(p);
+            chi[c] = chi[c].max(p);
+        }
+    }
+    for c in 0..gw * gh {
+        let d = cnt[c].max(1.0);
+        li[c] /= d;
+        lp[c] /= d;
+    }
+    let reach = EDGE_CELLS as isize;
+    // the least and greatest blur of the cells a pixel's own cell takes from
+    let near = |v: &[f32], pick: fn(f32, f32) -> f32, from: f32| -> Vec<f32> {
+        let rows: Vec<f32> = (0..gw * gh)
+            .map(|c| {
+                let (y, x) = ((c / gw) as isize, (c % gw) as isize);
+                ((x - reach).max(0)..=(x + reach).min(gw as isize - 1)).fold(from, |a, xx| pick(a, v[y as usize * gw + xx as usize]))
+            })
+            .collect();
+        (0..gw * gh)
+            .map(|c| {
+                let (y, x) = ((c / gw) as isize, c % gw);
+                ((y - reach).max(0)..=(y + reach).min(gh as isize - 1)).fold(from, |a, yy| pick(a, rows[yy as usize * gw + x]))
+            })
+            .collect()
+    };
+    let (lo, hi) = (near(&clo, f32::min, f32::INFINITY), near(&chi, f32::max, f32::NEG_INFINITY));
+    let kf = k as f32;
+    let inv_stops = 1.0 / (EDGE_STOPS * EDGE_STOPS);
+    crate::for_rows(coc, w, |y, row| {
+        let py = (y + shift.1) as f32 + 0.5;
+        let cy = ((y + shift.1) / k) as isize;
+        let wy: Vec<(usize, f32)> = (cy - reach..=cy + reach)
+            .filter(|j| (0..gh as isize).contains(j))
+            .map(|j| {
+                let d = ((j as f32 + 0.5) * kf - py) / kf;
+                (j as usize, 1.0 / ((1.0 + d * d) * (1.0 + d * d)))
+            })
+            .collect();
+        for (x, v) in row.iter_mut().enumerate() {
+            let px = (x + shift.0) as f32 + 0.5;
+            let cx = ((x + shift.0) / k) as isize;
+            let i = lum(img.data[y * w + x]);
+            let (mut sum, mut wsum) = (0f32, 0f32);
+            for &(j, wyj) in &wy {
+                for c in (cx - reach).max(0)..=(cx + reach).min(gw as isize - 1) {
+                    let d = ((c as f32 + 0.5) * kf - px) / kf;
+                    let dl = (i - li[j * gw + c as usize]) * (i - li[j * gw + c as usize]) * inv_stops;
+                    let wt = wyj / ((1.0 + d * d) * (1.0 + d * d)) / (1.0 + dl * dl);
+                    sum += wt * lp[j * gw + c as usize];
+                    wsum += wt;
+                }
+            }
+            let (lo, hi) = (lo[cy as usize * gw + cx as usize], hi[cy as usize * gw + cx as usize]);
+            let q = if wsum > 1e-20 { sum / wsum } else { *v };
+            *v = if q.is_finite() { q.clamp(lo, hi).clamp(0.0, DEPTH_GAIN) } else { lo.clamp(0.0, DEPTH_GAIN) };
+        }
+    });
 }
 
 /// `s` without the Lens Blur brushes (the focus of the chosen mask or shape alone).

@@ -171,7 +171,7 @@ fn classic_window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, 
             for (id, label) in TABS.iter().chain(CLASSIC_TABS).filter(|(id, _)| ids.contains(id)) {
                 let r = egui::Rect::from_min_size(egui::pos2(side.left() + 8.0, y), egui::vec2(side.width() - 16.0, 28.0));
                 let resp = ui.interact(r, egui::Id::unique("classic-settings-tab").with(*id), egui::Sense::click());
-                register(ui, &format!("settingsTab-{id}"), r);
+                register(ui, format!("settingsTab-{id}"), r);
                 let on = tab.as_str() == *id;
                 if on {
                     p.rect_filled(r, egui::CornerRadius::same(6), egui::Color32::from_rgb(0x2f, 0x7d, 0xe6));

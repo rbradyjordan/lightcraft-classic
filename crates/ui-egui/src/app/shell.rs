@@ -22,10 +22,10 @@ static SIZES: LazyLock<Arc<craft::theme::AppSizes>> =
 fn shell_sizes(ctx: &egui::Context) -> Arc<craft::theme::AppSizes> {
     let extent = crate::panels::strip::shell_extent(ctx);
     let key = egui::Id::unique("lightcraft-shell-sizes");
+    // LightCraft Classic: Lightroom Classic's text is a size under LightCraft's (Inter also sets wider than
+    // Adobe Clean), so every type role there is scaled down (read before `data_mut`: the context's data is locked there)
+    let classic = crate::classic::shell_on_in(ctx);
     ctx.data_mut(|data| {
-        // LightCraft Classic: Lightroom Classic's text is a size under LightCraft's (Inter also sets wider than
-        // Adobe Clean), so every type role there is scaled down
-        let classic = crate::classic::shell_on();
         if let Some((previous, was_classic, sizes)) = data.get_temp::<(f32, bool, Arc<craft::theme::AppSizes>)>(key)
             && previous == extent
             && was_classic == classic

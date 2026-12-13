@@ -232,7 +232,7 @@ pub fn summarize(samples: &Samples, today: &str) -> Value {
     }
     let per_camera: Vec<Value> = {
         let mut rows: Vec<_> = by_camera.iter().filter(|(k, v)| !k.is_empty() && v.0 >= 5).collect();
-        rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1.0));
         rows.into_iter().take(6).map(|(k, (count, vals))| json!({"camera": k, "photos": count, "controls": controls(vals, *count, (*count / 5).max(3), 12)})).collect()
     };
     let months: Vec<Value> = months.iter().rev().take(12).map(|(m, c)| json!({"month": m, "edited": c})).collect();

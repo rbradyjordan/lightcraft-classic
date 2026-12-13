@@ -20,13 +20,22 @@ pub fn load_bytes_with(bytes: &[u8], max_edge: usize, dcp: Option<&DcpProfile>) 
 
 /// [`load_bytes`] decoding a raw file as `with` says.
 pub fn load_bytes_decoded(bytes: &[u8], max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo), String> {
-    rayon::scope(|_| load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, false, with).map(|(img, _, info, _)| (img, info)))
+    rayon::scope(|_| load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, false, with, None).map(|(img, _, info, _)| (img, info)))
+}
+
+/// (LightCraft Classic) [`load_bytes`] with the Camera Raw base taking exposure `ev` whatever its camera's sources say
+/// (the JPEG estimate measures a frame this way, [`crate::exposure_estimate`]). The exposure is passed down, not kept
+/// per thread: the decode runs on rayon's workers, which may also be decoding other photos meanwhile.
+pub(crate) fn load_bytes_at_exposure(bytes: &[u8], max_edge: usize, ev: f64) -> Result<(Rgb32f, SourceInfo), String> {
+    rayon::scope(|_| {
+        load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, false, RawDecode::default(), Some(ev)).map(|(img, _, info, _)| (img, info))
+    })
 }
 
 /// [`load_bytes`] taking the file's bytes: a raw file's bytes are freed as soon as it is decoded
 /// (less memory held while it is developed).
 pub fn load_vec(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo), String> {
-    rayon::scope(move |_| load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, with).map(|(img, _, info, _)| (img, info)))
+    rayon::scope(move |_| load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, with, None).map(|(img, _, info, _)| (img, info)))
 }
 
 /// [`load_vec`] for a thumbnail: a DNG that keeps reduced-resolution copies of its raw image (Lightroom's HDR and
@@ -34,7 +43,7 @@ pub fn load_vec(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<
 /// it did: such a picture is not the full image, and an export never renders from it.
 pub fn load_vec_reduced(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo, bool), String> {
     rayon::scope(move |_| {
-        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, with).map(|(img, _, info, reduced)| (img, info, reduced))
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, with, None).map(|(img, _, info, reduced)| (img, info, reduced))
     })
 }
 
@@ -48,7 +57,7 @@ pub fn load_vec_pair(
     with: RawDecode<'_>,
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo), String> {
     rayon::scope(move |_| {
-        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, Some(spec), false, with).map(|(img, twin, info, _)| (img, twin, info))
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, Some(spec), false, with, None).map(|(img, twin, info, _)| (img, twin, info))
     })
 }
 
@@ -81,6 +90,7 @@ fn load_bytes_now(
     denoise: Option<&DenoiseSpec>,
     allow_reduced: bool,
     with: RawDecode<'_>,
+    forced_exposure: Option<f64>,
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo, bool), String> {
     let dcp = with.dcp;
     if lightcraft_raw::probe(&bytes).is_some() {
@@ -107,7 +117,7 @@ fn load_bytes_now(
         // LightCraft Classic: a camera Camera Raw's rendering was measured for is developed as Camera Raw develops it
         // (Adobe Standard's colour, Adobe's exposure, the Adobe Color look, Lightroom's tone chain), not from a look
         // fitted to the camera's JPEG
-        let adobe = if dcp.is_none() { camera_raw_base(&mut raw, &bytes) } else { None };
+        let adobe = if dcp.is_none() { camera_raw_base(&mut raw, &bytes, forced_exposure) } else { None };
         let dcp = adobe.as_ref().map(|a| &*a.profile).or(dcp);
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
@@ -340,7 +350,7 @@ fn adobe_standard_dirs() -> Vec<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("LIGHTCRAFT_ADOBE_PROFILES") {
         return if d.is_empty() { Vec::new() } else { vec![d.into()] };
     }
-    if cfg!(test) || !cfg!(target_os = "macos") {
+    if crate::host_data_off() || !cfg!(target_os = "macos") {
         return Vec::new();
     }
     let rel = "Library/Application Support/Adobe/CameraRaw/CameraProfiles/Adobe Standard";
@@ -518,8 +528,8 @@ fn exposure_source_on(source: &str) -> bool {
 /// 3. an estimate from the camera's own JPEGs, once enough frames were measured ([`crate::exposure_estimate`]).
 ///
 /// `LIGHTCRAFT_ADOBE_TRACE=1` prints which one each raw takes.
-fn camera_raw_exposure_for(raw: &lightcraft_raw::RawImage) -> Option<(f64, &'static str)> {
-    if let Some(ev) = crate::exposure_estimate::forced() {
+fn camera_raw_exposure_for(raw: &lightcraft_raw::RawImage, forced: Option<f64>) -> Option<(f64, &'static str)> {
+    if let Some(ev) = forced {
         return Some((ev, "forced"));
     }
     let model = raw.metadata.model.as_deref()?;
@@ -536,10 +546,9 @@ fn camera_raw_exposure_for(raw: &lightcraft_raw::RawImage) -> Option<(f64, &'sta
         (ev, "Adobe DNG Converter")
     } else if let Some(ev) = exposure_source_on("measured").then(measured).flatten() {
         (ev, "measured")
-    } else if let Some(ev) = exposure_source_on("estimated").then(|| crate::exposure_estimate::estimate(make, model, linear)).flatten() {
-        (ev, ESTIMATED)
     } else {
-        return None;
+        let ev = exposure_source_on("estimated").then(|| crate::exposure_estimate::estimate(make, model, linear)).flatten()?;
+        (ev, ESTIMATED)
     };
     if std::env::var_os("LIGHTCRAFT_ADOBE_TRACE").is_some_and(|v| v == "1") {
         let (black, white) = (raw.black.mean(), raw.white_at(0));
@@ -566,14 +575,95 @@ pub(crate) fn camera_raw_base_covers(make: Option<&str>, model: &str) -> bool {
     !adobe_base_off() && known && adobe_standard_profile(make, model).is_some()
 }
 
+/// A catalog photo's Exif make (`None` when empty) and model: [`lightcraft_catalog::Meta::camera`] less the make.
+/// With no make recorded (catalogs from before it was), the make is taken from the camera's name where it divides into
+/// a make and model on Camera Raw's base, as [`kelvin_camera`] does, so the per-camera keys and lookups still find it.
+fn make_model(p: &lightcraft_catalog::Photo) -> (Option<&str>, &str) {
+    let (camera, make) = (p.meta.camera.trim(), p.meta.make.trim());
+    if make.is_empty() {
+        return match camera_raw_split(camera) {
+            Some(at) => (Some(camera[..at].trim_end()), camera[at..].trim()),
+            None => (None, camera),
+        };
+    }
+    let model = camera.strip_prefix(make).unwrap_or(camera).trim();
+    (Some(make), model)
+}
+
+/// Where the joined make and model `camera` divides into a make and a model that `covers` takes: the byte offset the
+/// model starts at, trying the shortest make first. The make can be several words ("NIKON CORPORATION"), and Canon's
+/// model names its maker ("Canon Canon EOS R5m2").
+fn split_camera(camera: &str, covers: impl Fn(Option<&str>, &str) -> bool) -> Option<usize> {
+    let starts = camera.char_indices().zip(camera.chars().skip(1)).filter(|((_, c), next)| c.is_whitespace() && !next.is_whitespace());
+    starts.map(|((i, c), _)| i + c.len_utf8()).find(|&at| covers(Some(camera[..at].trim()), camera[at..].trim()))
+}
+
 /// [`camera_raw_base_covers`] for a catalog photo: a raw developed from a fitted look whose camera is covered.
 pub(crate) fn camera_raw_base_covers_photo(p: &lightcraft_catalog::Photo) -> bool {
     if !p.fitted_look() {
         return false;
     }
-    let (camera, make) = (p.meta.camera.trim(), p.meta.make.trim());
-    let model = if make.is_empty() { camera } else { camera.strip_prefix(make).unwrap_or(camera).trim() };
-    camera_raw_base_covers(Some(make).filter(|m| !m.is_empty()), model)
+    let (make, model) = make_model(p);
+    camera_raw_base_covers(make, model)
+}
+
+/// (LightCraft Classic) What the Camera Raw data in use says about a photo's camera (0: nothing): the Adobe table's
+/// entry and the JPEG estimate of its camera, for its decode and render keys (`media::quick::decoder_key`). A table
+/// or an estimate that comes, goes or changes re-renders that camera's photos alone; every other photo (other
+/// cameras, JPEGs, HEICs) keeps its keys.
+pub(crate) fn camera_raw_key(p: &lightcraft_catalog::Photo) -> u64 {
+    if !p.fitted_look() || adobe_base_off() {
+        return 0;
+    }
+    let (make, model) = make_model(p);
+    let adobe = if exposure_source_on("adobe") { crate::adobe_cameras::camera_key(make, model) } else { 0 };
+    let estimate = if exposure_source_on("estimated") { crate::exposure_estimate::camera_key(make, model) } else { 0 };
+    if adobe == 0 && estimate == 0 {
+        return 0;
+    }
+    lightcraft_preview::Hasher128::new().str("camera-raw-data").u64(adobe).u64(estimate).finish().0 as u64 | 1
+}
+
+/// (LightCraft Classic) Whether a raw of `camera` ([`lightcraft_catalog::Meta::camera`]: make and model joined) edits
+/// white balance in Kelvin because it develops on Camera Raw's base ([`camera_raw_base_covers`]), as [`WbScaleOf`]
+/// decides from the file: the catalog asks through [`lightcraft_catalog::set_kelvin_cameras`] ([`install_kelvin_cameras`]).
+fn kelvin_camera(camera: &str) -> bool {
+    camera_raw_split(camera.trim()).is_some()
+}
+
+/// [`split_camera`] by [`camera_raw_base_covers`]: where `camera` divides into a make and model developed on Camera
+/// Raw's base (`None`: it does nowhere).
+fn camera_raw_split(camera: &str) -> Option<usize> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+    // (asked for many photos at a time: kept per camera while the Camera Raw data stays the same)
+    static SEEN: Mutex<Option<(u64, HashMap<String, Option<usize>>)>> = Mutex::new(None);
+    if adobe_base_off() {
+        return None;
+    }
+    let generation = crate::adobe_cameras::cache_key() ^ crate::exposure_estimate::cache_key().rotate_left(17);
+    if let Some((g, map)) = SEEN.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        && *g == generation
+        && let Some(&v) = map.get(camera)
+    {
+        return v;
+    }
+    let split = split_camera(camera, camera_raw_base_covers);
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let fresh = seen.as_ref().is_none_or(|(g, _)| *g != generation);
+    if fresh {
+        *seen = Some((generation, HashMap::new()));
+    }
+    if let Some((_, map)) = seen.as_mut() {
+        map.insert(camera.to_string(), split);
+    }
+    split
+}
+
+/// (LightCraft Classic) Have the catalog's [`lightcraft_catalog::relative_wb_camera`] take the cameras developed on
+/// Camera Raw's base as Kelvin cameras ([`kelvin_camera`]). Called when a session is made.
+pub(crate) fn install_kelvin_cameras() {
+    lightcraft_catalog::set_kelvin_cameras(kelvin_camera);
 }
 
 /// (LightCraft Classic) A Sony body's reference for the colour calibration Camera Raw gives each camera unit: red and
@@ -640,7 +730,7 @@ pub(crate) fn camera_raw_vignette(v: &mut lightcraft_develop::EmbeddedVignette, 
 /// `v` refitted to its gain raised to `power` (its correction in stops scaled by `power`), over the frame (`aspect`:
 /// short edge / long edge). A refit that strays from its target leaves `v` as it was.
 pub(crate) fn vignette_to_power(v: &mut lightcraft_develop::EmbeddedVignette, aspect: f64, power: f64) {
-    if !(v.radius > 0.0) || v.k.iter().all(|k| *k == 0.0) || !power.is_finite() || power == 1.0 {
+    if v.radius.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || v.k.iter().all(|k| *k == 0.0) || !power.is_finite() || power == 1.0 {
         return;
     }
     let corner = 0.5 * (1.0 + aspect * aspect).sqrt() / v.radius;
@@ -772,13 +862,13 @@ fn adobe_color_look() -> Option<Arc<crate::adobe_table::Look>> {
 /// `LIGHTCRAFT_ADOBE_BASE=0` turns it off (the look fitted to the camera's JPEG is used instead). A covered raw's white
 /// balance tags are filled in as Camera Raw reads them ([`camera_raw_white`]). A raw of a camera with the profile but
 /// no exposure yet is offered to the JPEG estimate ([`crate::exposure_estimate::offer`]) and develops as before.
-fn camera_raw_base(raw: &mut lightcraft_raw::RawImage, bytes: &[u8]) -> Option<CameraRawBase> {
+fn camera_raw_base(raw: &mut lightcraft_raw::RawImage, bytes: &[u8], forced: Option<f64>) -> Option<CameraRawBase> {
     if adobe_base_off() || !crate::camera_preview::file_local_look(raw.format) || lightcraft_raw::color::has_matrix(&raw.color) {
         return None;
     }
     let model = raw.metadata.model.clone()?;
     let make = raw.metadata.make.clone();
-    let found = camera_raw_exposure_for(raw);
+    let found = camera_raw_exposure_for(raw, forced);
     // a camera without an exposure, or with one estimated from too few frames yet, offers this frame to the estimate
     if found.is_none_or(|(_, source)| source == ESTIMATED) && exposure_source_on("estimated") && adobe_standard_profile(make.as_deref(), &model).is_some() {
         crate::exposure_estimate::offer(raw, bytes);
@@ -861,10 +951,14 @@ impl WbScaleOf {
         let model = meta.model.as_deref().filter(|_| fitted);
         let camera = model.and_then(|model| lightcraft_raw::spectral::find(meta.make.as_deref(), model));
         let presets = camera.is_none() && model.is_some_and(|model| lightcraft_raw::kelvin_presets::covers(meta.make.as_deref(), model));
+        // (LightCraft Classic) a camera developed on Camera Raw's base reads in Kelvin too, as it does there (the
+        // catalog decides the same through `kelvin_camera`); its edits from before, on the relative scale, still
+        // read as they did (`legacy_relative`)
+        let base = camera.is_none() && !presets && model.is_some_and(|model| camera_raw_base_covers(meta.make.as_deref(), model));
         // (LightCraft Classic) Lightroom's own Kelvin scale when its Adobe Standard profile of this camera is
         // installed: the as-shot white through Adobe's matrices, so a Temperature means what it means there
-        // (only for a camera that already reads in Kelvin: which photos are edited in Kelvin stays as the catalog has it)
-        let adobe = model.filter(|_| camera.is_some() || presets).and_then(|model| adobe_standard_white(meta.make.as_deref(), model, color, wb_multipliers));
+        let adobe =
+            model.filter(|_| camera.is_some() || presets || base).and_then(|model| adobe_standard_white(meta.make.as_deref(), model, color, wb_multipliers));
         let camera = if adobe.is_some() { None } else { camera };
         let scale_white = match camera {
             _ if adobe.is_some() => adobe,
@@ -1107,6 +1201,38 @@ mod lens_ops_tests {
 #[cfg(test)]
 mod camera_raw_tests {
     use super::*;
+
+    /// A catalog photo with no make recorded still finds its camera's per-camera keys and lookups: the make is taken
+    /// from the camera's name where it divides into a make and model that are covered, as `kelvin_camera` does.
+    #[test]
+    fn a_camera_name_without_a_make_divides_where_the_camera_is_covered() {
+        fn covers(make: Option<&str>, model: &str) -> bool {
+            matches!((make, model), (Some("FUJIFILM"), "X-T5") | (Some("NIKON CORPORATION"), "NIKON Z 8") | (Some("Canon"), "Canon EOS R5m2"))
+        }
+        fn split(camera: &str) -> Option<(&str, &str)> {
+            split_camera(camera, covers).map(|at| (camera[..at].trim_end(), camera[at..].trim()))
+        }
+        assert_eq!(split("FUJIFILM X-T5"), Some(("FUJIFILM", "X-T5")));
+        assert_eq!(split("NIKON CORPORATION NIKON Z 8"), Some(("NIKON CORPORATION", "NIKON Z 8")), "a make of several words");
+        assert_eq!(split("Canon Canon EOS R5m2"), Some(("Canon", "Canon EOS R5m2")), "a model that names its maker");
+        assert_eq!(split("FUJIFILM  X-T5"), Some(("FUJIFILM", "X-T5")), "extra spaces between them");
+        assert_eq!(split("SONY ILCE-7M4"), None, "a camera that is covered nowhere");
+        assert_eq!(split("X-T5"), None, "one word has no make");
+        // with nothing covered (no Camera Raw data in tests), a photo without a make keeps its whole name as the model
+        let mut p = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "/p/a.RAF".into() },
+            "a.RAF",
+            "RAF",
+            8,
+            8,
+            "2026-01-01",
+        );
+        p.meta.camera = " FUJIFILM X-T5 ".into();
+        assert_eq!(make_model(&p), (None, "FUJIFILM X-T5"));
+        p.meta.make = "FUJIFILM".into();
+        assert_eq!(make_model(&p), (Some("FUJIFILM"), "X-T5"));
+    }
 
     #[test]
     fn adobe_exposure_steps_with_the_iso_and_is_unknown_for_other_cameras() {

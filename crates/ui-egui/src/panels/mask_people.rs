@@ -57,6 +57,44 @@ fn close(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Pick>(key()));
 }
 
+/// Escape closes the picker (or stops waiting for the people), as its Cancel does. The keyboard shortcuts call this
+/// before their own Escape (Back) reads it: the runtime hands an Escape no component took to the window as its
+/// Cancel, so the picker's own check of the key never sees it. Only while the picker is on screen ([`shown_lately`]):
+/// one left behind another module or tool panel lets Escape go on to the shortcuts. Returns whether the picker took it.
+pub(crate) fn take_escape(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    let finding = ctx.data(|d| d.get_temp::<Finding>(finding_key())).map(|f| f.photo);
+    let picking = get(ctx).map(|p| p.photo);
+    let Some(photo) = finding.or(picking) else { return false };
+    if app.session.active() != Some(photo) || !shown_lately(ctx) {
+        return false;
+    }
+    use craft::ui::runtime::keys::{Intent, with_window_intents};
+    let took = with_window_intents(ctx, false, |w| w.take(Intent::Cancel)) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if took {
+        // (a search goes on to its end: what it finds is kept for the next Select People on this photo)
+        ctx.data_mut(|d| d.remove::<Finding>(finding_key()));
+        close(ctx);
+    }
+    took
+}
+
+fn shown_key() -> egui::Id {
+    egui::Id::unique("classic-people-shown")
+}
+
+/// Note that the picker (or its wait for the people) was drawn in this frame's Masks panel.
+fn mark_shown(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(shown_key(), frame));
+}
+
+/// Whether the picker was drawn in this frame or the one before: the shortcuts ask before the panel draws, and a
+/// picker left open behind another module or tool panel is off screen, so Escape is not its to take there.
+fn shown_lately(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(shown_key())).is_some_and(|shown| shown + 1 >= frame)
+}
+
 /// What the picker's search for people comes back with.
 type Found = Arc<Mutex<Option<Result<Vec<PersonFound>, String>>>>;
 
@@ -191,6 +229,7 @@ pub(super) fn italic(ui: &egui::Ui, text: &str, t: &Tokens, ink: Color32) -> Arc
 /// The picker, in place of the mask list. Returns whether it was shown.
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
     if finding(app, ui, t) {
+        mark_shown(ui.ctx());
         return true;
     }
     let ctx = ui.ctx().clone();
@@ -199,6 +238,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bo
         close(&ctx);
         return false;
     }
+    mark_shown(&ctx);
     let g = Color32::from_gray;
     let n = pick.thumbs.len();
     let mut hover: Option<usize> = None; // n = All People
@@ -420,7 +460,7 @@ fn make(app: &mut LightcraftApp, ctx: &egui::Context, pick: &Pick) {
             started = false;
         }
         for (mut shape, name) in pieces(part) {
-            let o = shape.as_object_mut().expect("an object");
+            let Some(o) = shape.as_object_mut() else { continue };
             o.insert("partName".into(), json!(name));
             let done = if started {
                 o.insert("op".into(), json!(pick.op.as_deref().unwrap_or("add")));
@@ -438,5 +478,50 @@ fn make(app: &mut LightcraftApp, ctx: &egui::Context, pick: &Pick) {
     }
     if !missed.is_empty() {
         app.toast(ctx, format!("{}: {}", crate::i18n::tr("Not found in this photo"), missed.join(", ")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn escape() -> egui::RawInput {
+        let key = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        egui::RawInput { events: vec![key], ..Default::default() }
+    }
+
+    /// Escape closes the picker only while it is on screen: one left waiting behind another module or tool panel
+    /// lets the key go on to the shortcuts (Back), and the picker stays for when its panel shows again.
+    #[test]
+    fn escape_is_the_pickers_only_while_it_is_drawn() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let id = app.session.catalog.alloc_photo_id();
+        let p = lightcraft_catalog::Photo::new(id, lightcraft_catalog::Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 8, 8, "2026-01-01");
+        app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        app.session.selection.ids = vec![id];
+        app.session.selection.active = Some(id);
+        let ctx = egui::Context::default();
+        let waiting = Finding { photo: id, op: None, found: Arc::new(Mutex::new(None)) };
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.ctx().data_mut(|d| d.insert_temp(finding_key(), waiting.clone()));
+        });
+        // never drawn (the Masks panel is not showing): the key is not the picker's
+        let mut took = true;
+        let _ = ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx()));
+        assert!(!took);
+        assert!(ctx.data(|d| d.get_temp::<Finding>(finding_key())).is_some(), "the picker is kept");
+        // drawn in the frame before: Escape closes it
+        let _ = ctx.run_ui(Default::default(), |ui| mark_shown(ui.ctx()));
+        let _ = ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx()));
+        assert!(took);
+        assert!(ctx.data(|d| d.get_temp::<Finding>(finding_key())).is_none(), "closed");
+        // drawn, then off screen for a frame: no longer the picker's
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.ctx().data_mut(|d| d.insert_temp(finding_key(), waiting.clone()));
+            mark_shown(ui.ctx());
+        });
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let _ = ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx()));
+        assert!(!took);
     }
 }
