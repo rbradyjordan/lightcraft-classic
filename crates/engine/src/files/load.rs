@@ -346,17 +346,13 @@ fn adobe_standard_names(make: Option<&str>, model: &str) -> Vec<String> {
     out
 }
 
-/// (LightCraft Classic) The as-shot white of a raw through the matrices of Camera Raw's installed Adobe Standard
-/// profile of its camera: only the white-balance scale is taken from it, never the colour.
-fn adobe_standard_white(make: Option<&str>, model: &str, color: &lightcraft_raw::ColorData, wb_multipliers: Option<[f32; 3]>) -> Option<lightcraft_color::Xy> {
+/// (LightCraft Classic) Camera Raw's installed Adobe Standard profile of a camera, read once per model.
+pub(crate) fn adobe_standard_profile(make: Option<&str>, model: &str) -> Option<Arc<lightcraft_raw::dcp::DcpProfile>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Matrices = Option<Arc<lightcraft_raw::ColorData>>;
+    type Found = Option<Arc<lightcraft_raw::dcp::DcpProfile>>;
     static LISTING: OnceLock<HashMap<String, std::path::PathBuf>> = OnceLock::new();
-    static CACHE: OnceLock<Mutex<HashMap<String, Matrices>>> = OnceLock::new();
-    if color.as_shot_white_xy.is_none() && color.as_shot_neutral.is_none() && wb_multipliers.is_none_or(|m| m.iter().any(|v| !(*v > 0.0 && v.is_finite()))) {
-        return None;
-    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Found>>> = OnceLock::new();
     let listing = LISTING.get_or_init(|| {
         let mut map = HashMap::new();
         for dir in adobe_standard_dirs() {
@@ -373,16 +369,30 @@ fn adobe_standard_white(make: Option<&str>, model: &str, color: &lightcraft_raw:
     }
     let key = format!("{}|{model}", make.unwrap_or(""));
     let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
-    let found = cache
+    cache
         .entry(key)
         .or_insert_with(|| {
             let path = adobe_standard_names(make, model).into_iter().find_map(|n| listing.get(&n))?;
             let profile = lightcraft_raw::dcp::parse_dcp(&std::fs::read(path).ok()?).ok()?;
-            let c = lightcraft_raw::ColorData { illuminant: profile.color.illuminant, color_matrix: profile.color.color_matrix, ..Default::default() };
-            lightcraft_raw::color::has_matrix(&c).then(|| Arc::new(c))
+            lightcraft_raw::color::has_matrix(&profile.color).then(|| Arc::new(profile))
         })
-        .clone()?;
-    let c = lightcraft_raw::ColorData { illuminant: found.illuminant, color_matrix: found.color_matrix, as_shot_neutral: color.as_shot_neutral, as_shot_white_xy: color.as_shot_white_xy, ..Default::default() };
+        .clone()
+}
+
+/// (LightCraft Classic) The as-shot white of a raw through the matrices of Camera Raw's installed Adobe Standard
+/// profile of its camera: only the white-balance scale is taken from it, never the colour.
+fn adobe_standard_white(make: Option<&str>, model: &str, color: &lightcraft_raw::ColorData, wb_multipliers: Option<[f32; 3]>) -> Option<lightcraft_color::Xy> {
+    if color.as_shot_white_xy.is_none() && color.as_shot_neutral.is_none() && wb_multipliers.is_none_or(|m| m.iter().any(|v| !(*v > 0.0 && v.is_finite()))) {
+        return None;
+    }
+    let found = adobe_standard_profile(make, model)?;
+    let c = lightcraft_raw::ColorData {
+        illuminant: found.color.illuminant,
+        color_matrix: found.color.color_matrix,
+        as_shot_neutral: color.as_shot_neutral,
+        as_shot_white_xy: color.as_shot_white_xy,
+        ..Default::default()
+    };
     Some(lightcraft_raw::color::as_shot_white_of(&c, wb_multipliers))
 }
 

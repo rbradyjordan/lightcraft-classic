@@ -209,12 +209,36 @@ impl ParametricGraph {
 /// Exposure has pushed it up. Measured on four raws against Camera Raw 18 (Dec 12 2026; Exposure -2 to +0.7,
 /// Whites +30 to +100, Highlights 0 and -100): the lift at mid grey is 0.66 of the fitted one at Exposure 0,
 /// doubles per stop of Exposure taken away, and is about twice as large again under Highlights -100.
-fn whites_gain(s: &DevelopSettings) -> f32 {
+///
+/// It also follows the frame: `stats` is its `[log2 mean luminance, median]` before Exposure
+/// ([`crate::local::frame_tone_stats`]), and a frame brighter than a typical one gets less of the lift
+/// ([`WHITES_ADAPT`]: gain at Exposure 0, per stop of Exposure, under Highlights -100, per stop of frame mean, most).
+fn whites_gain(s: &DevelopSettings, stats: Option<[f32; 2]>) -> f32 {
     if s.wb.scale != lightcraft_develop::WbScale::Kelvin || s.light.whites <= 0.0 {
         return 1.0;
     }
+    let k = whites_adapt();
     let cut = (-s.light.highlights / 100.0).clamp(0.0, 1.0);
-    (0.66 * 2f64.powf(-s.light.exposure) * (1.0 + cut)).clamp(0.3, 3.2) as f32
+    let mean = f64::from(stats.map_or(crate::finish::TONE_STATS_TYPICAL[0], |t| t[0]) - crate::finish::TONE_STATS_TYPICAL[0]);
+    (k[0] * 2f64.powf(-k[1] * s.light.exposure - k[3] * mean) * (1.0 + k[2] * cut)).clamp(0.3, k[4]) as f32
+}
+
+// refitted on twelve raws with the frame's mean as an input (Dec 12 2026)
+const WHITES_ADAPT: [f64; 5] = [0.833, 1.0, 0.73, 0.25, 2.43];
+
+/// [`WHITES_ADAPT`], or the five numbers of `LIGHTCRAFT_WH_FIT` (a fitting aid).
+fn whites_adapt() -> &'static [f64; 5] {
+    static FIT: std::sync::OnceLock<[f64; 5]> = std::sync::OnceLock::new();
+    FIT.get_or_init(|| {
+        let mut k = WHITES_ADAPT;
+        if let Ok(v) = std::env::var("LIGHTCRAFT_WH_FIT") {
+            let n: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if n.len() == 5 {
+                k.copy_from_slice(&n);
+            }
+        }
+        k
+    })
 }
 
 /// The fitted Whites curve at `amount` with `gain` of its lift, or `None` at 0.
@@ -253,6 +277,11 @@ const CLASSIC_BASE: [(f64, f64); 10] = [
 impl CurveStage {
     /// The stage for `s`: `None` before V18, or when Whites, the parametric curve and every point curve are neutral.
     pub fn new(s: &DevelopSettings) -> Option<CurveStage> {
+        CurveStage::for_frame(s, None)
+    }
+
+    /// [`CurveStage::new`] for a frame whose brightness was measured (`stats`, before Exposure): Whites follows it.
+    pub fn for_frame(s: &DevelopSettings, stats: Option<[f32; 2]>) -> Option<CurveStage> {
         if s.process.process() < Process::V18 {
             return None;
         }
@@ -260,7 +289,7 @@ impl CurveStage {
         let parametric_on = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
         let master = !ToneCurve::point_curve_is_identity(&c.master);
         let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
-        let w = whites(s.light.whites, whites_gain(s));
+        let w = whites(s.light.whites, whites_gain(s, stats));
         // LightCraft Classic: a raw's base tone is brought to Adobe Color's (fitted on six photos against Camera Raw)
         let classic_base = s.wb.scale == lightcraft_develop::WbScale::Kelvin;
         if w.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) && !classic_base {

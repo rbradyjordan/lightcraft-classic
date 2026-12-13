@@ -591,6 +591,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let tone_stats = (finish::hs_adaptive(s)
         && (s.light.highlights != 0.0
             || s.light.shadows != 0.0
+            || s.light.whites > 0.0
             || s.masks.iter().any(|m| m.adjust.highlights != 0.0 || m.adjust.shadows != 0.0)))
     .then(|| {
         let k = (TONE_STATS_PROXY_EDGE as f64 / full_w.max(full_h).max(1) as f64).min(1.0);

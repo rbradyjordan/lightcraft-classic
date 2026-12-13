@@ -924,11 +924,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (hh != 0.0 || ss != 0.0) {
         if (pf(F_HS_ADAPTIVE) != 0.0) {
             // LightCraft Classic: fitted to Camera Raw, ranges following the frame (`HS_ADAPT` in pipeline/src/finish.rs)
-            let ks = select(vec4<f32>(2.153, 1.117, 1.369, -1.97), vec4<f32>(2.736, 1.174, 1.276, -2.51), ss >= 0.0);
-            let kh = select(vec4<f32>(1.435, 0.612, 0.372, 3.279), vec4<f32>(3.745, 0.85, 0.651, 3.907), hh < 0.0);
+            let ks = select(vec4<f32>(2.153, 1.117, 1.369, -1.97), vec4<f32>(2.562, 1.323, 1.837, -1.742), ss >= 0.0);
+            let kh = select(vec4<f32>(1.435, 0.612, 0.372, 3.279), vec4<f32>(2.868, 0.727, 0.366, 5.314), hh < 0.0);
+            // where Highlights − lets go towards white (absolute tone, width); + has no such edge
+            let eh = select(vec2<f32>(400.0, 1.0), vec2<f32>(5.727, 0.761), hh < 0.0);
             let xs = clamp((base - (pf(F_TONE_MEAN) + ks.w)) / ks.y, -30.0, 30.0);
             let xh = clamp(-(base - (pf(F_TONE_MEDIAN) + kh.w)) / kh.y, -30.0, 30.0);
-            delta += ss * ks.x * pow(1.0 / (1.0 + exp(xs)), ks.z) + hh * kh.x * pow(1.0 / (1.0 + exp(xh)), kh.z);
+            let xe = clamp((base - eh.x) / eh.y, -30.0, 30.0);
+            delta += ss * ks.x * pow(1.0 / (1.0 + exp(xs)), ks.z) + hh * kh.x * pow(1.0 / (1.0 + exp(xh)), kh.z) / (1.0 + exp(xe));
         } else {
             let ws = 1.0 - sstep(-4.8, 0.3, base);
             let wh = sstep(-1.0, 2.8, base);

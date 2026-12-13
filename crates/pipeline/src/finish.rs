@@ -316,6 +316,8 @@ pub struct FinishParams {
     /// LightCraft Classic: the frame's `[log2 mean luminance, median log2 luminance]` after Exposure, which the
     /// Highlights / Shadows ranges follow ([`crate::local::frame_tone_stats`]).
     pub tone_stats: [f32; 2],
+    /// The frame's measured brightness before Exposure, when it was measured (Whites follows it).
+    pub tone_measured: Option<[f32; 2]>,
     /// LightCraft Classic: Highlights / Shadows as Camera Raw's ([`HS_ADAPT`]), from process V13; older processes
     /// keep the response their photos were edited with.
     pub hs_adaptive: bool,
@@ -387,7 +389,8 @@ impl FinishParams {
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             sample_at_curve_stage: false,
-            curve_stage: curve_stage_for(s, proraw.is_some()),
+            curve_stage: curve_stage_for(s, proraw.is_some(), tone_stats),
+            tone_measured: tone_stats,
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects { vignette(s) } else { None },
             to_out: space.from_working(),
@@ -529,13 +532,13 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
 /// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
 /// on ProRAW (`proraw`) the stage keeps only the curves. The render and the curve editor's input sample
 /// ([`crate::curve_input`]) both build it here, so Whites applies once in each.
-pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate::curve_stage::CurveStage> {
+pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool, stats: Option<[f32; 2]>) -> Option<crate::curve_stage::CurveStage> {
     if proraw && s.light.whites != 0.0 {
         let mut no_whites = s.clone();
         no_whites.light.whites = 0.0;
         crate::curve_stage::CurveStage::new(&no_whites)
     } else {
-        crate::curve_stage::CurveStage::new(s)
+        crate::curve_stage::CurveStage::for_frame(s, stats)
     }
 }
 
@@ -942,13 +945,35 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
 }
 
 /// LightCraft Classic: the Highlights / Shadows response, fitted to Camera Raw renders of 31 Canon raws (±100 and
-/// smaller amounts of each). Camera Raw's ranges follow the photo: Shadows reach up to a pivot a fixed distance below
+/// smaller amounts of each); Shadows + and Highlights − refitted on twelve more with Exposure in the stack. Camera Raw's ranges follow the photo: Shadows reach up to a pivot a fixed distance below
 /// the frame's mean luminance, Highlights down to one above its median, so a night frame's highlights and a bright
 /// frame's shadows are both wide. Each weight is `gain · logistic((base − pivot) / width) ^ power` in stops per 100;
-/// rows: Shadows +, Shadows −, Highlights −, Highlights +; columns: gain, width, power, pivot offset.
+/// rows: Shadows +, Shadows −, Highlights −, Highlights +; columns: gain, width, power, pivot offset, then the
+/// absolute tone where the slider lets go (towards black for Shadows, white for Highlights) and that edge's width.
 /// `finish.wgsl` has the same numbers.
-const HS_ADAPT: [[f32; 4]; 4] =
-    [[2.736, 1.174, 1.276, -2.51], [2.153, 1.117, 1.369, -1.97], [3.745, 0.85, 0.651, 3.907], [1.435, 0.612, 0.372, 3.279]];
+const HS_ADAPT: [[f32; 6]; 4] = [
+    [2.562, 1.323, 1.837, -1.742, -400.0, 1.0],
+    [2.153, 1.117, 1.369, -1.97, -400.0, 1.0],
+    [2.868, 0.727, 0.366, 5.314, 5.727, 0.761],
+    [1.435, 0.612, 0.372, 3.279, 400.0, 1.0],
+];
+
+/// [`HS_ADAPT`], or the 24 numbers of `LIGHTCRAFT_HS_FIT` (a fitting aid: CPU renders only).
+fn hs_adapt() -> &'static [[f32; 6]; 4] {
+    static FIT: std::sync::OnceLock<[[f32; 6]; 4]> = std::sync::OnceLock::new();
+    FIT.get_or_init(|| {
+        let mut k = HS_ADAPT;
+        if let Ok(v) = std::env::var("LIGHTCRAFT_HS_FIT") {
+            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if n.len() == 24 {
+                for (i, x) in n.into_iter().enumerate() {
+                    k[i / 6][i % 6] = x;
+                }
+            }
+        }
+        k
+    })
+}
 
 /// `[log2 mean luminance, median log2 luminance]` of a typical photo: what the Highlights / Shadows ranges follow
 /// when the frame's own were not measured.
@@ -961,10 +986,13 @@ pub fn hs_adaptive(s: &DevelopSettings) -> bool {
 
 /// Weight of one [`HS_ADAPT`] row at `base` for a frame statistic `stat`; `rising` for Highlights.
 #[inline]
-fn hs_weight(k: &[f32; 4], stat: f32, base: f32, rising: bool) -> f32 {
+fn hs_weight(k: &[f32; 6], stat: f32, base: f32, rising: bool) -> f32 {
     let x = (base - (stat + k[3])) / k[1];
     let x = if rising { -x } else { x };
-    k[0] * (1.0 / (1.0 + x.clamp(-30.0, 30.0).exp())).powf(k[2])
+    // the end the slider leaves alone: Shadows ease off towards black, Highlights towards white (absolute tones)
+    let end = (base - k[4]) / k[5];
+    let end = if rising { end } else { -end };
+    k[0] * (1.0 / (1.0 + x.clamp(-30.0, 30.0).exp())).powf(k[2]) / (1.0 + end.clamp(-30.0, 30.0).exp())
 }
 
 fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
@@ -973,8 +1001,8 @@ fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
         if fp.hs_adaptive {
-            let shadow_weight = hs_weight(&HS_ADAPT[if shadows >= 0.0 { 0 } else { 1 }], fp.tone_stats[0], base, false);
-            let highlight_weight = hs_weight(&HS_ADAPT[if highlights < 0.0 { 2 } else { 3 }], fp.tone_stats[1], base, true);
+            let shadow_weight = hs_weight(&hs_adapt()[if shadows >= 0.0 { 0 } else { 1 }], fp.tone_stats[0], base, false);
+            let highlight_weight = hs_weight(&hs_adapt()[if highlights < 0.0 { 2 } else { 3 }], fp.tone_stats[1], base, true);
             delta += shadows * shadow_weight + highlights * highlight_weight;
         } else {
             let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
@@ -1304,7 +1332,9 @@ mod tests {
         let (hi, r_edge, g_edge, b_edge, neutral) = (px(0, 4), px(1, 4), px(2, 4), px(3, 4), px(5, 4));
         assert!(hi[0] > neutral[0] && hi[1] > neutral[1] && hi[2] > neutral[2]);
         assert!(r_edge[0] > r_edge[1] && r_edge[0] > r_edge[2]);
-        assert!(g_edge[1] > g_edge[0] && g_edge[1] > g_edge[2]);
+        // (Highlights −30 leaves a green this far over white nearly white since the Dec 12 2026 refit, and the red
+        // curve of this edit lifts red there: green still stays above blue)
+        assert!(g_edge[1] > g_edge[2], "{g_edge:?}");
         assert!(b_edge[2] > b_edge[0] && b_edge[2] > b_edge[1]);
     }
 
@@ -1418,11 +1448,11 @@ mod tests_classic_adaptive {
             let k = &HS_ADAPT[row];
             assert!(hs_weight(k, -5.0, -1.0, true) > 2.0 * hs_weight(k, -0.5, -1.0, true), "row {row}: a highlight of a dark frame only");
         }
-        // monotone in the tone, within the gain, and finite at the extremes
+        // monotone in the tone up to where Highlights − lets go of white, within the gain, and finite at the extremes
         for (row, k) in HS_ADAPT.iter().enumerate() {
             let rising = row >= 2;
             let mut last = hs_weight(k, -1.0, -40.0, rising);
-            for step in -159..=160 {
+            for step in -159..=if row == 2 { 12 } else { 160 } {
                 let w = hs_weight(k, -1.0, step as f32 * 0.25, rising);
                 assert!(w.is_finite() && (0.0..=k[0] + 1e-4).contains(&w), "row {row} at {step}: {w}");
                 assert!(if rising { w >= last - 1e-6 } else { w <= last + 1e-6 }, "row {row} at {step}: {last} -> {w}");
