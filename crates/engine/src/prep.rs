@@ -356,7 +356,8 @@ pub fn background_lanes() -> usize {
 /// [`Scope::Marked`]: which of them are marked counts too (marking a photo changes the set).
 fn signature(ids: &[PhotoId], s: &Session, scope: Scope) -> u64 {
     let mut h = lightcraft_preview::Hasher128::new();
-    h.u64(ids.len() as u64).u64(s.catalog.len() as u64);
+    // (LightCraft Classic: the photos of the view alone; an import elsewhere in the library is not another view)
+    h.u64(ids.len() as u64);
     // every id: a sort that moves photos in the middle is another view
     for id in ids {
         h.u64(id.0);

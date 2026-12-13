@@ -194,7 +194,9 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
     let engaged =
         ui.data(|data| data.get_temp::<Engaged>(id.with("engaged"))).is_some_and(|engaged| engaged.held || ui.rect_contains_pointer(engaged.rect));
     let (_, record) = craft::ui::runtime::inspect::record(ui, row.record.unwrap_or_else(|| id.with("record")), |ui| {
-        if engaged {
+        // LightCraft Classic paints its own face from where the row's parts are: a replayed row reports them where
+        // they were when it was last built, so the face would lag the row while its panel scrolls. Built every pass.
+        if engaged || crate::classic::compact_sliders(ui.ctx()) {
             let mut props = props;
             show_row(&mut props, ui);
         } else {

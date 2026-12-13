@@ -492,6 +492,17 @@ fn online_only(jobs: &[RenderJob]) -> bool {
     })
 }
 
+/// The photo's original isn't where the library has it (moved, deleted, or on a drive that isn't connected): the
+/// background preparation leaves it alone, as it does an online-only one. Counted as failed, each of them kept the
+/// view from ever being remembered as prepared, so a library with one missing photo was gone over at every launch.
+/// It is rendered (and its failure shown) when it is on screen, or by a build asked for.
+fn original_missing(jobs: &[RenderJob]) -> bool {
+    jobs.first().is_some_and(|j| match &j.origin {
+        lightcraft_catalog::Source::File { path } => !std::path::Path::new(path).exists(),
+        _ => false,
+    })
+}
+
 /// Build every photo of `jobs` on `lanes` threads. `force`: render even the photos whose previews
 /// are there. `task`: the build's own row (`None`: another job's row shows it, e.g. the import's
 /// Getting photos ready).
@@ -517,7 +528,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if (!force && already_built(&photo_jobs)) || (state.background && online_only(&photo_jobs)) {
+            if (!force && already_built(&photo_jobs)) || (state.background && (online_only(&photo_jobs) || original_missing(&photo_jobs))) {
                 state.skipped.fetch_add(1, Ordering::Relaxed);
             } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, &state.cancel) {
                 // another build was rendering this photo: what it made counts, if it made it (not

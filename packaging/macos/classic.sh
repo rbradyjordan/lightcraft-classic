@@ -32,5 +32,19 @@ STAGE="$WORK/stage"; mkdir -p "$STAGE"; ditto "$APP" "$STAGE/$NAME.app"; ln -s /
 # the window Finder opens: the gradient background with its glass card, the two icons centred on it (dmg/classic-dmg.py)
 mkdir -p "$STAGE/.background"; cp "$HERE/dmg/classic-background.tiff" "$STAGE/.background/background.tiff"
 cp "$HERE/dmg/classic-layout.DS_Store" "$STAGE/.DS_Store"
-rm -f "$DMG"; hdiutil create -srcfolder "$STAGE" -volname "$NAME" -fs HFS+ -format UDZO "$DMG" >/dev/null
+# Finder's view is written into the mounted image, so its background is found wherever the image mounts
+# (dmg/classic-layout.py). Without Python's ds_store and mac_alias the ready-made layout above stays: icons placed,
+# but newer Finders then open the window plain.
+PY="$WORK/dmg-venv/bin/python"
+if ! "$PY" -c 'import ds_store, mac_alias' 2>/dev/null; then
+  python3 -m venv "$WORK/dmg-venv" >/dev/null 2>&1 && "$PY" -m pip -q install ds_store==1.3.3 mac_alias==2.2.3 >/dev/null 2>&1 || true
+fi
+RW="$WORK/rw.dmg"; rm -f "$DMG" "$RW"
+hdiutil create -srcfolder "$STAGE" -volname "$NAME" -fs HFS+ -format UDRW "$RW" >/dev/null 2>&1
+MOUNT="$(hdiutil attach "$RW" -readwrite -nobrowse -noautoopen 2>/dev/null | grep -o '/Volumes/.*' | tail -1 || true)"
+if [ -n "$MOUNT" ]; then
+  "$PY" "$HERE/dmg/classic-layout.py" "$MOUNT" || echo "warning: the disk image keeps its ready-made layout (its window may open without the background)" >&2
+  hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach -force "$MOUNT" >/dev/null 2>&1
+fi
+hdiutil convert "$RW" -format UDZO -o "$DMG" >/dev/null 2>&1; rm -f "$RW"
 echo "$DMG"

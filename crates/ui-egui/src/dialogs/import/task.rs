@@ -484,6 +484,13 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         quiet_finish(app, ctx, &task);
         return;
     }
+    // LightCraft Classic: as Lightroom does, show the import on its own (Previous Import) in the grid
+    if crate::classic::layout::on(app) && task.first.is_some() && !task.moved_on && task.imported > 0 {
+        let _ = app.run("library.source", json!({"kind": "recentlyAdded"}));
+        if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+            let _ = app.run("view.gridToggle", json!({}));
+        }
+    }
     if let Some(f) = task.first.filter(|_| !task.moved_on) {
         // a view the new photos aren't in (an album, Picks, a Local folder) would leave the active
         // photo off screen: show All Photos, as Lightroom shows the import's own collection (#1446)

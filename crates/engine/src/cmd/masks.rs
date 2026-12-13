@@ -45,6 +45,8 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         "background" => MaskShape::Background,
         // LightCraft Classic: Select People (macOS Vision)
         "people" => MaskShape::Prompt { text: "people".into(), seg: seg_param(p), detail: vec![], edge: 0.0 },
+        // … Select Text: the writing in the photo (signs, labels, lettering)
+        "text" => MaskShape::Prompt { text: "text".into(), seg: seg_param(p), detail: vec![], edge: 0.0 },
         // … and the People parts: {kind: "part", part: "teeth" | "face skin" | "eye sclera" | "iris and pupil" | "eyes" | "lips" | "eyebrows" | "hair"}
         "part" => {
             let part = str_param(p, "part").unwrap_or_default().trim().to_ascii_lowercase();
@@ -52,6 +54,19 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
                 return Err(bad(c, format!("unknown part `{part}`")));
             }
             MaskShape::Prompt { text: part, seg: seg_param(p), detail: vec![], edge: 0.0 }
+        }
+        // … and one person of the photo, all of them or a part: {kind: "person", person: 1.., part?: "face skin" | …}
+        "person" => {
+            let n = p.get("person").and_then(Value::as_u64).unwrap_or(0);
+            let part = str_param(p, "part").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+            let text = match &part {
+                Some(part) => format!("person {n} {part}"),
+                None => format!("person {n}"),
+            };
+            if !matches!(crate::classic_vision::VisionKind::parse(&text), Some(crate::classic_vision::VisionKind::Person(..))) {
+                return Err(bad(c, format!("unknown person or part `{text}`")));
+            }
+            MaskShape::Prompt { text, seg: seg_param(p), detail: vec![], edge: 0.0 }
         }
         "luminanceRange" => MaskShape::LuminanceRange {
             lo: f64_or(p, "lo", 0.6),
@@ -315,7 +330,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     masks.push(Mask {
                         id: next,
                         name: name.unwrap_or_else(|| format!("Mask {next}")),
-                        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+                        components: vec![MaskComponent { name: str_param(p, "partName").map(str::to_string), op: MaskOp::Add, invert: false, shape }],
                         adjust,
                         ..Default::default()
                     });
@@ -352,7 +367,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut comp = 0;
                 let out = masks_edit(s, "mask.addComponent", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.addComponent")?;
-                    masks[i].components.push(MaskComponent { name: None, op, invert: bool_or(p, "invert", false), shape });
+                    masks[i].components.push(MaskComponent { name: str_param(p, "partName").map(str::to_string), op, invert: bool_or(p, "invert", false), shape });
                     comp = masks[i].components.len() - 1;
                     Ok(())
                 })?;

@@ -32,6 +32,26 @@ pub struct Browse {
     pub subfolders: bool,
 }
 
+/// LightCraft Classic: Recently Added is Lightroom's Previous Import, the photos of the last import alone (those
+/// imported without a pause of more than [`IMPORT_PAUSE`] seconds before the latest one).
+pub static LAST_IMPORT_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const IMPORT_PAUSE: i64 = 300;
+
+/// When the last import began: the earliest import time reached from the latest one without a pause.
+fn last_import_start(cat: &Catalog) -> Option<String> {
+    let mut at: Vec<(i64, &str)> =
+        cat.photos().filter(|p| p.in_library()).filter_map(|p| Some((lightcraft_catalog::stacks::iso_seconds(&p.imported)?, p.imported.as_str()))).collect();
+    at.sort_unstable_by(|a, b| b.cmp(a));
+    let mut from = *at.first()?;
+    for t in &at[1..] {
+        if from.0 - t.0 > IMPORT_PAUSE {
+            break;
+        }
+        from = *t;
+    }
+    Some(from.1.to_string())
+}
+
 /// How far back Recently Added reaches from the latest import.
 pub const RECENT_DAYS: i64 = 30;
 
@@ -41,6 +61,9 @@ impl LibrarySource {
         match self {
             LibrarySource::All => {}
             // everything imported in the 30 days up to the latest import (by import, newest first)
+            LibrarySource::RecentlyAdded if LAST_IMPORT_ONLY.load(std::sync::atomic::Ordering::Relaxed) => {
+                f.imported_from = last_import_start(cat);
+            }
             LibrarySource::RecentlyAdded => {
                 let latest = cat.photos().filter(|p| p.in_library()).map(|p| p.imported.clone()).max().unwrap_or_default();
                 let from = lightcraft_catalog::stacks::iso_seconds(&latest)

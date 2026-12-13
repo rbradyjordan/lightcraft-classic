@@ -15,6 +15,8 @@ use crate::widgets::{divider, icon_button, one_line, register, text_button};
 #[path = "mask_controls.rs"]
 pub(in crate::panels) mod controls;
 use controls::{Fill, Hit, measuring};
+#[path = "mask_people.rs"]
+mod people;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 
@@ -437,11 +439,13 @@ fn new_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, label: &st
             app.ui.tool = kind.to_string();
             let _ = app.run("mask.add", json!({"kind": kind}));
         }
+        // LightCraft Classic: Lightroom's People picker (each person's picture, then the parts to mask)
+        "people" if crate::classic::compact_sliders(ctx) && lightcraft_engine::classic_vision::available() => people::open(app, ctx, None),
         k => {
             let params = match k.strip_prefix("part:") {
                 Some(part) => json!({"kind": "part", "part": part, "name": label}),
                 None if k.starts_with("land:") => json!({"kind": "landscape", "class": &k[5..], "name": label}),
-                None if matches!(k, "people" | "subject" | "background" | "sky") => json!({"kind": k, "name": label}),
+                None if matches!(k, "people" | "subject" | "background" | "sky" | "text") => json!({"kind": k, "name": label}),
                 None => json!({"kind": k}),
             };
             if let Err(e) = app.run("mask.add", params) {
@@ -457,6 +461,7 @@ fn classic_kinds() -> Vec<(&'static str, &'static str, &'static str)> {
     let vision = lightcraft_engine::classic_vision::available();
     if vision {
         v.push(("people", "Select People", ""));
+        v.push(("text", "Select Text", ""));
     }
     v.push(("---", "", ""));
     if lightcraft_engine::segment::Segmenter::AVAILABLE {
@@ -530,6 +535,9 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
     let g = Color32::from_gray;
     let kinds = classic_kinds();
     let ctx = ui.ctx().clone();
+    if people::show(app, ui, t) {
+        return;
+    }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 6 }).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         if d.masks.is_empty() {
@@ -2445,6 +2453,49 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         }
         enabled && shown.ran
     };
+    // LightCraft Classic: Add, Subtract and Intersect offer everything Create New Mask does, in Lightroom's order:
+    // the people of the photo one by one and their parts, the landscape's parts, the ranges, the drawn tools
+    if crate::classic::compact_sliders(ui.ctx()) {
+        for (kind, label, _) in classic_kinds() {
+            if kind == "---" {
+                craft::ui::display::Divider::horizontal().show(ui);
+                continue;
+            }
+            // painting only adds or erases
+            if kind == "brush" && op == "intersect" {
+                continue;
+            }
+            if !item(ui, kind, menu_label(label)) {
+                continue;
+            }
+            let ctx = ui.ctx().clone();
+            let run = |app: &mut LightcraftApp, params: serde_json::Value| {
+                if let Err(e) = app.run("mask.addComponent", params) {
+                    app.toast(&ctx, e.to_string());
+                }
+            };
+            match kind {
+                "object" => start_object(app, &ctx, op),
+                "prompt" => start_describe(app, op),
+                "brush" => {
+                    let _ = app.run("tool.brush", json!({"op": op}));
+                }
+                "people" if lightcraft_engine::classic_vision::available() => people::open(app, &ctx, Some(op)),
+                "colorRange" => {
+                    // an empty colour range; clicking the photo samples it
+                    run(app, json!({"op": op, "kind": "colorRange"}));
+                    app.ui.tool = "colorRange".into();
+                    app.toast(&ctx, crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"));
+                }
+                k => match k.strip_prefix("part:") {
+                    Some(part) => run(app, json!({"op": op, "kind": "part", "part": part, "partName": label})),
+                    None if k.starts_with("land:") => run(app, json!({"op": op, "kind": "landscape", "class": &k[5..], "partName": label})),
+                    None => run(app, json!({"op": op, "kind": k})),
+                },
+            }
+        }
+        return;
+    }
     if lightcraft_engine::segment::Segmenter::AVAILABLE && item(ui, "object", crate::i18n::tr("Object")) {
         start_object(app, ui.ctx(), op);
     }
@@ -2468,6 +2519,9 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         if item(ui, kind, menu_label(label)) {
             if kind == "brush" {
                 let _ = app.run("tool.brush", json!({"op": op}));
+            } else if kind == "people" && crate::classic::compact_sliders(ui.ctx()) && lightcraft_engine::classic_vision::available() {
+                let ctx = ui.ctx().clone();
+                people::open(app, &ctx, Some(op));
             } else {
                 let _ = app.run("mask.addComponent", json!({"op": op, "kind": kind}));
             }

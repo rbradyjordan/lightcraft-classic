@@ -472,6 +472,13 @@ fn constants() -> String {
         "const CRYSTAL_T0: u32 = {}u;\nconst CRYSTAL_T1: u32 = {}u;\nconst CRYSTAL_TPL: f32 = {:?};\n",
         TORI[0], TORI[1], TILE_PER_LONG as f32
     );
+    let knots = lightcraft_pipeline::crystal::TONE_KNOTS;
+    s += &format!(
+        "const CRYSTAL_TONE_N: u32 = {}u;\nconst CRYSTAL_TONE = array<vec2<f32>, {}>({});\n",
+        knots.len(),
+        knots.len(),
+        knots.iter().map(|k| format!("vec2<f32>({:?}, {:?})", k[0], k[1])).collect::<Vec<_>>().join(", ")
+    );
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");

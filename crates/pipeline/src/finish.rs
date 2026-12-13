@@ -373,7 +373,15 @@ impl FinishParams {
             && frame.oh.is_finite()
             && frame.ow.max(frame.oh) > 0.0
             && out_to_norm.0.iter().all(|v| v.is_finite());
-        let grain = if effects && finite_frame { GrainModel::new(s, px_per_long, draft) } else { None };
+        let grain = if effects && finite_frame {
+            // (LightCraft Classic: crystal grain is sized in the photo's own pixels, as Lightroom's is)
+            match GrainModel::new(s, px_per_long, draft) {
+                Some(GrainModel::Crystal(g)) => g.per_pixel(&s.grain, frame.ow.max(frame.oh), px_per_long).map(GrainModel::Crystal),
+                other => other,
+            }
+        } else {
+            None
+        };
         let calibration = s.section_enabled("calibration");
         let peak = s.hdr.peak();
         let l = &s.light;

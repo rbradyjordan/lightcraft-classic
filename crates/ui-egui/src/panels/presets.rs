@@ -321,11 +321,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     }
                     // the release that ends carrying a keyword or photos is their drop, not a pick of the preset under it
                     let carrying = app.ui.dragging_keyword.is_some() || app.ui.dragging_photos.is_some() || crate::widgets::carrying(ui.ctx());
+                    let masks_before = masks_now(app);
                     if !measuring
                         && !carrying
                         && craft::ui::contract::clicked(&resp)
                         && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok()
                     {
+                        open_masks_after(app, masks_before);
                         AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
                         ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
                         ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(egui::Id::unique("last-preset-hover")));
@@ -903,5 +905,26 @@ mod tests {
         let other = session.visible().iter().copied().find(|id| Some(*id) != active).unwrap();
         session.execute("library.select", &json!({"ids": [other.0]})).unwrap();
         assert!(!state.is_current(&session), "the preset belongs to the earlier selection");
+    }
+}
+
+/// The active photo's masks (what [`open_masks_after`] compares).
+pub(crate) fn masks_now(app: &LightcraftApp) -> Vec<lightcraft_develop::Mask> {
+    app.session.active().and_then(|id| app.session.develop_of(id)).map(|d| d.masks.clone()).unwrap_or_default()
+}
+
+/// LightCraft Classic: a preset that brought its own masks (an Adaptive one: Portrait, Sky, Subject) opens the Masks
+/// panel, as Lightroom shows them, so the masks are there to look over and the overlay keys work at once.
+pub(crate) fn open_masks_after(app: &mut LightcraftApp, before: Vec<lightcraft_develop::Mask>) {
+    if !crate::classic::layout::on(app) || app.ui.right == crate::state::RightPanel::Masking {
+        return;
+    }
+    let now = masks_now(app);
+    if !now.is_empty() && now != before {
+        let _ = app.run("panel.masking", json!({}));
+        // the first mask the preset brought is the selected one, so O shows it at once
+        if let Some(m) = now.iter().find(|m| !before.iter().any(|b| b.id == m.id)).or(now.first()) {
+            let _ = app.run("mask.select", json!({"id": m.id}));
+        }
     }
 }

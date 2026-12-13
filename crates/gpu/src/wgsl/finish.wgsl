@@ -678,14 +678,35 @@ fn cg_srgb_to_linear(v: f32) -> f32 {
     return select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
 }
 
+// (`craft_develop::crystal::tone_weight`)
+fn cg_tone(lum: f32) -> f32 {
+    var prev = CRYSTAL_TONE[0];
+    for (var i = 1u; i < CRYSTAL_TONE_N; i++) {
+        let k = CRYSTAL_TONE[i];
+        if (lum <= k.x) {
+            return prev.y + (k.y - prev.y) * (lum - prev.x) / (k.x - prev.x);
+        }
+        prev = k;
+    }
+    return prev.y;
+}
+
 fn crystal_grain(e: vec3<f32>, gx: f32, gy: f32) -> vec3<f32> {
     let w = pf(F_GRAIN_FOOT);
     let x0 = gx * CRYSTAL_TPL - 0.5 * w;
     let y0 = gy * CRYSTAL_TPL - 0.5 * w;
-    let g = (cg_box(pu(F_GRAIN_SAT), CRYSTAL_T0, x0, y0, w) + cg_box(pu(F_GRAIN_SAT + 1u), CRYSTAL_T1, x0, y0, w)) / (w * w);
+    var g = (cg_box(pu(F_GRAIN_SAT), CRYSTAL_T0, x0, y0, w) + cg_box(pu(F_GRAIN_SAT + 1u), CRYSTAL_T1, x0, y0, w)) / (w * w);
+    let fine = pf(F_GRAIN_FINE);
+    if (fine > 0.0) {
+        // (the coarse part, measured over a wider square on the same centre, taken out)
+        let ww = w + pf(F_GRAIN_FINE + 1u);
+        let xw = gx * CRYSTAL_TPL - 0.5 * ww;
+        let yw = gy * CRYSTAL_TPL - 0.5 * ww;
+        g -= fine * (cg_box(pu(F_GRAIN_SAT), CRYSTAL_T0, xw, yw, ww) + cg_box(pu(F_GRAIN_SAT + 1u), CRYSTAL_T1, xw, yw, ww)) / (ww * ww);
+    }
     let lum = clamp(0.2126 * e.x + 0.7152 * e.y + 0.0722 * e.z, 0.0, 1.0);
-    let k = pf(F_GRAIN_K) * g * (1.0 - cg_srgb_to_linear(lum));
-    return e + k * vec3<f32>(cg_lift(e.x), cg_lift(e.y), cg_lift(e.z));
+    let k = pf(F_GRAIN_K) * g * cg_tone(lum);
+    return e + vec3<f32>(k, k, k);
 }
 
 fn grain_noise(x: f32, y: f32, seed: u32) -> f32 {

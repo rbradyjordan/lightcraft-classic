@@ -2,7 +2,7 @@
 // Background, the People parts (face skin, teeth, eyes, lips, eyebrows, hair) and the adaptive presets.
 //
 // usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>
-//   mode: subject | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | depth
+//   mode: subject | persons | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | depth
 // depth: the photo's depth map (255 = nearest) from the Core ML model at $LCC_DEPTH_MODEL (Depth Anything V2's
 // .mlpackage; compiled once into a .mlmodelc beside it). It runs on this Mac: nothing is sent anywhere.
 // Reads width*height*3 bytes of sRGB, writes side*side bytes of coverage (255 = selected) over the
@@ -49,6 +49,63 @@ func personMask() throws -> CIImage? {
     r.outputPixelFormat = kCVPixelFormatType_OneComponent8
     try handler.perform([r])
     return r.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer) }
+}
+
+/// The people of the photo one at a time (Vision's person instances: at most four), from left to right.
+func personInstances() throws -> [CIImage] {
+    let r = VNGeneratePersonInstanceMaskRequest()
+    try handler.perform([r])
+    guard let o = r.results?.first else { return [] }
+    var found: [(Double, CIImage)] = []
+    for i in o.allInstances {
+        let m = CIImage(cvPixelBuffer: try o.generateScaledMaskForImage(forInstances: IndexSet(integer: i), from: handler))
+        let small = bytes(m, 64, 64)
+        var (sum, sx) = (0.0, 0.0)
+        for k in 0..<small.count where small[k] >= 128 { sum += 1; sx += Double(k % 64) }
+        // (a speck is not a person)
+        if sum >= 6 { found.append((sx / sum, m)) }
+    }
+    return found.sorted { $0.0 < $1.0 }.map(\.1)
+}
+
+/// Where each person's face is, for their picture in the People panel: x, y, width, height in 0..255 of the frame,
+/// top-left origin. A person whose face Vision doesn't find gets the top of their own outline.
+func faceBoxes(_ people: [CIImage]) throws -> [[UInt8]] {
+    let req = VNDetectFaceRectanglesRequest()
+    try handler.perform([req])
+    var faces = (req.results ?? []).map(\.boundingBox)
+    var out: [[UInt8]] = []
+    for m in people {
+        let small = bytes(m, 64, 64)
+        var best: (Int, Int)? = nil
+        for (k, f) in faces.enumerated() {
+            let (cx, cy) = (Int((f.midX * 64).rounded(.down)), Int(((1 - f.midY) * 64).rounded(.down)))
+            guard cx >= 0, cx < 64, cy >= 0, cy < 64 else { continue }
+            let v = Int(small[cy * 64 + cx])
+            if v >= 96, v > (best?.1 ?? 0) { best = (k, v) }
+        }
+        var box: CGRect
+        if let (k, _) = best {
+            let f = faces.remove(at: k)
+            // a little room round the face, square
+            let s = max(f.width * CGFloat(w), f.height * CGFloat(h)) * 1.5
+            box = CGRect(x: f.midX - s / CGFloat(w) / 2, y: (1 - f.midY) - s / CGFloat(h) / 2, width: s / CGFloat(w), height: s / CGFloat(h))
+        } else {
+            var (x0, x1, y0, y1) = (64, -1, 64, -1)
+            for k in 0..<small.count where small[k] >= 128 {
+                x0 = min(x0, k % 64); x1 = max(x1, k % 64); y0 = min(y0, k / 64); y1 = max(y1, k / 64)
+            }
+            guard x1 >= x0 else { out.append([0, 0, 0, 0]); continue }
+            let bw = CGFloat(x1 - x0 + 1) / 64 * CGFloat(w), bh = CGFloat(y1 - y0 + 1) / 64 * CGFloat(h)
+            let s = min(bw, bh * 0.45)
+            let cx = (CGFloat(x0) + CGFloat(x1 - x0 + 1) / 2) / 64
+            box = CGRect(x: cx - s / CGFloat(w) / 2, y: CGFloat(y0) / 64, width: s / CGFloat(w), height: s / CGFloat(h))
+        }
+        let q = { (v: CGFloat) -> UInt8 in UInt8(max(0, min(255, (v * 255).rounded()))) }
+        box = box.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        out.append([q(box.minX), q(box.minY), q(box.width), q(box.height)])
+    }
+    return out
 }
 
 /// A grey canvas the size of the photo; landmark coordinates (origin bottom-left) draw upright.
@@ -117,6 +174,66 @@ func faceOutline(_ jaw: [CGPoint], _ brows: [CGPoint]) -> [CGPoint] {
     return pts
 }
 
+/// The writing in the photo (signs, labels, lettering on clothes): the letters themselves, not the boxes around them.
+/// Vision finds each line of text; inside it the letters are the pixels on the other side of the line's own
+/// light/dark split from its surround.
+func textMask() throws -> [UInt8]? {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = false
+    try handler.perform([req])
+    let lines = req.results ?? []
+    guard !lines.isEmpty else { return nil }
+    var cov = [UInt8](repeating: 0, count: w * h)
+    let (fw, fh) = (CGFloat(w), CGFloat(h))
+    for o in lines {
+        let q = [o.topLeft, o.topRight, o.bottomRight, o.bottomLeft].map { CGPoint(x: $0.x * fw, y: $0.y * fh) }
+        let c = centre(q)
+        let tall = hypot(q[0].x - q[3].x, q[0].y - q[3].y)
+        let grow = { (k: CGFloat) -> [CGPoint] in
+            q.map { p in
+                let (dx, dy) = (p.x - c.x, p.y - c.y)
+                let d = max(1, hypot(dx, dy))
+                return CGPoint(x: p.x + dx / d * tall * k, y: p.y + dy / d * tall * k)
+            }
+        }
+        let one = Canvas()
+        one.fill(grow(0.45), 0.5)
+        one.fill(grow(0.12), 1)
+        let m = one.data
+        var (x0, x1, y0, y1) = (w, -1, h, -1)
+        for p in grow(0.45) {
+            x0 = min(x0, Int(p.x.rounded(.down))); x1 = max(x1, Int(p.x.rounded(.up)))
+            y0 = min(y0, h - 1 - Int(p.y.rounded(.up))); y1 = max(y1, h - 1 - Int(p.y.rounded(.down)))
+        }
+        (x0, y0, x1, y1) = (max(0, x0), max(0, y0), min(w - 1, x1), min(h - 1, y1))
+        guard x1 > x0, y1 > y0 else { continue }
+        // Otsu's split of the line's luminance
+        var hist = [Int](repeating: 0, count: 256)
+        var inner: [Int] = []
+        for y in y0...y1 { for x in x0...x1 where m[y * w + x] > 200 { let i = y * w + x; inner.append(i); hist[Int(lum(i))] += 1 } }
+        guard inner.count > 16 else { continue }
+        let total = Double(inner.count)
+        var sumAll = 0.0
+        for v in 0..<256 { sumAll += Double(v * hist[v]) }
+        var (wb, sumB, best, cut) = (0.0, 0.0, -1.0, 128)
+        for v in 0..<256 {
+            wb += Double(hist[v]); if wb == 0 { continue }
+            let wf = total - wb; if wf == 0 { break }
+            sumB += Double(v * hist[v])
+            let between = wb * wf * pow(sumB / wb - (sumAll - sumB) / wf, 2)
+            if between > best { best = between; cut = v }
+        }
+        // the surround's side of the split: what the ring around the line mostly is (else the commoner side)
+        var (ringDark, ringLight, dark) = (0, 0, 0)
+        for y in y0...y1 { for x in x0...x1 { let i = y * w + x; if m[i] > 60 && m[i] <= 200 { if Int(lum(i)) <= cut { ringDark += 1 } else { ringLight += 1 } } } }
+        for i in inner where Int(lum(i)) <= cut { dark += 1 }
+        let surroundDark = ringDark + ringLight > 32 ? ringDark >= ringLight : dark * 2 >= inner.count
+        for i in inner where (Int(lum(i)) <= cut) != surroundDark { cov[i] = 255 }
+    }
+    return cov.contains(255) ? cov : nil
+}
+
 func faceFeature() throws -> [UInt8]? {
     let req = VNDetectFaceLandmarksRequest()
     try handler.perform([req])
@@ -154,18 +271,46 @@ func faceFeature() throws -> [UInt8]? {
         case "lips": one.fill(ol); one.fill(il, 0)
         case "eyebrows": one.fill(lb); one.fill(rb); one.stroke(lb, eyeW * 0.08, 1); one.stroke(rb, eyeW * 0.08, 1)
         case "teeth":
-            guard il.count >= 3 else { continue }
-            one.fill(il)
-            // teeth are brighter and less saturated than the lips around them
+            guard il.count >= 3, ol.count >= 3 else { continue }
+            // Vision's inner-lip outline is a coarse box in the middle of the mouth: it finds the mouth, not the
+            // teeth. The teeth are grown from it by colour: inside the whole mouth (the outer lip line, a little
+            // wider), every pixel that is as little red as the teeth it starts on and not much darker, and that
+            // touches them. So the row runs out to the corners of a smile and stops at the lips and gums.
+            let red = { (i: Int) -> Double in
+                let (r, g, b) = (Double(rgb[i * 3]), Double(rgb[i * 3 + 1]), Double(rgb[i * 3 + 2]))
+                return (r - (g + b) / 2) / (r + g + b + 1)
+            }
             let lipsC = Canvas(); lipsC.fill(ol); lipsC.fill(il, 0)
             let ld = lipsC.data
-            var ll: [Double] = [], ls: [Double] = []
-            for i in 0..<(w * h) where ld[i] > 127 { ll.append(lum(i)); ls.append(sat(i)) }
-            let (ml, ms) = (median(ll), median(ls))
+            var ll: [Double] = [], ls: [Double] = [], lr: [Double] = []
+            for i in 0..<(w * h) where ld[i] > 127 { ll.append(lum(i)); ls.append(sat(i)); lr.append(red(i)) }
+            let (ml, ms, mr) = (median(ll), median(ls), median(lr))
+            one.fill(il)
             let d = one.data
-            for i in 0..<(w * h) where d[i] > 0 {
-                let ok = lum(i) > ml * 1.08 && sat(i) < max(ms * 0.8, 0.12)
-                cov[i] = max(cov[i], ok ? d[i] : 0)
+            // what the teeth look like here: the bright, pale pixels between the lips
+            var tl: [Double] = [], tr: [Double] = []
+            var seeds: [Int] = []
+            for i in 0..<(w * h) where d[i] > 127 && lum(i) > ml * 1.08 && sat(i) < max(ms * 0.8, 0.12) {
+                tl.append(lum(i)); tr.append(red(i)); seeds.append(i)
+            }
+            guard !seeds.isEmpty else { continue }
+            let (toothL, toothR) = (median(tl), median(tr))
+            let mouthW = width(ol)
+            let mouth = Canvas(); mouth.fill(ol); mouth.stroke(ol, mouthW * 0.06, 1)
+            let md = mouth.data
+            let maxRed = toothR + max((mr - toothR) * 0.45, 0.012)
+            let minLum = min(toothL * 0.55, ml * 1.02)
+            let tooth = { (i: Int) -> Bool in md[i] > 127 && red(i) < maxRed && lum(i) > minLum }
+            var seen = [Bool](repeating: false, count: w * h)
+            var stack = seeds.filter(tooth)
+            for i in stack { seen[i] = true }
+            while let i = stack.popLast() {
+                cov[i] = 255
+                let (x, y) = (i % w, i / w)
+                for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] where nx >= 0 && nx < w && ny >= 0 && ny < h {
+                    let n = ny * w + nx
+                    if !seen[n] && tooth(n) { seen[n] = true; stack.append(n) }
+                }
             }
             continue
         case "faceskin", "hair":
@@ -287,6 +432,13 @@ do {
     switch mode {
     case "depth":
         out = try depthMap()
+    case "persons":
+        // every person, one after the other: `side` x `side` bytes each, then four bytes each for their face
+        let people = try personInstances()
+        guard !people.isEmpty else { exit(2) }
+        out = []
+        for m in people { out += bytes(m, side, side) }
+        for b in try faceBoxes(people) { out += b }
     case "person":
         guard let m = try personMask() else { exit(2) }
         out = bytes(m, side, side)
@@ -308,7 +460,7 @@ do {
             out = bytes(m, side, side)
         }
     default:
-        guard let cov = try faceFeature() else { exit(2) }
+        guard let cov = try (mode == "text" ? textMask() : faceFeature()) else { exit(2) }
         guard let p = CGDataProvider(data: Data(cov) as CFData),
               let g = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: p, decode: nil, shouldInterpolate: true,
@@ -316,6 +468,17 @@ do {
         // a pixel of feather, so small parts keep smooth edges on the stored grid
         let soft = CIImage(cgImage: g).clampedToExtent().applyingGaussianBlur(sigma: Double(max(w, h)) / 700).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
         out = bytes(soft, side, side)
+    }
+    // LCC_PERSON=n: only person n of the photo (1 = the leftmost): themselves, or that part of them
+    if let n = ProcessInfo.processInfo.environment["LCC_PERSON"].flatMap({ Int($0) }), mode != "persons", mode != "depth", mode != "subject", mode != "text" {
+        let people = try personInstances()
+        guard n >= 1, n <= people.count else { exit(2) }
+        let own = bytes(people[n - 1], side, side)
+        if mode == "person" {
+            out = own
+        } else {
+            for i in 0..<out.count { out[i] = UInt8(Int(out[i]) * min(255, Int(own[i]) * 2) / 255) }
+        }
     }
 } catch { fail("lcc-vision: \(error.localizedDescription)", 70) }
 guard out.contains(where: { $0 >= 128 }) else { exit(2) }

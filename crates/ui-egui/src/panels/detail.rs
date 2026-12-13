@@ -1113,8 +1113,11 @@ thread_local! {
 /// Hovering a preset or profile: the photo with that look, shown instead of the loupe render once
 /// it is ready (nothing is committed). The key of its render and the label to show.
 fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) -> Option<(u64, String)> {
+    // An asked-for mask overlay wins over a look the pointer happens to rest on: right after an adaptive preset
+    // is picked the pointer is still on its row, and O / Cmd+Shift+O must show its masks at once.
+    let overlay_asked = app.ui.right == RightPanel::Masking && (app.ui.mask_overlay || app.ui.mask_overlay_all);
     match app.hover_preview.clone() {
-        Some(h) if !a.interacting => app.session.preview_job(a.id, sw.max(8), sh.max(8), a.with_crop, &h.settings).map(|job| {
+        Some(h) if !a.interacting && !overlay_asked => app.session.preview_job(a.id, sw.max(8), sh.max(8), a.with_crop, &h.settings).map(|job| {
             // (the same display fit as the After view, drawn texel for texel like it)
             let job = job.with_display_fit(a.fit_px[0], a.fit_px[1]);
             let key = job.key;

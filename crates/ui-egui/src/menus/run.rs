@@ -536,6 +536,25 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let Some(active) = app.session.active() else { return Some(Err("no active photo".into())) };
             app.run("library.select", json!({"ids": [active.0], "active": active.0}))
         }
+        // LightCraft Classic: G is the Library grid, from anywhere
+        "view.gridToggle" if crate::classic::layout::on(app) => {
+            app.ui.view = ViewMode::PhotoGrid;
+            if app.ui.right.is_edit_tool() {
+                app.ui.right = RightPanel::Info;
+            }
+            Ok(Value::Null)
+        }
+        "classic.toolbar" | "classic.sidePanels" | "classic.topPanel" => {
+            crate::classic::shell::fold(
+                match id {
+                    "classic.toolbar" => "toolbar",
+                    "classic.sidePanels" => "sides",
+                    _ => "top",
+                },
+                p.get("hide").and_then(Value::as_bool),
+            );
+            Ok(Value::Null)
+        }
         "view.gridToggle" => {
             app.ui.view = if app.ui.view == ViewMode::PhotoGrid { ViewMode::SquareGrid } else { ViewMode::PhotoGrid };
             Ok(Value::Null)
@@ -549,6 +568,11 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
 fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "view.detail" => {
+            // LightCraft Classic: E (and a double click in the grid) is the Library's loupe; D is Develop
+            if crate::classic::layout::on(app) && app.ui.right.is_edit_tool() && p.get("develop").and_then(Value::as_bool) != Some(true) {
+                app.ui.tool.clear();
+                app.ui.right = RightPanel::Info;
+            }
             app.ui.view = ViewMode::Detail;
             Ok(Value::Null)
         }
@@ -884,6 +908,15 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
         }
         "view.leftPanel" => {
             app.ui.left_panel = !app.ui.left_panel;
+            Ok(Value::Null)
+        }
+        // LightCraft Classic: F8 folds the right panel group away; the module stays
+        "view.rightPanel" if crate::classic::layout::on(app) => {
+            crate::classic::shell::fold("right", None);
+            Ok(Value::Null)
+        }
+        "view.allPanels" if crate::classic::layout::on(app) => {
+            crate::classic::shell::fold("all", p.get("hide").and_then(Value::as_bool));
             Ok(Value::Null)
         }
         "view.rightPanel" => {
@@ -1295,6 +1328,8 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(json!({"filterBar": app.ui.filter_bar}))
         }
+        // LightCraft Classic: D goes to Develop and stays there
+        "panel.edit" if crate::classic::layout::on(app) && app.ui.right == RightPanel::Edit && app.ui.view == ViewMode::Detail => Ok(Value::Null),
         "panel.edit" => {
             panel(app, ctx, RightPanel::Edit, "Edit");
             Ok(Value::Null)

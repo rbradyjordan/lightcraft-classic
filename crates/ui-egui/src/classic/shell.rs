@@ -96,8 +96,47 @@ fn set_hidden(ctx: &egui::Context, what: &str, on: bool) {
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(("classic-hidden", what)), on));
 }
 
+/// Panel keys asked for by a command (which has no egui context): what to fold, and whether to hide (`None` toggles).
+static FOLDS: std::sync::Mutex<Vec<(&'static str, Option<bool>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Lightroom's panel keys: `top` (F5), `right` (F8), `sides` (Tab), `all` (Shift+Tab), `toolbar` (T). Done at the
+/// next frame.
+pub fn fold(what: &'static str, hide: Option<bool>) {
+    if let Ok(mut q) = FOLDS.lock() {
+        q.push((what, hide));
+    }
+}
+
+fn apply_folds(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let asked: Vec<_> = FOLDS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+    for (what, hide) in asked {
+        let left_off = |app: &LightcraftApp| !app.ui.left_panel || hidden(ctx, "left");
+        match what {
+            "sides" => {
+                let hide = hide.unwrap_or(!(left_off(app) && hidden(ctx, "right")));
+                app.ui.left_panel = true;
+                set_hidden(ctx, "left", hide);
+                set_hidden(ctx, "right", hide);
+            }
+            "all" => {
+                let none = left_off(app) && hidden(ctx, "right") && hidden(ctx, "top") && !app.ui.filmstrip;
+                let hide = hide.unwrap_or(!none);
+                app.ui.left_panel = true;
+                for side in ["left", "right", "top"] {
+                    set_hidden(ctx, side, hide);
+                }
+                app.ui.filmstrip = !hide;
+            }
+            side => set_hidden(ctx, side, hide.unwrap_or(!hidden(ctx, side))),
+        }
+    }
+}
+
 /// The whole window below the system title bar.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    apply_folds(app, ui.ctx());
+    // (Previous Import is the last import alone, as Lightroom's is)
+    lightcraft_engine::LAST_IMPORT_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
     let t = Tokens::get(ui.ctx());
     let c = chrome(&t);
     super::set_compact_sliders(ui.ctx(), true);
@@ -296,7 +335,8 @@ fn edge(ui: &mut egui::Ui, side: &str, c: &Chrome) {
         "left" => egui::Panel::left(id).exact_size(EDGE).resizable(false),
         _ => egui::Panel::right(id).exact_size(EDGE).resizable(false),
     };
-    panel.frame(egui::Frame::NONE.fill(c.window)).show(ui, |ui| {
+    // (no line between the strip and what it folds away: Lightroom's black runs through)
+    panel.show_separator_line(false).frame(egui::Frame::NONE.fill(c.window)).show(ui, |ui| {
         let r = ui.max_rect();
         let resp = ui.interact(r, egui::Id::unique(("classic-edge", side)), Sense::click());
         crate::widgets::announce(&resp, crate::i18n::tr_format!("Show or hide the {side} panels", side = side));
@@ -329,6 +369,7 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
     };
     egui::Panel::top("top_bar")
         .exact_size(TOP_H)
+        .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(c.window).inner_margin(egui::Margin { left, right: 16, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Top bar"));
@@ -410,7 +451,7 @@ fn module_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: R
 /// itself). The loupe's own filmstrip stays off: the shell draws the filmstrip for every view.
 fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, module: Module) {
     crate::widgets::announce_region(ui, egui::accesskit::Role::Main, crate::i18n::tr("Photos"));
-    if !app.ui.fullscreen {
+    if !app.ui.fullscreen && !hidden(ui.ctx(), "toolbar") {
         if module == Module::Develop {
             develop_toolbar(app, ui, t, c);
         } else {
@@ -1080,9 +1121,24 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
     let mut run: Option<(&str, String)> = None;
     panel_box(ui, c, |ui| {
         let w = ui.available_width();
-        let (head, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
-        ui.painter().text(pos2(head.left() + 8.0, head.center().y), egui::Align2::LEFT_CENTER, "MACHINE LEARNING PRESETS", t.semibold(9.5), rgb(0x8E8E8E));
-        for s in &list {
+        // the heading folds the list away (kept between launches), as a preset group's triangle does
+        let folded = hidden(ui.ctx(), "ml-presets");
+        let (head, head_resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
+        register(ui, "button:ml.fold", head);
+        crate::widgets::announce_disclosure(&head_resp, true, !folded, "Machine Learning Presets");
+        let ink = if head_resp.hovered() { rgb(0xC8C8C8) } else { rgb(0x8E8E8E) };
+        let c0 = pos2(head.left() + 12.0, head.center().y);
+        let tri = if folded {
+            vec![pos2(c0.x - 2.5, c0.y - 4.0), pos2(c0.x - 2.5, c0.y + 4.0), pos2(c0.x + 3.5, c0.y)]
+        } else {
+            vec![pos2(c0.x - 4.0, c0.y - 2.5), pos2(c0.x + 4.0, c0.y - 2.5), pos2(c0.x, c0.y + 3.5)]
+        };
+        ui.painter().add(egui::Shape::convex_polygon(tri, ink, Stroke::NONE));
+        ui.painter().text(pos2(head.left() + 22.0, head.center().y), egui::Align2::LEFT_CENTER, "MACHINE LEARNING PRESETS", t.semibold(9.5), ink);
+        if head_resp.clicked() {
+            set_hidden(ui.ctx(), "ml-presets", !folded);
+        }
+        for s in list.iter().filter(|_| !folded) {
             let key = s["key"].as_str().unwrap_or_default().to_string();
             let (a, b) = match s["kind"].as_str() {
                 Some("similar") => (0x3B82F6, 0xD946EF),
@@ -1106,7 +1162,7 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
             let inner = ring.shrink(1.5);
             p.rect_filled(inner, CornerRadius::ZERO, if resp.hovered() { rgb(0x4A4A4A) } else { c.box_fill });
             let plus = Rect::from_min_size(pos2(inner.right() - 22.0, inner.top()), vec2(22.0, inner.height()));
-            let plus_resp = ui.interact(plus, ui.id().with(("ml-save", &key)), Sense::click());
+            let plus_resp = ui.interact(plus, ui.scope_id().with(("ml-save", &key)), Sense::click());
             register(ui, &format!("button:ml.save.{key}"), plus);
             let name = s["name"].as_str().unwrap_or_default();
             let g = p.layout(name.to_string(), t.font(11.5), rgb(0xE6E6E6), f32::INFINITY);
@@ -1123,9 +1179,10 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
     });
     if let Some((cmd, key)) = run {
         let ctx = ui.ctx().clone();
+        let masks_before = crate::panels::presets::masks_now(app);
         match app.run(cmd, serde_json::json!({"key": key})) {
             Ok(v) if cmd == "classic.suggest.save" => app.toast(&ctx, format!("Saved “{}” to Machine Learning Presets", v["name"].as_str().unwrap_or_default())),
-            Ok(_) => {}
+            Ok(_) => crate::panels::presets::open_masks_after(app, masks_before),
             Err(e) => app.toast(&ctx, e),
         }
         *CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1284,12 +1341,18 @@ fn right_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrom
         let out = rail_scroll(ui, "right", "classic-right-scroll").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if header(app, ui, t, c, "histogram", "Histogram", false) {
-                panel_box(ui, c, |ui| edit::histogram(app, ui, id));
+                panel_box(ui, c, |ui| {
+                    edit::histogram(app, ui, id);
+                    source_line(app, ui, t, id);
+                });
             }
-            match module {
+            // Lightroom: a photo whose file is missing, with no smart preview to stand in, can't be developed
+            let missing = module == Module::Develop
+                && app.session.catalog.photo(id).is_some_and(|p| crate::thumb::offline_original(app, p) == Some(false));
+            ui.add_enabled_ui(!missing, |ui| match module {
                 Module::Develop => develop_panels(app, ui, t, c, id),
                 _ => library_panels(app, ui, t, c, id),
-            }
+            });
             end_sliding(ui);
             // Lightroom's end mark under the last panel
             let (end, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
@@ -1298,9 +1361,32 @@ fn right_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrom
         note_scroll(ui, "right", &out);
     });
     match module {
+        // (with several photos selected Lightroom's Previous becomes Sync…: the active photo's settings to the rest)
+        Module::Develop if app.session.selection.ids.len() > 1 => foot_buttons(app, ui, t, c, ("Sync…", "develop.sync"), ("Reset", "develop.reset")),
         Module::Develop => foot_buttons(app, ui, t, c, ("Previous", "develop.pastePrevious"), ("Reset", "develop.reset")),
         _ => foot_buttons(app, ui, t, c, ("Sync Metadata", "photo.pasteMetadata"), ("Sync Settings", "dialog.pasteSettings")),
     }
+}
+
+/// Lightroom's line under the histogram: what the photo is shown and edited from.
+fn source_line(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: PhotoId) {
+    let Some(p) = app.session.catalog.photo(id) else { return };
+    let lightcraft_catalog::Source::File { .. } = &p.source else { return };
+    let text = match crate::thumb::offline_original(app, p) {
+        Some(true) => "Smart Preview",
+        Some(false) => "Photo is missing",
+        None => {
+            let avail = &app.session.media.availability;
+            let smart = app.session.media.smart_dir.as_ref().is_some_and(|d| {
+                avail.exists(&lightcraft_engine::smart::sharded_file_path(d, p).to_string_lossy()) == Some(true)
+                    || avail.exists(&d.join(lightcraft_engine::smart::file_name(p)).to_string_lossy()) == Some(true)
+            });
+            if smart { "Original + Smart Preview" } else { "Original Photo" }
+        }
+    };
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    crate::widgets::register(ui, "histogramSource", r);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, crate::i18n::tr(text), t.font(11.0), t.text_dim);
 }
 
 /// Library: Quick Develop, Keywording, Keyword List, Metadata.

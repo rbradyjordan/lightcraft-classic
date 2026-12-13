@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use lightcraft_develop::Grain;
 
-pub use craft_develop::crystal::{CrystalLook, CrystalTile, FILLING, PITCH, REF_LONG, TILE_PER_LONG, TORI, lift, strength_levels};
+pub use craft_develop::crystal::{CrystalLook, CrystalTile, FILLING, PITCH, REF_LONG, TILE_PER_LONG, TONE_KNOTS, TORI, lift, strength_levels, tone_weight};
 
 /// The crystal grain of one render.
 #[derive(Clone, Debug)]
@@ -14,19 +14,28 @@ pub struct CrystalGrain {
     pub k: f32,
     /// An output pixel's side in tile pixels.
     pub foot: f32,
+    /// See `craft_develop::crystal::CrystalGrain::scale`.
+    pub scale: f32,
+    /// See `craft_develop::crystal::CrystalGrain::fine`.
+    pub fine: [f32; 2],
 }
 
 impl CrystalGrain {
     fn from_craft(g: craft_develop::crystal::CrystalGrain) -> CrystalGrain {
-        CrystalGrain { tile: g.tile, k: g.k, foot: g.foot }
+        CrystalGrain { tile: g.tile, k: g.k, foot: g.foot, scale: g.scale, fine: g.fine }
     }
 
     fn as_craft(&self) -> craft_develop::crystal::CrystalGrain {
-        craft_develop::crystal::CrystalGrain { tile: self.tile.clone(), k: self.k, foot: self.foot }
+        craft_develop::crystal::CrystalGrain { tile: self.tile.clone(), k: self.k, foot: self.foot, scale: self.scale, fine: self.fine }
     }
 
     pub fn new(g: &Grain, px_per_long: f64) -> Option<CrystalGrain> {
         craft_develop::crystal::CrystalGrain::new(&crate::bridge::to_craft_grain(g), px_per_long).map(Self::from_craft)
+    }
+
+    /// The grain laid on the photo's own pixels (Lightroom's way): see the craft type.
+    pub fn per_pixel(self, g: &Grain, full_long: f64, px_per_long: f64) -> Option<CrystalGrain> {
+        self.as_craft().per_pixel(&crate::bridge::to_craft_grain(g), full_long, px_per_long).map(Self::from_craft)
     }
 
     pub fn draft(g: &Grain, px_per_long: f64) -> Option<CrystalGrain> {

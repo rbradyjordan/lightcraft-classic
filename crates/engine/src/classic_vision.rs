@@ -99,6 +99,10 @@ pub enum VisionKind {
     Background,
     /// A part of every face found (Vision face landmarks).
     Part(FacePart),
+    /// One person of the photo (1 = the leftmost of Vision's person instances): all of them, or a part of them.
+    Person(u8, Option<FacePart>),
+    /// The writing in the photo: signs, labels, lettering (Vision text recognition; the letters themselves).
+    Text,
     /// Sky or a Landscape class, from the scene model ([`crate::classic_scene`]).
     Scene(crate::classic_scene::SceneKind),
 }
@@ -167,7 +171,17 @@ impl VisionKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "subject" | "select subject" => Some(VisionKind::Subject),
             "people" | "person" | "persons" | "portrait" => Some(VisionKind::People),
+            other if other.starts_with("person ") => {
+                let rest = &other["person ".len()..];
+                let (n, part) = rest.split_once(' ').map_or((rest, None), |(n, part)| (n, Some(part)));
+                let n = n.parse::<u8>().ok().filter(|n| (1..=MAX_PEOPLE as u8).contains(n))?;
+                match part {
+                    None => Some(VisionKind::Person(n, None)),
+                    Some(part) => FacePart::ALL.into_iter().find(|p| p.text() == part).map(|p| VisionKind::Person(n, Some(p))),
+                }
+            }
             "background" | "select background" => Some(VisionKind::Background),
+            "text" | "select text" | "writing" | "lettering" => Some(VisionKind::Text),
             "faceskin" | "skin" => Some(VisionKind::Part(FacePart::FaceSkin)),
             "sclera" => Some(VisionKind::Part(FacePart::Sclera)),
             "iris" => Some(VisionKind::Part(FacePart::Iris)),
@@ -193,7 +207,9 @@ impl VisionKind {
             VisionKind::Subject => "subject",
             VisionKind::People => "people",
             VisionKind::Background => "background",
+            VisionKind::Text => "text",
             VisionKind::Part(p) => p.text(),
+            VisionKind::Person(n, part) => person_text(n, part),
             VisionKind::Scene(k) => k.text(),
         }
     }
@@ -203,11 +219,49 @@ impl VisionKind {
             VisionKind::Subject => "Subject",
             VisionKind::People => "People",
             VisionKind::Background => "Background",
+            VisionKind::Text => "Text",
             VisionKind::Part(p) => p.label(),
+            VisionKind::Person(_, None) => "Person",
+            VisionKind::Person(_, Some(p)) => p.label(),
             VisionKind::Scene(k) => k.label(),
         }
     }
 }
+
+/// The most people of one photo told apart (Vision's person instances give four).
+pub const MAX_PEOPLE: usize = 8;
+
+/// "person 2", "person 2 face skin": the description stored with one person's selection.
+fn person_text(n: u8, part: Option<FacePart>) -> &'static str {
+    static TEXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let texts = TEXTS.get_or_init(|| {
+        let mut v = Vec::new();
+        for n in 1..=MAX_PEOPLE {
+            v.push(format!("person {n}"));
+            v.extend(FacePart::ALL.iter().map(|p| format!("person {n} {}", p.text())));
+        }
+        v
+    });
+    let per = 1 + FacePart::ALL.len();
+    let slot = part.and_then(|p| FacePart::ALL.iter().position(|q| *q == p)).map_or(0, |i| i + 1);
+    texts.get((usize::from(n).clamp(1, MAX_PEOPLE) - 1) * per + slot).map_or("people", String::as_str)
+}
+
+/// One person of a photo, for the People panel.
+#[derive(Clone, Debug)]
+pub struct PersonFound {
+    /// Where they are: [`PEOPLE_SIDE`] x [`PEOPLE_SIDE`] coverage over the whole frame, top row first.
+    pub cover: Vec<u8>,
+    /// Their face in the frame (x, y, width, height in 0..1, top-left origin).
+    pub face: [f32; 4],
+    /// Their face, [`PEOPLE_THUMB`] pixels square, RGBA.
+    pub thumb: Vec<u8>,
+}
+
+/// The grid the People panel's outlines are on.
+pub const PEOPLE_SIDE: usize = 384;
+/// The edge of a person's picture in the People panel.
+pub const PEOPLE_THUMB: usize = 112;
 
 /// The helper's path: `LIGHTCRAFT_VISION_HELPER`, else `lcc-vision` next to this binary.
 pub fn helper() -> Option<std::path::PathBuf> {
@@ -356,8 +410,24 @@ pub(crate) fn note_failure(e: &str) {
 
 /// One run of the helper over `rgb`: the coverage (`SIDE` x `SIDE`), `None` when Vision found nothing. The helper is
 /// killed when it takes longer than [`HELPER_TIMEOUT`], so a stuck request can't hold the app.
+#[cfg(test)]
 fn run_helper(helper: &std::path::Path, mode: &str, rgb: &[u8], width: usize, height: usize, id: PhotoId, attempt: usize) -> Result<Option<Vec<u8>>, String> {
-    run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE)
+    run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE, None)
+}
+
+/// [`run_helper`] for person `person` of the photo only.
+#[allow(clippy::too_many_arguments)]
+fn run_helper_person(
+    helper: &std::path::Path,
+    mode: &str,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    id: PhotoId,
+    attempt: usize,
+    person: Option<u8>,
+) -> Result<Option<Vec<u8>>, String> {
+    run_helper_with(helper, mode, rgb, width, height, id, attempt, None, FINE_SIDE, person)
 }
 
 /// The depth map of `rgb` from the Core ML model at `model`: `SIDE × SIDE` bytes, 255 nearest.
@@ -365,7 +435,7 @@ pub(crate) fn run_depth(model: &std::path::Path, rgb: &[u8], width: usize, heigh
     let helper = helper().ok_or("the depth map needs the lcc-vision helper next to the app (macOS only)")?;
     let mut last = String::new();
     for attempt in 0..2 {
-        match run_helper_with(&helper, "depth", rgb, width, height, id, attempt, Some(model), SIDE) {
+        match run_helper_with(&helper, "depth", rgb, width, height, id, attempt, Some(model), SIDE, None) {
             Ok(Some(c)) => return Ok(c),
             Ok(None) => last = "the depth model gave no map".into(),
             Err(e) => last = e,
@@ -388,6 +458,7 @@ fn run_helper_with(
     attempt: usize,
     depth_model: Option<&std::path::Path>,
     side: usize,
+    person: Option<u8>,
 ) -> Result<Option<Vec<u8>>, String> {
     static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -402,6 +473,9 @@ fn run_helper_with(
     let mut command = std::process::Command::new(helper);
     if let Some(m) = depth_model {
         command.env("LCC_DEPTH_MODEL", m);
+    }
+    if let Some(n) = person {
+        command.env("LCC_PERSON", n.to_string());
     }
     let child = command
         .arg(mode)
@@ -450,7 +524,8 @@ fn run_helper_with(
             return Err(if said.is_empty() { format!("lcc-vision stopped ({})", code.map_or("by a signal".to_string(), |c| format!("exit {c}"))) } else { said });
         }
     }
-    found.filter(|c| c.len() == side * side).map(Some).ok_or_else(|| "lcc-vision wrote no selection".to_string())
+    // ("persons": every person's coverage one after the other, then four bytes each for their face)
+    found.filter(|c| c.len() == side * side || (mode == "persons" && !c.is_empty() && c.len() % (side * side + 4) == 0)).map(Some).ok_or_else(|| "lcc-vision wrote no selection".to_string())
 }
 
 impl Session {
@@ -468,16 +543,21 @@ impl Session {
             return Err("couldn't render the photo for Select Subject".into());
         }
         let mode = match kind {
-            VisionKind::People => "person",
-            VisionKind::Part(p) => p.mode(),
+            VisionKind::People | VisionKind::Person(_, None) => "person",
+            VisionKind::Part(p) | VisionKind::Person(_, Some(p)) => p.mode(),
+            VisionKind::Text => "text",
             VisionKind::Subject | VisionKind::Background | VisionKind::Scene(_) => "subject",
         };
         // Vision now and then fails a first request (its model is still loading, the machine is busy): a failed
         // run is tried once more before the error is the answer. "Nothing found" is an answer, not a failure.
+        let person = match kind {
+            VisionKind::Person(n, _) => Some(n),
+            _ => None,
+        };
         let mut last = String::new();
         let mut cov = None;
         for attempt in 0..2 {
-            match run_helper(&helper, mode, &rgb, img.width, img.height, id, attempt) {
+            match run_helper_person(&helper, mode, &rgb, img.width, img.height, id, attempt, person) {
                 Ok(Some(c)) => {
                     cov = Some(c);
                     break;
@@ -494,7 +574,7 @@ impl Session {
         // of a face are left as they are.
         #[cfg(feature = "sam")]
         let cov = match kind {
-            VisionKind::Part(_) => cov,
+            VisionKind::Part(_) | VisionKind::Person(_, Some(_)) => cov,
             _ => lightcraft_segment::segformer::fit_edges(&rgb, img.width, img.height, &cov, FINE_SIDE, 2.5),
         };
         let mut logits: Vec<f32> = cov
@@ -509,11 +589,66 @@ impl Session {
         #[cfg(feature = "sam")]
         match kind {
             VisionKind::Subject | VisionKind::Background => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 12),
-            VisionKind::People => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 60),
-            VisionKind::Part(_) | VisionKind::Scene(_) => {}
+            VisionKind::People | VisionKind::Person(_, None) => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 60),
+            VisionKind::Part(_) | VisionKind::Person(_, Some(_)) | VisionKind::Scene(_) | VisionKind::Text => {}
         }
         logits.iter_mut().for_each(|v| *v *= sign);
         Ok(Some(Selection::from_fine(FINE_SIDE, &logits)))
+    }
+
+    /// The people of photo `id` one by one, from left to right, for the People panel: where each is and their face.
+    /// Empty when Vision finds no one.
+    pub fn vision_people(&mut self, id: PhotoId) -> Result<Vec<PersonFound>, String> {
+        let helper = helper().ok_or("Select People needs the lcc-vision helper next to the app (macOS only)")?;
+        let (_, d) = self.segment_key(id).ok_or("no such photo")?;
+        let job = self.preview_job(id, FINE_EDGE, FINE_EDGE, false, &d).ok_or("no such photo")?;
+        let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select People: {e}"))?.image;
+        let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
+            return Err("couldn't render the photo for Select People".into());
+        }
+        let mut last = String::new();
+        let mut all = None;
+        for attempt in 0..2 {
+            match run_helper_with(&helper, "persons", &rgb, img.width, img.height, id, attempt, None, PEOPLE_SIDE, None) {
+                Ok(Some(c)) => {
+                    all = Some(c);
+                    break;
+                }
+                Ok(None) => return Ok(Vec::new()),
+                Err(e) => last = e,
+            }
+        }
+        let Some(all) = all else { return Err(if last.is_empty() { "Select People failed".into() } else { last }) };
+        let one = PEOPLE_SIDE * PEOPLE_SIDE;
+        let n = (all.len() / (one + 4)).min(MAX_PEOPLE);
+        let total = all.len() / (one + 4);
+        Ok((0..n)
+            .map(|i| {
+                let b = &all[total * one + i * 4..total * one + i * 4 + 4];
+                let face = [f32::from(b[0]) / 255.0, f32::from(b[1]) / 255.0, f32::from(b[2]) / 255.0, f32::from(b[3]) / 255.0];
+                // their face, averaged down to the panel's picture
+                let (x0, y0) = (face[0] * img.width as f32, face[1] * img.height as f32);
+                let (fw, fh) = ((face[2] * img.width as f32).max(1.0), (face[3] * img.height as f32).max(1.0));
+                let mut thumb = Vec::with_capacity(PEOPLE_THUMB * PEOPLE_THUMB * 4);
+                for ty in 0..PEOPLE_THUMB {
+                    for tx in 0..PEOPLE_THUMB {
+                        let (mut r, mut g, mut bl, mut k) = (0u32, 0u32, 0u32, 0u32);
+                        for (sy, sx) in [(0.25f32, 0.25f32), (0.25, 0.75), (0.75, 0.25), (0.75, 0.75)] {
+                            let px = ((x0 + (tx as f32 + sx) / PEOPLE_THUMB as f32 * fw) as usize).min(img.width - 1);
+                            let py = ((y0 + (ty as f32 + sy) / PEOPLE_THUMB as f32 * fh) as usize).min(img.height - 1);
+                            let q = (py * img.width + px) * 3;
+                            r += u32::from(rgb[q]);
+                            g += u32::from(rgb[q + 1]);
+                            bl += u32::from(rgb[q + 2]);
+                            k += 1;
+                        }
+                        thumb.extend([(r / k) as u8, (g / k) as u8, (bl / k) as u8, 255]);
+                    }
+                }
+                PersonFound { cover: all[i * one..(i + 1) * one].to_vec(), face, thumb }
+            })
+            .collect())
     }
 
     /// The mask shape of a Vision selection of photo `id`.

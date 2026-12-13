@@ -32,7 +32,6 @@ use std::f64::consts::TAU;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::raster::par_rows;
-use craft_color::srgb_to_linear;
 use craft_develop_model::Grain;
 
 /// Long edge (output pixels) at which grain sizes and strengths are specified: a 24 MP export.
@@ -807,6 +806,14 @@ pub struct CrystalGrain {
     pub k: f32,
     /// An output pixel's side in tile pixels.
     pub foot: f32,
+    /// Tile pixels per reference tile pixel along the frame: 1 sizes the grain for a 6000 px frame whatever
+    /// the photo's size; [`Self::per_pixel`] sets it so a crystal is as many of the photo's own pixels wide
+    /// as Lightroom's (whose grain is laid on the photo's pixels, not on the frame).
+    pub scale: f32,
+    /// How much of the grain's coarse part is taken out (0: none) and how much wider than the pixel the
+    /// square is that measures it (tile pixels). Camera Raw's grain below Roughness 50 has next to no clumps
+    /// wider than a few pixels, so it all but vanishes when the photo is shown small ([`Self::per_pixel`]).
+    pub fine: [f32; 2],
 }
 
 type Key = (u64, u64, u32);
@@ -1013,9 +1020,35 @@ pub fn lift(v: f32) -> f32 {
     if v <= 0.040_45 { v } else { (v + 0.055) / 2.4 }
 }
 
+/// How strong the grain is at encoded luminance `lum`, measured on Camera Raw renders (Amount 25 to 100 on
+/// a Canon raw, by luminance band): strongest in the lower mid-tones, nearly level above them, about a
+/// fifth less in the deep shadows and the top highlights. The grain is luminance grain: every channel moves
+/// by the same amount. (`finish.wgsl` reads the same knots.)
+#[inline]
+pub fn tone_weight(lum: f32) -> f32 {
+    let lum = lum.clamp(0.0, 1.0);
+    let mut prev = TONE_KNOTS[0];
+    for k in &TONE_KNOTS[1..] {
+        if lum <= k[0] {
+            return prev[1] + (k[1] - prev[1]) * (lum - prev[0]) / (k[0] - prev[0]);
+        }
+        prev = *k;
+    }
+    prev[1]
+}
+
+/// [`tone_weight`]'s knots: (encoded luminance, weight).
+pub const TONE_KNOTS: [[f32; 2]; 7] = [[0.0, 0.62], [0.09, 0.80], [0.25, 1.07], [0.47, 1.0], [0.72, 0.98], [0.93, 0.84], [1.0, 0.78]];
+
+/// [`CrystalGrain::fine`] at Roughness 15 and below: the share of the coarse part taken out, the reach of
+/// the square that measures it (crystal widths), and how much the rest is raised to keep its strength.
+const FINE_CUT: f32 = 0.7;
+const FINE_REACH: f32 = 2.0;
+const FINE_GAIN: f32 = 0.058;
+
 /// The tone weight at mid grey (what [`CrystalGrain::k`] is calibrated at).
 fn mid_weight() -> f32 {
-    lift(MID_GREY) * (1.0 - srgb_to_linear(MID_GREY))
+    tone_weight(MID_GREY)
 }
 
 impl CrystalGrain {
@@ -1040,7 +1073,27 @@ impl CrystalGrain {
             return None;
         }
         let tile = tile(CrystalLook::new(g.size, g.roughness), g.seed, wait)?;
-        Some(CrystalGrain { tile, k: (levels / 255.0) as f32 / mid_weight(), foot })
+        Some(CrystalGrain { tile, k: (levels / 255.0) as f32 / mid_weight(), foot, scale: 1.0, fine: [0.0; 2] })
+    }
+
+    /// The same grain laid on the photo's own pixels: `full_long` is the photo's long edge in pixels and
+    /// `px_per_long` the render's (`None`: the render is too small to show any).
+    pub fn per_pixel(mut self, g: &Grain, full_long: f64, px_per_long: f64) -> Option<CrystalGrain> {
+        let scale = full_long / REF_LONG;
+        let foot = (TILE_PER_LONG * scale / px_per_long) as f32;
+        if !(scale.is_finite() && scale > 0.0 && foot.is_finite() && foot > 0.0 && foot < MAX_FOOTPRINT) {
+            return None;
+        }
+        self.scale = scale as f32;
+        self.foot = foot;
+        // measured on Camera Raw renders (Roughness 0, 15, 50, 100 at Amount 50, Size 25)
+        let r = slider(g.roughness, 50.0);
+        let d = r / 100.0 - 0.5;
+        let beta = FINE_CUT * ((50.0 - r) / 35.0).clamp(0.0, 1.0) as f32;
+        self.fine = [beta, FINE_REACH * 2.0 * CrystalLook::new(g.size, g.roughness).width as f32];
+        let level = (1.0 + 0.095 * d + 1.63 * d * d) / (1.0 - 0.084 * d + 1.6384 * d * d);
+        self.k *= level as f32 * (1.0 + FINE_GAIN * beta);
+        Some(self)
     }
 
     /// Display-encoded colour `e` with grain, at frame position (`gx`, `gy`) (fractions of the
@@ -1051,8 +1104,13 @@ impl CrystalGrain {
         if !(gx.is_finite() && gy.is_finite()) {
             return e;
         }
-        let tpl = TILE_PER_LONG as f32;
-        self.apply_field(e, self.tile.field(gx * tpl, gy * tpl, self.foot))
+        let tpl = TILE_PER_LONG as f32 * self.scale;
+        let (x, y) = (gx * tpl, gy * tpl);
+        let mut f = self.tile.field(x, y, self.foot);
+        if self.fine[0] > 0.0 {
+            f -= self.fine[0] * self.tile.field(x, y, self.foot + self.fine[1]);
+        }
+        self.apply_field(e, f)
     }
 
     /// The grain field of a row of `out.len()` pixels whose first centre is at (`gx`, `gy`) and
@@ -1060,7 +1118,7 @@ impl CrystalGrain {
     /// unrotated frame in any orientation) and the pixels are squares of the render's size
     /// (`false` otherwise: use [`Self::apply`] per pixel).
     pub fn row(&self, gx: f64, gy: f64, dx: f64, dy: f64, out: &mut [f32]) -> bool {
-        let tpl = TILE_PER_LONG;
+        let tpl = TILE_PER_LONG * self.scale as f64;
         let ((sx, sy), w) = ((dx * tpl, dy * tpl), self.foot as f64);
         let (step, along_x) = if sy.abs() <= 1e-6 {
             (sx, true)
@@ -1069,7 +1127,7 @@ impl CrystalGrain {
         } else {
             return false;
         };
-        if !(gx.is_finite() && gy.is_finite() && step.is_finite()) || (step.abs() - w).abs() > 1e-4 * w {
+        if !(gx.is_finite() && gy.is_finite() && step.is_finite()) || (step.abs() - w).abs() > 1e-4 * w || self.fine[0] > 0.0 {
             return false;
         }
         self.tile.row_field((gx * tpl) as f32, (gy * tpl) as f32, self.foot, step as f32, along_x, out);
@@ -1080,11 +1138,11 @@ impl CrystalGrain {
     #[inline]
     pub fn apply_field(&self, e: [f32; 3], g: f32) -> [f32; 3] {
         let lum = (0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]).clamp(0.0, 1.0);
-        let k = self.k * g * (1.0 - srgb_to_linear(lum));
+        let k = self.k * g * tone_weight(lum);
         if !k.is_finite() {
             return e;
         }
-        e.map(|v| v + k * lift(v))
+        e.map(|v| v + k)
     }
 }
 

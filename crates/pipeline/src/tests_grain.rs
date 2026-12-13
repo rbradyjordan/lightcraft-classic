@@ -56,10 +56,12 @@ fn without_grain_v7_renders_as_v6() {
 /// A preview shows what the export shows, box-downscaled to its size (whole pipeline).
 #[test]
 fn small_render_matches_the_downscaled_large_render() {
-    let src = Rgb32f::filled(300, 200, [0.18; 3]);
+    // (LightCraft Classic lays the grain on the photo's own pixels: the export here is the photo at its own size)
+    let src = Rgb32f::filled(1200, 800, [0.18; 3]);
     let (w, h, k) = (1200, 800, 4);
     for size in [0.0, 25.0, 100.0] {
-        let mut s = on(Process::V7, 60.0);
+        // (an Amount whose grain stays clear of 0 and 255 at 1:1, where a clipped pixel is not linear)
+        let mut s = on(Process::V7, 30.0);
         s.grain.size = size;
         let base = luma(&src, &on(Process::V7, 0.0), w, h);
         let big: Vec<f64> = luma(&src, &s, w, h).iter().zip(&base).map(|(a, b)| a - b).collect();

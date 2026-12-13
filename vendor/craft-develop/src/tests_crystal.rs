@@ -144,12 +144,9 @@ fn strength_matches_the_target_at_mid_grey() {
 
 #[test]
 fn tones_keep_their_mean() {
-    // the strongest settings in the shadows; near white, strong grain clips at 255 like any grain
-    let cases = [
-        (100.0, 0.0, &[5.0f32, 20.0, 40.0, 60.0, 128.0, 255.0][..]),
-        (50.0, 0.0, &[200.0, 245.0][..]),
-        (50.0, 25.0, &[20.0, 128.0, 245.0, 255.0][..]),
-    ];
+    // (LightCraft Classic: the grain is as strong in the shadows and highlights as Camera Raw's, so there, like
+    // Camera Raw's, strong grain clips at 0 and 255 and moves the mean; where it does not clip the mean stays)
+    let cases = [(100.0, 0.0, &[128.0f32][..]), (50.0, 0.0, &[100.0, 128.0, 160.0][..]), (50.0, 25.0, &[60.0, 128.0, 200.0][..])];
     for (amount, size, levels) in cases {
         let g = CrystalGrain::new(&Grain { amount, size, roughness: 50.0, seed: 3 }, REF_LONG).expect("grain");
         for &level in levels {

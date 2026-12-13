@@ -222,6 +222,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("F7", "view.leftPanel", "{}"),
     // and F8 the right panel
     ("F8", "view.rightPanel", "{}"),
+    ("F5", "classic.topPanel", "{}"),
     // Shift+Tab hides all the panels, and brings back exactly those
     ("Shift+Tab", "view.allPanels", "{}"),
     ("Shift+M", "version.create", "{}"),
@@ -367,16 +368,26 @@ pub(crate) fn reserve_panel_tab(ctx: &egui::Context, raw: &mut egui::RawInput) {
         && !egui::Popup::is_any_open(ctx)
         && !craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
     let mut pressed = false;
+    let mut sides = false;
+    let classic = crate::classic::compact_sliders(ctx);
     if available {
         raw.events.retain(|event| match event {
             egui::Event::Key { key: Key::Tab, modifiers, pressed: true, repeat, .. } if *modifiers == Modifiers::SHIFT => {
                 pressed |= !repeat;
                 false
             }
+            // LightCraft Classic: Tab folds the side panels
+            egui::Event::Key { key: Key::Tab, modifiers, pressed: true, repeat, .. } if modifiers.is_none() && classic => {
+                sides |= !repeat;
+                false
+            }
             _ => true,
         });
     }
-    ctx.data_mut(|data| data.insert_temp(panel_tab_id(), pressed));
+    ctx.data_mut(|data| {
+        data.insert_temp(panel_tab_id(), pressed);
+        data.insert_temp(panel_tab_id().with("sides"), sides);
+    });
 }
 
 /// Where [`note_clipboard`] keeps the host's clipboard events until the shortcut pass reads them.
@@ -592,6 +603,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut clips = take_clipboard(ctx);
     if ctx.data_mut(|data| data.remove_temp::<bool>(panel_tab_id())).unwrap_or_default() {
         clips.push(egui::Event::Key { key: Key::Tab, physical_key: Some(Key::Tab), pressed: true, repeat: false, modifiers: Modifiers::SHIFT });
+    }
+    if ctx.data_mut(|data| data.remove_temp::<bool>(panel_tab_id().with("sides"))).unwrap_or_default() && app.ui.dialog.is_none() {
+        let _ = app.run("classic.sidePanels", json!({}));
     }
     if !matches!(app.ui.dialog, Some(crate::state::Dialog::Shortcuts)) {
         app.recording_shortcut = None;

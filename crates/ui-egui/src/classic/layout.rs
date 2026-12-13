@@ -77,7 +77,7 @@ pub fn switch(app: &mut LightcraftApp, module: Module) {
         }
         Module::Develop => {
             if app.ui.view != ViewMode::Detail {
-                let _ = app.run("view.detail", json!({}));
+                let _ = app.run("view.detail", json!({"develop": true}));
             }
             if !app.ui.right.is_edit_tool() {
                 let _ = app.run("panel.edit", json!({}));

@@ -324,6 +324,9 @@ pub const KEYS: &[(&str, &str)] = &[
     // display
     ("view.lightsOut", "L"),
     ("view.infoOverlay", "I"),
+    ("classic.toolbar", "T"),
+    // B adds to the Quick Collection (the target collection)
+    ("album.toggleTarget", "B"),
     // develop and file
     ("develop.auto", "Cmd+U"),
     // Copy opens the Copy Settings dialog, as Lightroom's does; the plain copy keeps a key of its own

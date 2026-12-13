@@ -87,6 +87,8 @@ const FIELDS: &[(&str, usize)] = &[
     // crystal grain: amplitude, footprint (tile px per output px), the tori's tables in `aux`
     ("GRAIN_K", 1),
     ("GRAIN_FOOT", 1),
+    // crystal grain: the share of its coarse part taken out, and that square's extra side (tile px)
+    ("GRAIN_FINE", 2),
     ("GRAIN_SAT", 2),
     ("GRAIN_AMT", 1),
     ("GRAIN_SC", 1),
@@ -488,6 +490,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
                 p.u("GRAIN_MODEL", 1);
                 p.f("GRAIN_K", g.k);
                 p.f("GRAIN_FOOT", g.foot);
+                p.fs("GRAIN_FINE", &g.fine);
                 if let Some(i) = index("GRAIN_SAT") {
                     for (slot, off) in p.0.iter_mut().skip(i).zip(sat_off) {
                         *slot = off;
@@ -497,7 +500,12 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         }
         let long = fp.ow.max(fp.oh);
         let [a, b, c, d, e, f] = fp.out_to_norm.0;
-        let (kx, ky) = (fp.ow / long, fp.oh / long);
+        // (the crystal grain's own scale rides on the affine: the kernel's tile scale is a constant)
+        let sc = match &fp.grain {
+            Some(GrainModel::Crystal(g)) => g.scale as f64,
+            _ => 1.0,
+        };
+        let (kx, ky) = (fp.ow / long * sc, fp.oh / long * sc);
         p.fs("GRAIN_AFF", &[(a * kx) as f32, (b * ky) as f32, (c * kx) as f32, (d * ky) as f32, (e * kx) as f32, (f * ky) as f32]);
     }
     (p.0, aux)
