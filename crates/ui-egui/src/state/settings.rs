@@ -183,10 +183,11 @@ pub struct AppSettings {
     pub keymap: crate::shortcuts::Keymap,
     /// LightCraft Classic's window (`crate::classic::layout`): Module Picker and panel tabs.
     pub classic_layout: bool,
-    /// Whether LightCraft Classic has given these settings its first-run look (`crate::classic::seed`). A settings
-    /// file written by upstream LightCraft or a build from before Classic lacks it, so Classic still opens in its own
-    /// theme and layout there; afterwards the user's own choice stays.
-    pub classic_seeded: bool,
+    /// Which LightCraft Classic first-run reset these settings have had (`crate::classic::SEED`). A settings file
+    /// written by upstream LightCraft, a build from before Classic, or a Classic build before 13 Dec 2026 has none,
+    /// so Classic starts it again as a first run once (`crate::classic::needs_reset`); afterwards the user's own
+    /// choices stay.
+    pub classic_seed: u32,
     /// LightCraft Classic's Import ▸ File Handling: Build Previews and Build Smart Previews.
     pub classic_import: crate::classic::import::ImportPrefs,
     /// LightCraft Classic's Crop & Straighten panel: Tool Overlay, the Aspect Ratios guide, the level's hint.
@@ -278,7 +279,7 @@ impl Default for AppSettings {
             background_prep: Default::default(),
             keymap: Default::default(),
             classic_layout: false,
-            classic_seeded: false,
+            classic_seed: 0,
             classic_import: Default::default(),
             classic_crop: Default::default(),
             classic_cards: Default::default(),

@@ -426,20 +426,41 @@ pub fn keymap() -> Keymap {
     KEYS.iter().map(|(id, key)| ((*id).to_string(), (*key).to_string())).collect()
 }
 
+/// The first-run reset LightCraft Classic gives saved settings (`AppSettings::classic_seed`). Raise it to
+/// start every installation's settings again as a first run once more.
+pub const SEED: u32 = 1;
+
+/// Saved settings Classic must start again as a first run: written by upstream LightCraft (it shares
+/// the settings folder), by a build from before Classic, or by a Classic build before the reset.
+pub fn needs_reset(ui: &crate::state::UiState) -> bool {
+    ui.settings.classic_seed < SEED
+}
+
+/// Start `fresh` (a first run's settings) from `saved` settings that [`needs_reset`]: only which library
+/// to open and the language carry over, so the photos stay where they are; the look, panels, keys and
+/// the Setup Assistant are a first run's.
+pub fn carry_over(saved: crate::state::UiState, fresh: &mut crate::state::UiState) {
+    fresh.settings.library_path = saved.settings.library_path;
+    fresh.settings.recent_libraries = saved.settings.recent_libraries;
+    fresh.settings.at_launch = saved.settings.at_launch;
+    fresh.language = saved.language;
+}
+
 /// What a first run of LightCraft Classic starts with: the Classic theme (dark) and layout, with
-/// the left panel group showing, when there was no settings file (`fresh`) or the file was never
-/// opened by Classic (written by upstream LightCraft, which shares the settings folder, or by a
-/// build from before Classic), and the Classic keys when the keymap holds none of the user's own.
-/// Once seeded, the user's own theme choice stays. Upstream's defaults are left as they are, so
-/// its tests and a merged upstream keep passing.
+/// the left panel group showing and the Setup Assistant due, when there was no settings file
+/// (`fresh`) or the file [`needs_reset`], and the Classic keys when the keymap holds none of the
+/// user's own. Once seeded, the user's own choices stay. Upstream's defaults are left as they are,
+/// so its tests and a merged upstream keep passing.
 pub fn seed(ui: &mut crate::state::UiState, fresh: bool) {
-    if fresh || !ui.settings.classic_seeded {
+    if fresh || needs_reset(ui) {
         ui.settings.dark_theme = crate::state::DarkTheme::Classic;
         ui.settings.appearance_mode = crate::state::AppearanceMode::Dark;
         ui.settings.classic_layout = true;
         ui.left_panel = true;
+        // no version seen: the window opens with the Setup Assistant (`app::frame`)
+        ui.seen_version = None;
     }
-    ui.settings.classic_seeded = true;
+    ui.settings.classic_seed = SEED;
     if ui.settings.keymap.is_empty() {
         ui.settings.keymap = keymap();
     } else if ui.settings.classic_layout {
@@ -520,7 +541,7 @@ mod tests {
     fn seeding_respects_a_users_keymap() {
         let mut s = crate::state::UiState::default();
         s.settings.keymap.insert("panel.crop".into(), "Shift+R".into());
-        s.settings.classic_seeded = true;
+        s.settings.classic_seed = SEED;
         seed(&mut s, false);
         assert_eq!(s.settings.keymap.len(), 1);
         assert_eq!(s.settings.dark_theme, crate::state::DarkTheme::default(), "a settings file Classic has opened keeps its theme");
@@ -534,20 +555,36 @@ mod tests {
 
     /// Brady, 13 Dec 2026: a fresh install of Classic didn't open in the Classic theme. Upstream LightCraft
     /// shares the settings folder, so its `ui.json` (Charcoal, no Classic layout, maybe light) was already there
-    /// and the first run wasn't counted as one. A file Classic never opened gets the Classic look once; a theme
-    /// the user picks afterwards stays.
+    /// and the first run wasn't counted as one. Such a file, or one from a Classic build before the reset,
+    /// starts again as a first run once (Classic look, Setup Assistant, only the library and language kept);
+    /// a theme the user picks afterwards stays.
     #[test]
     fn a_settings_file_classic_never_opened_gets_the_classic_look() {
         let upstream: crate::state::UiState = serde_json::from_value(serde_json::json!({
-            "settings": {"darkTheme": "charcoal", "appearanceMode": "light", "classicLayout": false}
+            "seenVersion": "0.22.0",
+            "settings": {"darkTheme": "charcoal", "appearanceMode": "light", "classicLayout": false,
+                         "libraryPath": "/Volumes/Photos/My Library", "thumbSize": 300}
         }))
         .expect("an upstream settings file reads");
-        assert!(!upstream.settings.classic_seeded, "upstream files have no Classic marker");
-        let mut s = upstream;
-        seed(&mut s, false);
+        assert!(needs_reset(&upstream), "upstream files have no Classic seed");
+        // the app's path: a first run's settings with the library carried over
+        let mut s = crate::state::UiState::default();
+        let language = upstream.language;
+        carry_over(upstream, &mut s);
+        seed(&mut s, true);
         assert_eq!(s.settings.dark_theme, crate::state::DarkTheme::Classic);
         assert_eq!(s.settings.appearance_mode, crate::state::AppearanceMode::Dark);
-        assert!(s.settings.classic_layout && s.left_panel && s.settings.classic_seeded);
+        assert!(s.settings.classic_layout && s.left_panel && !needs_reset(&s));
+        assert_eq!(s.seen_version, None, "the Setup Assistant is due");
+        assert_eq!(s.settings.library_path, "/Volumes/Photos/My Library");
+        assert_eq!(s.language, language);
+        // seeding such a file in place does the same for the look and the Setup Assistant
+        let mut in_place: crate::state::UiState =
+            serde_json::from_value(serde_json::json!({"seenVersion": "0.22.0", "settings": {"darkTheme": "charcoal", "classicLayout": true}}))
+                .unwrap();
+        seed(&mut in_place, false);
+        assert_eq!(in_place.settings.dark_theme, crate::state::DarkTheme::Classic);
+        assert_eq!(in_place.seen_version, None);
         // the user picks another theme; the next launch keeps it
         s.settings.dark_theme = crate::state::DarkTheme::Midnight;
         let saved: crate::state::UiState = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();

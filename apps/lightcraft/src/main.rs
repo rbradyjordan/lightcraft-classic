@@ -6,8 +6,8 @@
 //! `$LIGHTCRAFT_LIBRARY`, else — with Settings ▸ General ▸ At launch set to *Ask me*, or Alt/Option
 //! held as the window appears — the one chosen in a list of the recent libraries, else the library
 //! last opened, else `~/Pictures/LightCraft Library`
-//! ([`lightcraft_ui_egui::panels::library_problem::launch_plan`]); a new library starts with the
-//! procedural demo photos unless `--no-demo` or files are given. Files and folders on the command
+//! ([`lightcraft_ui_egui::panels::library_problem::launch_plan`]); a new library starts empty
+//! (LightCraft Classic; upstream seeded the procedural demo photos). Files and folders on the command
 //! line are imported (duplicates are skipped). `--memory` runs an in-memory session that writes
 //! nothing (demo photos unless files are given; used by the README showcase scripts). A library
 //! that can't be opened is never replaced silently: the window says why and asks what to do
@@ -82,7 +82,7 @@ use launch::{
 };
 #[cfg(test)]
 use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_open_url_command};
-use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, load_prefs, prefs_path};
+use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, keep_before_classic_reset, load_prefs, prefs_path};
 #[cfg(test)]
 use prefs::{load_prefs_at, write_atomic};
 use session::{open_session, services};
@@ -687,7 +687,8 @@ fn main() -> eframe::Result {
                 if let Some(splash) = splash.as_mut() {
                     splash.status("Opening catalog…");
                 }
-                let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
+                // LightCraft Classic: a library on disk starts empty (the demo photos only fill a `--memory` session)
+                let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && in_memory && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
                 // and the user's own download locations, one base URL per line (LIGHTCRAFT_SAM3_MIRRORS too)
@@ -705,9 +706,24 @@ fn main() -> eframe::Result {
                     app.native_menu = std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none();
                 }
                 app.try_install_framework(&cc.egui_ctx)?;
-                let fresh_settings = prefs.is_none();
+                // LightCraft Classic: settings from upstream LightCraft (same folder), from before Classic, or
+                // from a Classic build before the first-run reset start again as a first run, once: the old
+                // file is kept beside it, only the library and language carry over, and the demo photos a
+                // build seeded into the library go
+                let reset = prefs.as_ref().is_some_and(lightcraft_ui_egui::classic::needs_reset);
+                let fresh_settings = prefs.is_none() || reset;
                 if let Some(ui) = prefs {
-                    app.ui = ui;
+                    if reset {
+                        keep_before_classic_reset();
+                        lightcraft_ui_egui::classic::carry_over(ui, &mut app.ui);
+                        match lightcraft_engine::demo::remove(&mut app.session) {
+                            Ok(0) => {}
+                            Ok(n) => log::info!("classic reset: {n} demo photos taken out of the library"),
+                            Err(e) => log::warn!("classic reset: the demo photos couldn't be taken out: {e}"),
+                        }
+                    } else {
+                        app.ui = ui;
+                    }
                 }
                 // LightCraft Classic: a first run starts with the Classic theme, and a keymap with no
                 // keys of the user's own with Lightroom Classic's keys

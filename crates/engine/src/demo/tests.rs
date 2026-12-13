@@ -359,3 +359,32 @@ fn the_cache_keeps_the_most_recent_scenes_within_its_limit() {
     trim_scene_cache(&mut c, 0);
     assert_eq!(c.entries.iter().map(|e| e.key.max_edge).collect::<Vec<_>>(), vec![3], "only the scene in progress is left");
 }
+
+/// LightCraft Classic's first-run reset takes the demo photos a build seeded back out: the photos and
+/// the demo's albums go, an album the user also put a demo photo in stays (without it), one undo step.
+#[test]
+fn removing_the_demo_takes_its_photos_and_albums_and_spares_the_users_album() {
+    let mut s = Session::with_demo();
+    let demo = s.catalog.photos().count();
+    assert!(demo > 0);
+    let first = s.catalog.photos().next().unwrap().id;
+    let mine = s.catalog.alloc_album_id();
+    s.catalog
+        .apply(Op::AddAlbum {
+            album: Album { id: mine, name: "Garden".into(), parent: None, folder: false, photos: vec![first], cover: None, smart: None, quick: false, order: None },
+        })
+        .unwrap();
+    // an album with a demo album's name and only demo photos can't be told from the demo's own: it goes;
+    // one with a name of the user's own stays
+    let own = s.catalog.alloc_album_id();
+    s.catalog
+        .apply(Op::AddAlbum {
+            album: Album { id: own, name: "Picks".into(), parent: None, folder: false, photos: vec![first], cover: None, smart: None, quick: false, order: None },
+        })
+        .unwrap();
+    assert_eq!(remove(&mut s).unwrap(), demo);
+    assert_eq!(s.catalog.photos().count(), 0);
+    let left: Vec<_> = s.catalog.albums().map(|a| (a.name.clone(), a.photos.len())).collect();
+    assert_eq!(left, [("Picks".to_string(), 0)], "only the user's own album stays, emptied");
+    assert_eq!(remove(&mut s).unwrap(), 0, "nothing left to take");
+}

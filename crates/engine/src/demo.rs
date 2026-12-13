@@ -107,6 +107,36 @@ pub fn load(s: &mut Session) {
     }
 }
 
+/// The names [`load`] gives its albums ("Travel 2026" is the folder holding three of them).
+const DEMO_ALBUMS: [&str; 7] = ["Travel 2026", "Mountains", "Coastlines", "Deserts", "Night Sky", "Garden", "Portfolio"];
+
+/// Take the demo photos out of the library again, with the demo's own albums when nothing else was put
+/// in them (LightCraft Classic: a library made by a build that still seeded them). Demo photos have no
+/// files, so nothing on disk is touched; one undoable step. Returns how many photos went.
+pub fn remove(s: &mut Session) -> crate::Result<usize> {
+    let gone: std::collections::HashSet<_> =
+        s.catalog.photos().filter(|p| matches!(p.source, Source::Demo { .. })).map(|p| p.id).collect();
+    if gone.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<_> = gone.iter().copied().collect();
+    let albums: Vec<_> = s
+        .catalog
+        .albums()
+        .filter(|a| DEMO_ALBUMS.contains(&a.name.as_str()) && a.smart.is_none() && a.photos.iter().all(|p| gone.contains(p)))
+        .map(|a| (a.id, a.folder))
+        .collect();
+    let empty_folder = |id| s.catalog.albums().filter(|c| c.parent == Some(id)).all(|c| albums.iter().any(|(a, _)| *a == c.id));
+    let mut ops = vec![s.catalog.delete_photos_permanently_ops(&ids)];
+    // children before their folder
+    ops.extend(albums.iter().filter(|(_, folder)| !folder).map(|(id, _)| Op::RemoveAlbum { id: *id }));
+    ops.extend(albums.iter().filter(|(id, folder)| *folder && empty_folder(*id)).map(|(id, _)| Op::RemoveAlbum { id: *id }));
+    s.end_interaction()?;
+    s.commit("Remove Demo Photos", Op::Batch { ops })?;
+    s.selection = crate::Selection::default();
+    Ok(ids.len())
+}
+
 /// Procedural scenes are deterministic but costly to evaluate: every pixel runs the scene's noise
 /// functions, so a 24 MP demo original takes minutes of CPU time on a small machine (a 4-core CI
 /// VM). Each scene at each size is therefore generated once per process and shared:

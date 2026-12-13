@@ -51,6 +51,21 @@ pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
     config_dir().map(|d| d.join("ui.json"))
 }
 
+/// LightCraft Classic's first-run reset (`classic::needs_reset`) is about to replace the saved settings:
+/// keep a copy of them beside the file (`ui.json.before-classic`, or with the time when that is taken).
+pub(crate) fn keep_before_classic_reset() {
+    let Some(path) = prefs_path() else { return };
+    let mut keep = path.with_file_name("ui.json.before-classic");
+    if keep.exists() {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        keep = path.with_file_name(format!("ui.json.before-classic-{secs}"));
+    }
+    match std::fs::copy(&path, &keep) {
+        Ok(_) => log::info!("classic reset: the earlier settings are kept as {}", keep.display()),
+        Err(e) => log::warn!("classic reset: the earlier settings couldn't be kept ({e})"),
+    }
+}
+
 /// The saved UI state and app settings (`<config>/ui.json`), if any, and a warning for the user
 /// when the file exists but can't be used (issue #103): a damaged file is kept as
 /// `ui.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
