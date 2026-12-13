@@ -123,10 +123,16 @@ pub fn remove(s: &mut Session) -> crate::Result<usize> {
     let albums: Vec<_> = s
         .catalog
         .albums()
-        .filter(|a| DEMO_ALBUMS.contains(&a.name.as_str()) && a.smart.is_none() && a.photos.iter().all(|p| gone.contains(p)))
+        // an album with a demo name holding demo photos and nothing else (an empty one may be the user's)
+        .filter(|a| DEMO_ALBUMS.contains(&a.name.as_str()) && a.smart.is_none() && (a.folder || !a.photos.is_empty()))
+        .filter(|a| a.photos.iter().all(|p| gone.contains(p)))
         .map(|a| (a.id, a.folder))
         .collect();
-    let empty_folder = |id| s.catalog.albums().filter(|c| c.parent == Some(id)).all(|c| albums.iter().any(|(a, _)| *a == c.id));
+    // a demo-named folder goes only when it held demo albums and nothing else
+    let empty_folder = |id| {
+        let mut children = s.catalog.albums().filter(|c| c.parent == Some(id)).peekable();
+        children.peek().is_some() && children.all(|c| albums.iter().any(|(a, folder)| *a == c.id && !folder))
+    };
     let mut ops = vec![s.catalog.delete_photos_permanently_ops(&ids)];
     // children before their folder
     ops.extend(albums.iter().filter(|(_, folder)| !folder).map(|(id, _)| Op::RemoveAlbum { id: *id }));

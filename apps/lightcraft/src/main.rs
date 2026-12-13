@@ -82,7 +82,7 @@ use launch::{
 };
 #[cfg(test)]
 use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_open_url_command};
-use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, keep_before_classic_reset, load_prefs, prefs_path};
+use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, keep_before_classic_reset, load_prefs, prefs_path, repair_shared_prefs, shared_prefs};
 #[cfg(test)]
 use prefs::{load_prefs_at, write_atomic};
 use session::{open_session, services};
@@ -580,8 +580,24 @@ fn main() -> eframe::Result {
         *l = restart_library.clone();
     }
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
+    // LightCraft Classic keeps its own settings file (`ui-classic.json`). Without one (a first run, also on a
+    // Mac that had upstream LightCraft or Classic 0.22.0, which wrote upstream's `ui.json`), or with one due
+    // another first run (`classic::needs_reset`), the app starts as a first run: Classic theme and layout,
+    // Setup Assistant. Only the library and machine choices are taken (`classic::carry_over`) from the old
+    // file or, failing that, upstream's.
+    let reset = prefs.as_ref().is_some_and(lightcraft_ui_egui::classic::needs_reset);
+    if reset && !in_memory {
+        keep_before_classic_reset();
+    }
+    let (prefs, reset_from) = if reset { (None, prefs) } else { (prefs, None) };
+    let carried = reset_from.or_else(|| (prefs.is_none() && !keep_prefs_file).then(shared_prefs).flatten());
+    // a reset is saved even when the old file's panel layout had to be dropped
+    let keep_prefs_file = keep_prefs_file && !reset;
+    if !in_memory {
+        repair_shared_prefs();
+    }
     // the saved language from the start, so a failed start is reported in it too
-    if let Some(ui) = &prefs {
+    if let Some(ui) = prefs.as_ref().or(carried.as_ref()) {
         lightcraft_ui_egui::i18n::set_language(ui.language);
     }
     // --library, else LIGHTCRAFT_LIBRARY, else the list of recent libraries if Settings say Ask
@@ -590,7 +606,7 @@ fn main() -> eframe::Result {
         in_memory,
         library_dir,
         env_library,
-        prefs.as_ref().map(|u| &u.settings),
+        prefs.as_ref().or(carried.as_ref()).map(|u| &u.settings),
         lightcraft_engine::library::default_dir(),
     );
     // GPU compute: off if the preference says so, or if the last launch died creating the device
@@ -600,14 +616,14 @@ fn main() -> eframe::Result {
     // started again after the window's GPU device was lost
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
-    let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
+    let gpu_on = prefs.as_ref().or(carried.as_ref()).is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
     // a failed start never saves the switched-off preference: its renderer retry keeps the GPU off itself
     let gpu_off_unsaved = gpu_crash.is_some();
     lightcraft_engine::gpu::set_enabled(gpu_on);
     // the window's renderer: probed (Windows) and with a fallback chain, so a driver that can't
     // build egui's pipeline never kills the start-up
     let compose_window =
-        prefs.as_ref().map_or_else(|| lightcraft_ui_egui::state::AppSettings::default().compose_window, |ui| ui.settings.compose_window)
+        prefs.as_ref().or(carried.as_ref()).map_or_else(|| lightcraft_ui_egui::state::AppSettings::default().compose_window, |ui| ui.settings.compose_window)
             && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, wgpu_options, which: window_renderer, notice: window_notice } = window_gpu::choose(&win_files, compose_window);
@@ -706,24 +722,17 @@ fn main() -> eframe::Result {
                     app.native_menu = std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none();
                 }
                 app.try_install_framework(&cc.egui_ctx)?;
-                // LightCraft Classic: settings from upstream LightCraft (same folder), from before Classic, or
-                // from a Classic build before the first-run reset start again as a first run, once: the old
-                // file is kept beside it, only the library and language carry over, and the demo photos a
-                // build seeded into the library go
-                let reset = prefs.as_ref().is_some_and(lightcraft_ui_egui::classic::needs_reset);
-                let fresh_settings = prefs.is_none() || reset;
+                // LightCraft Classic: a first run (no settings file of its own, or one due a reset) keeps only
+                // the library and machine choices of the earlier settings (see `carried` above)
+                let fresh_settings = prefs.is_none();
                 if let Some(ui) = prefs {
-                    if reset {
-                        keep_before_classic_reset();
-                        lightcraft_ui_egui::classic::carry_over(ui, &mut app.ui);
-                        match lightcraft_engine::demo::remove(&mut app.session) {
-                            Ok(0) => {}
-                            Ok(n) => log::info!("classic reset: {n} demo photos taken out of the library"),
-                            Err(e) => log::warn!("classic reset: the demo photos couldn't be taken out: {e}"),
-                        }
-                    } else {
-                        app.ui = ui;
-                    }
+                    app.ui = ui;
+                } else if let Some(earlier) = carried {
+                    lightcraft_ui_egui::classic::carry_over(earlier, &mut app.ui);
+                }
+                // LightCraft Classic never seeds demo photos: those an earlier build put in this library go
+                if !in_memory {
+                    lightcraft_ui_egui::classic::sweep_demo(&mut app.session);
                 }
                 // LightCraft Classic: a first run starts with the Classic theme, and a keymap with no
                 // keys of the user's own with Lightroom Classic's keys

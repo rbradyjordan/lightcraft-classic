@@ -1418,3 +1418,32 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
     assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(stderr.matches("quit: background work was still running past the exit wait").count(), 1, "{stderr}");
 }
+
+/// LightCraft Classic up to 0.22.0 wrote its theme into upstream LightCraft's `ui.json`, which upstream can't
+/// read (it would set the file aside and lose the library location): the theme is put back to Charcoal and
+/// nothing else in the file changes. A file with an upstream theme, or a damaged one, is left alone. The
+/// same file still gives a Classic first run its library (`shared_prefs_at`).
+#[test]
+fn classic_puts_upstreams_theme_back_and_reads_its_library() {
+    let d = dir("classic-shared");
+    let path = d.join("ui.json");
+    let saved = serde_json::json!({"seenVersion": "0.22.0", "unknownToUs": 7,
+        "settings": {"darkTheme": "classic", "classicLayout": true, "libraryPath": "/Volumes/Photos/Lib", "gpu": false}});
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let carried = prefs::shared_prefs_at(&path).expect("readable");
+    assert_eq!(carried.settings.library_path, "/Volumes/Photos/Lib");
+    assert!(!carried.settings.gpu);
+    prefs::repair_shared_prefs_at(&path);
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut expected = saved.clone();
+    expected["settings"]["darkTheme"] = "charcoal".into();
+    assert_eq!(after, expected);
+    // upstream's own theme, and a damaged file, stay byte for byte
+    for text in [br#"{"settings":{"darkTheme":"midnight"}}"#.as_slice(), br#"{"settings": {"darkTheme": "classic""#.as_slice()] {
+        std::fs::write(&path, text).unwrap();
+        prefs::repair_shared_prefs_at(&path);
+        assert_eq!(std::fs::read(&path).unwrap(), text);
+    }
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file left");
+    let _ = std::fs::remove_dir_all(&d);
+}

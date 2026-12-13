@@ -42,23 +42,80 @@ pub(crate) fn as_remembered(
 /// Windows maximizes a remembered maximized window once it shows (see [`as_remembered`]).
 pub(crate) const MAXIMIZE_LATER: bool = cfg!(target_os = "windows");
 
-/// `<config>/ui.json`, the saved UI state and app settings — `None` when nothing is read or
+/// LightCraft Classic's settings file. Upstream LightCraft keeps its own in `ui.json` in the same folder; Classic
+/// has a file of its own so neither app rewrites the other's (upstream drops Classic's fields and can't read
+/// Classic's theme, and a Classic first run must not count upstream's file as its own).
+pub(crate) const CLASSIC_PREFS: &str = "ui-classic.json";
+
+/// `<config>/ui-classic.json`, the saved UI state and app settings — `None` when nothing is read or
 /// written: `LIGHTCRAFT_NO_PREFS` (tests, scripts) or no home folder.
 pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
     if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
         return None;
     }
-    config_dir().map(|d| d.join("ui.json"))
+    config_dir().map(|d| d.join(CLASSIC_PREFS))
 }
 
-/// LightCraft Classic's first-run reset (`classic::needs_reset`) is about to replace the saved settings:
-/// keep a copy of them beside the file (`ui.json.before-classic`, or with the time when that is taken).
+/// `<config>/ui.json`: upstream LightCraft's settings, which LightCraft Classic up to 0.22.0 also wrote.
+fn shared_prefs_path() -> Option<std::path::PathBuf> {
+    prefs_path().map(|p| p.with_file_name("ui.json"))
+}
+
+/// The settings a first run of LightCraft Classic starts from when it has no file of its own yet: upstream
+/// LightCraft's (or Classic 0.22.0's) `ui.json`, read and never set aside or changed here, so only what
+/// `classic::carry_over` takes from it (the library, language, GPU and display choices) is used.
+pub(crate) fn shared_prefs() -> Option<UiState> {
+    shared_prefs_at(&shared_prefs_path()?)
+}
+
+pub(crate) fn shared_prefs_at(path: &std::path::Path) -> Option<UiState> {
+    let bytes = std::fs::read(path).ok()?;
+    match decode_saved_ui(&bytes) {
+        Ok((ui, _)) => Some(ui.sanitized()),
+        Err(e) => {
+            log::info!("first run: LightCraft's own settings (ui.json) aren't readable here ({e}); starting from defaults");
+            None
+        }
+    }
+}
+
+/// LightCraft Classic up to 0.22.0 saved its settings in upstream's `ui.json`, theme and all, and upstream
+/// can't read the Classic theme: it would set the whole file aside and lose the library location. Put the
+/// dark theme back to upstream's default there (nothing else changes). Not in a `--memory` session.
+pub(crate) fn repair_shared_prefs() {
+    if let Some(path) = shared_prefs_path() {
+        repair_shared_prefs_at(&path);
+    }
+}
+
+pub(crate) fn repair_shared_prefs_at(path: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(path) else { return };
+    let Ok(mut saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
+    let Some(theme) = saved.pointer_mut("/settings/darkTheme") else { return };
+    if theme.as_str() != Some("classic") {
+        return;
+    }
+    *theme = serde_json::Value::String("charcoal".into());
+    let Ok(text) = serde_json::to_vec_pretty(&saved) else { return };
+    let tmp = path.with_file_name("ui.json.classic-repair");
+    let wrote = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path));
+    match wrote {
+        Ok(()) => log::info!("LightCraft's own settings ({}) had the Classic theme, which it can't read: set back to Charcoal", path.display()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("LightCraft's own settings ({}) couldn't be repaired: {e}", path.display());
+        }
+    }
+}
+
+/// LightCraft Classic's settings reset (`classic::needs_reset`, raised `classic::SEED`) is about to replace
+/// them: keep a copy beside the file (`ui-classic.json.before-reset`, or with the time when that is taken).
 pub(crate) fn keep_before_classic_reset() {
     let Some(path) = prefs_path() else { return };
-    let mut keep = path.with_file_name("ui.json.before-classic");
+    let mut keep = path.with_file_name(format!("{CLASSIC_PREFS}.before-reset"));
     if keep.exists() {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        keep = path.with_file_name(format!("ui.json.before-classic-{secs}"));
+        keep = path.with_file_name(format!("{CLASSIC_PREFS}.before-reset-{secs}"));
     }
     match std::fs::copy(&path, &keep) {
         Ok(_) => log::info!("classic reset: the earlier settings are kept as {}", keep.display()),
@@ -66,9 +123,9 @@ pub(crate) fn keep_before_classic_reset() {
     }
 }
 
-/// The saved UI state and app settings (`<config>/ui.json`), if any, and a warning for the user
+/// The saved UI state and app settings (`<config>/ui-classic.json`), if any, and a warning for the user
 /// when the file exists but can't be used (issue #103): a damaged file is kept as
-/// `ui.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
+/// `ui-classic.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
 /// one that can't be read at all is not written this session (`keep_file`).
 ///
 /// A `--memory` session reads the settings (so it looks like the user's app) but writes nothing
@@ -126,7 +183,8 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
         }
         Err(e) => {
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let keep = path.with_file_name(format!("ui.json.corrupt-{secs}"));
+            let name = path.file_name().map_or_else(|| "ui.json".into(), |n| n.to_string_lossy().into_owned());
+            let keep = path.with_file_name(format!("{name}.corrupt-{secs}"));
             let kept = std::fs::rename(path, &keep);
             let what = match &kept {
                 Ok(()) => format!("it was kept as {}", keep.display()),

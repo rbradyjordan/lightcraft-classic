@@ -426,24 +426,52 @@ pub fn keymap() -> Keymap {
     KEYS.iter().map(|(id, key)| ((*id).to_string(), (*key).to_string())).collect()
 }
 
-/// The first-run reset LightCraft Classic gives saved settings (`AppSettings::classic_seed`). Raise it to
-/// start every installation's settings again as a first run once more.
+/// The first-run reset LightCraft Classic's own settings file (`ui-classic.json`) has had
+/// (`AppSettings::classic_seed`). Raise it to start every installation's settings again as a first run once
+/// more. (Since 0.22.1 Classic has a file of its own: upstream LightCraft's `ui.json`, which Classic up to
+/// 0.22.0 also wrote, is only read for what [`carry_over`] takes.)
 pub const SEED: u32 = 1;
 
-/// Saved settings Classic must start again as a first run: written by upstream LightCraft (it shares
-/// the settings folder), by a build from before Classic, or by a Classic build before the reset.
+/// Saved Classic settings that must start again as a first run: from before the current [`SEED`].
 pub fn needs_reset(ui: &crate::state::UiState) -> bool {
     ui.settings.classic_seed < SEED
 }
 
-/// Start `fresh` (a first run's settings) from `saved` settings that [`needs_reset`]: only which library
-/// to open and the language carry over, so the photos stay where they are; the look, panels, keys and
-/// the Setup Assistant are a first run's.
+/// Start `fresh` (a first run's settings) from earlier settings: Classic's own file due a reset ([`needs_reset`]),
+/// or upstream LightCraft's `ui.json` (also written by Classic up to 0.22.0). Only facts about the libraries and
+/// the machine carry over: which library to open and the recent ones, the language, the GPU and window
+/// compositing switches (one may be off because it crashed), the monitor profile, memory and preview limits,
+/// and the external editors. The look, panels, keys and the Setup Assistant are a first run's.
 pub fn carry_over(saved: crate::state::UiState, fresh: &mut crate::state::UiState) {
-    fresh.settings.library_path = saved.settings.library_path;
-    fresh.settings.recent_libraries = saved.settings.recent_libraries;
-    fresh.settings.at_launch = saved.settings.at_launch;
+    let (from, to) = (saved.settings, &mut fresh.settings);
+    to.library_path = from.library_path;
+    to.recent_libraries = from.recent_libraries;
+    to.recent_opened = from.recent_opened;
+    to.at_launch = from.at_launch;
+    to.gpu = from.gpu;
+    to.compose_window = from.compose_window;
+    to.display_profile = from.display_profile;
+    to.memory_mb = from.memory_mb;
+    to.preview_limit = from.preview_limit;
+    to.external_editor = from.external_editor;
+    to.external_file = from.external_file;
+    to.photocraft_path = from.photocraft_path;
+    to.photocraft_file = from.photocraft_file;
     fresh.language = saved.language;
+}
+
+/// LightCraft Classic never seeds demo photos; take out those an earlier build (upstream, or Classic up to
+/// 0.22.0) put in the library `session` just opened. Called at launch and on every library switch; does
+/// nothing to a library without them.
+pub fn sweep_demo(session: &mut lightcraft_engine::Session) {
+    if session.library.as_ref().is_none_or(|l| !l.on_disk) {
+        return;
+    }
+    match lightcraft_engine::demo::remove(session) {
+        Ok(0) => {}
+        Ok(n) => log::info!("{n} demo photos taken out of the library (LightCraft Classic starts libraries empty)"),
+        Err(e) => log::warn!("the demo photos couldn't be taken out of the library: {e}"),
+    }
 }
 
 /// What a first run of LightCraft Classic starts with: the Classic theme (dark) and layout, with

@@ -382,9 +382,17 @@ fn removing_the_demo_takes_its_photos_and_albums_and_spares_the_users_album() {
             album: Album { id: own, name: "Picks".into(), parent: None, folder: false, photos: vec![first], cover: None, smart: None, quick: false, order: None },
         })
         .unwrap();
+    // an empty album with a demo name may be the user's: it stays
+    let waiting = s.catalog.alloc_album_id();
+    s.catalog
+        .apply(Op::AddAlbum {
+            album: Album { id: waiting, name: "Night Sky".into(), parent: None, folder: false, photos: vec![], cover: None, smart: None, quick: false, order: None },
+        })
+        .unwrap();
     assert_eq!(remove(&mut s).unwrap(), demo);
     assert_eq!(s.catalog.photos().count(), 0);
-    let left: Vec<_> = s.catalog.albums().map(|a| (a.name.clone(), a.photos.len())).collect();
-    assert_eq!(left, [("Picks".to_string(), 0)], "only the user's own album stays, emptied");
+    let mut left: Vec<_> = s.catalog.albums().map(|a| (a.name.clone(), a.photos.len())).collect();
+    left.sort();
+    assert_eq!(left, [("Night Sky".to_string(), 0), ("Picks".to_string(), 0)], "only the user's own albums stay");
     assert_eq!(remove(&mut s).unwrap(), 0, "nothing left to take");
 }

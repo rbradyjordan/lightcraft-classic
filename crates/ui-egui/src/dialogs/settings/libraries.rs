@@ -95,6 +95,8 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
             Err(e) => Err(format!("{err}; reopening the previous library {} failed too: {e}", prev.display())),
         };
     }
+    // LightCraft Classic: demo photos an earlier build seeded into this library go
+    crate::classic::sweep_demo(&mut app.session);
     // Photo IDs are local to a catalog: pins cannot follow them into another library (a refused
     // or failed switch reopens the same catalog, so its pins stay).
     app.ui.reference = None;
