@@ -87,10 +87,22 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
                 .unwrap_or_default();
             MaskShape::ColorRange { samples, refine: f64_or(p, "refine", 50.0) }
         }
-        "object" => MaskShape::Object { hint: points(p, "points"), exclude: points(p, "exclude"), seg: seg_param(p), detail: vec![], edge: 0.0 },
-        "prompt" => {
-            MaskShape::Prompt { text: str_param(p, "text").unwrap_or_default().trim().to_string(), seg: seg_param(p), detail: vec![], edge: 0.0 }
-        }
+        // {points?, exclude?, box?: [x0, y0, x1, y1], edge?, feather?}: clicks, and a box round the object (Select Objects)
+        "object" => MaskShape::Object {
+            hint: points(p, "points"),
+            exclude: points(p, "exclude"),
+            seg: seg_param(p),
+            detail: vec![],
+            edge: f64_or(p, "edge", 0.0).clamp(-100.0, 100.0),
+            rect: rect_param(p, "box"),
+            feather: f64_or(p, "feather", 0.0).clamp(0.0, 100.0),
+        },
+        "prompt" => MaskShape::Prompt {
+            text: str_param(p, "text").unwrap_or_default().trim().to_string(),
+            seg: seg_param(p),
+            detail: if p.get("seg").is_some() { detail_param(p) } else { vec![] },
+            edge: 0.0,
+        },
         other => {
             return Err(bad(
                 c,
@@ -108,16 +120,34 @@ fn points(p: &Value, key: &str) -> Vec<Point> {
         .unwrap_or_default()
 }
 
+/// `[x0, y0, x1, y1]` (normalized, put in order and onto the photo) under `key`; `None` without one, or for a box
+/// with no area.
+fn rect_param(p: &Value, key: &str) -> Option<[f64; 4]> {
+    let a = p.get(key)?.as_array()?;
+    let v: Vec<f64> = a.iter().filter_map(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)).collect();
+    let [x0, y0, x1, y1] = v[..] else { return None };
+    let r = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+    (r[2] - r[0] > 1e-4 && r[3] - r[1] > 1e-4).then_some(r)
+}
+
 /// A segmentation passed in (`seg`: a stored or replayed AI mask; the model isn't needed).
 fn seg_param(p: &Value) -> Option<lightcraft_develop::SegMask> {
     p.get("seg").and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
+/// The finer patches along a stored selection's edge (`detail`, with its `seg`).
+fn detail_param(p: &Value) -> Vec<lightcraft_develop::SegMask> {
+    p.get("detail").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
 /// What a new AI shape still needs once it is added.
 enum Later {
     Nothing,
-    /// Background mode: these Object clicks are segmented on the worker.
-    Clicks(Vec<Point>, Vec<Point>),
+    /// Background mode (LightCraft Classic): the Vision or scene selection is found on its own thread; the mask is
+    /// added when found.
+    Vision(crate::classic_vision::VisionKind),
+    /// Background mode: these Object clicks (and box) are segmented on the worker.
+    Clicks(Vec<Point>, Vec<Point>, Option<[f64; 4]>),
     /// Background mode: the Describe selection is computed first; the mask is added when found.
     Text(String),
 }
@@ -141,6 +171,10 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
         }
         .filter(|k| k.ready());
         if let Some(kind) = kind {
+            // (the app: never wait for the model inside a click)
+            if background {
+                return Ok(Later::Vision(kind));
+            }
             match s.vision_shape(id, kind).map_err(ai_err)? {
                 Some(found) => {
                     *shape = found;
@@ -152,16 +186,18 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
     }
     match shape {
         MaskShape::Object { seg: Some(_), .. } | MaskShape::Prompt { seg: Some(_), .. } => {}
-        MaskShape::Object { hint, exclude, .. } if !hint.is_empty() && background => {
+        // (a box is a prompt too: Select Objects' box, or a brush stroke's bounds)
+        MaskShape::Object { hint, exclude, rect, .. } if (!hint.is_empty() || rect.is_some()) && background => {
             // refused here, not when the worker later fails at the model's limit after "pending"
             if hint.len() + exclude.len() > crate::segment::MAX_CLICKS {
                 return Err(ai_err(format!("an Object selection takes at most {} clicks", crate::segment::MAX_CLICKS)));
             }
             s.segmenter.require_model()?;
-            return Ok(Later::Clicks(std::mem::take(hint), std::mem::take(exclude)));
+            return Ok(Later::Clicks(std::mem::take(hint), std::mem::take(exclude), *rect));
         }
-        MaskShape::Object { hint, exclude, seg, .. } if !hint.is_empty() => {
-            *seg = Some(segment(s, |s| s.segment_clicks(id, &clicks_of(hint, exclude)))?);
+        MaskShape::Object { hint, exclude, seg, rect, .. } if !hint.is_empty() || rect.is_some() => {
+            let rect = *rect;
+            *seg = Some(segment(s, |s| s.segment_prompt(id, &clicks_of(hint, exclude), rect))?);
         }
         MaskShape::Object { .. } => {
             // the clicks come later: refuse an Object mask that could never be computed (no
@@ -189,9 +225,9 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
 
 /// Queue what a new AI component (component `comp` of mask `mask`) still needs.
 fn queue_later(s: &mut Session, later: Later, mask: u32, comp: usize, mut out: Value) -> Result<Value> {
-    if let Later::Clicks(hint, exclude) = later {
+    if let Later::Clicks(hint, exclude, rect) = later {
         let id = s.active().ok_or_else(|| ai_err("no active photo"))?;
-        segment(s, |s| s.segment_clicks_later(id, mask, comp, hint, exclude))?;
+        segment(s, |s| s.segment_clicks_later(id, mask, comp, hint, exclude, rect))?;
         out["pending"] = json!(true);
     }
     Ok(out)
@@ -311,13 +347,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; object/prompt: seg? a stored segmentation, no model needed), name?} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…], box? [x0,y0,x1,y1] (a box round the object), edge?, feather?; prompt: text; object/prompt: seg? a stored segmentation, no model needed), name?, partName? (the component's name), invert? (the component)} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
                 let mut shape = shape_from(&kind, p, "mask.add")?;
                 let later = resolve_ai(s, &mut shape, "mask.add")?;
                 let name = str_param(p, "name").map(str::to_string);
+                if let Later::Vision(kind) = later {
+                    s.vision_later(kind, None, "add", p).map_err(ai_err)?;
+                    return Ok(json!({"pending": true}));
+                }
                 if let Later::Text(text) = &later {
                     let id = s.active().ok_or_else(|| bad("mask.add", "no active photo"))?;
                     segment(s, |s| s.segment_text_later(id, None, "add", name, text))?;
@@ -330,7 +370,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     masks.push(Mask {
                         id: next,
                         name: name.unwrap_or_else(|| format!("Mask {next}")),
-                        components: vec![MaskComponent { name: str_param(p, "partName").map(str::to_string), op: MaskOp::Add, invert: false, shape }],
+                        components: vec![MaskComponent {
+                            name: str_param(p, "partName").map(str::to_string),
+                            op: MaskOp::Add,
+                            invert: bool_or(p, "invert", false),
+                            shape,
+                        }],
                         adjust,
                         ..Default::default()
                     });
@@ -359,6 +404,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let mut shape = shape_from(&kind, p, "mask.addComponent")?;
                 let later = resolve_ai(s, &mut shape, "mask.addComponent")?;
+                if let Later::Vision(kind) = later {
+                    let op = p.get("op").and_then(Value::as_str).unwrap_or("add");
+                    s.vision_later(kind, Some(mid), op, p).map_err(ai_err)?;
+                    return Ok(json!({"pending": true}));
+                }
                 if let Later::Text(text) = &later {
                     let op = p.get("op").and_then(Value::as_str).unwrap_or("add");
                     segment(s, |s| s.segment_text_later(id, Some(mid), op, None, text))?;
@@ -564,10 +614,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .iter()
                     .rposition(|x| matches!(x.shape, MaskShape::Object { .. }))
                     .ok_or_else(|| bad(c, "the mask has no Object selection (add one first)"))?;
-                let Some(MaskShape::Object { hint, exclude: ex, edge, .. }) = m.components.get(k).map(|x| &x.shape) else {
+                let Some(MaskShape::Object { hint, exclude: ex, edge, rect, feather, .. }) = m.components.get(k).map(|x| &x.shape) else {
                     return Err(bad(c, "not an Object component"));
                 };
-                let (mut hint, mut ex, edge) = (hint.clone(), ex.clone(), *edge);
+                let (mut hint, mut ex, edge, rect, feather) = (hint.clone(), ex.clone(), *edge, *rect, *feather);
                 // clicks still on their way to the model count too
                 if let Some(pending) = s.segmenter.pending_clicks().filter(|q| (q.photo, q.mask, q.comp) == (id, mid, k)) {
                     (hint, ex) = (pending.hint.clone(), pending.exclude.clone());
@@ -580,17 +630,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     hint.push(at)
                 }
-                if s.segmenter.background && !hint.is_empty() {
+                if s.segmenter.background && (!hint.is_empty() || rect.is_some()) {
                     let out = json!({"include": hint.len(), "exclude": ex.len(), "pending": true});
-                    segment(s, |s| s.segment_clicks_later(id, mid, k, hint, ex))?;
+                    segment(s, |s| s.segment_clicks_later(id, mid, k, hint, ex, rect))?;
                     return Ok(out);
                 }
-                let seg = if hint.is_empty() { None } else { Some(segment(s, |s| s.segment_clicks(id, &clicks_of(&hint, &ex)))?) };
+                let seg = if hint.is_empty() && rect.is_none() {
+                    None
+                } else {
+                    Some(segment(s, |s| s.segment_prompt(id, &clicks_of(&hint, &ex), rect))?)
+                };
                 let out = json!({"include": hint.len(), "exclude": ex.len()});
                 masks_edit(s, c, "Object Mask", |masks, _| {
                     let i = find(masks, mid, c)?;
                     if let Some(comp) = masks[i].components.get_mut(k) {
-                        comp.shape = MaskShape::Object { hint, exclude: ex, seg, detail: vec![], edge };
+                        comp.shape = MaskShape::Object { hint, exclude: ex, seg, detail: vec![], edge, rect, feather };
                     }
                     Ok(())
                 })?;
@@ -641,7 +695,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Mask Model Status",
             [],
             None,
-            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, analyzing, runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes, license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
+            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, analyzing, runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes (the installed model's files; the download's size when not installed), downloadBytes, license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
             super::always,
             |s, _| {
                 let g = &s.segmenter;
@@ -655,7 +709,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "analyzing": g.analyzing(),
                     "runOn": g.run_on().name(),
                     "backend": g.backend(),
-                    "sizeBytes": crate::segment::MODEL_BYTES,
+                    // what the installed model takes (SAM 2.1 when that is the folder in use); the download's size otherwise
+                    "sizeBytes": g.installed_bytes().unwrap_or(crate::segment::MODEL_BYTES),
+                    "downloadBytes": crate::segment::MODEL_BYTES,
                     "license": crate::segment::LICENSE_NAME,
                     "licenseUrl": crate::segment::LICENSE_URL,
                     "mirrors": g.mirrors().len(),

@@ -98,6 +98,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("REFINE_SAT", 1),
     ("CALIB", 1),
     ("CALIB_M", 9),
+    // the Calibration primaries ahead of the decode's tables (`calib_pre`): their table in `aux` at CALT_OFF
+    ("CALT", 1),
+    ("CALT_OFF", 1),
     ("SHADOW_TINT", 1),
     ("OUT_M", 9),
     ("OUT_Y", 3),
@@ -343,6 +346,10 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     if let Some((l, _)) = &fp.lut {
         aux.extend(l.data.iter().flatten());
     }
+    let calt_off = aux.len();
+    if let Some(t) = &fp.calib_pre {
+        aux.extend(t.floats());
+    }
     // the crystal grain's tables follow `aux` on the GPU without being part of it: they stay
     // resident between renders ([`crate::Gpu::grain_tables`]) and the render copies them in
     let mut sat_off = [0u32; 2];
@@ -453,6 +460,10 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     if let Some(m) = &fp.calib {
         p.b("CALIB", true);
         p.fs("CALIB_M", m.as_flattened());
+    }
+    if fp.calib_pre.is_some() {
+        p.b("CALT", true);
+        p.u("CALT_OFF", calt_off as u32);
     }
     p.f("SHADOW_TINT", fp.shadow_tint);
     p.fs("OUT_M", fp.to_out.as_flattened());

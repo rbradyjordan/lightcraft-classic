@@ -766,6 +766,41 @@ fn gpu_matches_cpu() {
     eprintln!("worst: mean {:.4} LSB, max {} LSB", worst.0, worst.1);
 }
 
+/// LightCraft Classic: the Calibration primaries ahead of a camera profile's tables (`calib_pre`) render the same on
+/// the GPU as on the CPU, the shadows tint and the channel mixer with them.
+#[test]
+fn calibration_ahead_of_the_tables_matches() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_raw::profile::{HsvTable, ProfileLook, ProfileTables};
+    let (h, sn, v) = (36, 8, 4);
+    let mut data = Vec::new();
+    for vi in 0..v {
+        for hi in 0..h {
+            for si in 0..sn {
+                let hue = (hi as f32 * 10.0).to_radians();
+                data.push([6.0 * (hue * 2.0).sin(), 1.0 + 0.15 * hue.cos() * si as f32 / 7.0, 1.0 - 0.03 * vi as f32 * si as f32 / 7.0]);
+            }
+        }
+    }
+    let look = HsvTable { hue_divisions: h, sat_divisions: sn, val_divisions: v, data, srgb_value: false };
+    let tables = ProfileTables::new(&ProfileLook { look_table: Some(look), ..Default::default() }, 0.5).expect("tables");
+    let decode_tables = Some(Arc::new(lightcraft_pipeline::calib_pre::DecodeTables::new(tables, 1.3)));
+    let info = SourceInfo { raw: true, decode_tables, ..Default::default() };
+    let src = scene(0, 960, 640);
+    let req = RenderRequest::fit(720, 720);
+    let mut s = DevelopSettings::default();
+    s.calibration.red_hue = 100.0;
+    s.calibration.green_sat = -60.0;
+    s.calibration.blue_hue = -45.0;
+    s.calibration.shadows_tint = -100.0;
+    check("calibration ahead of the tables", &src, &info, &s, &req);
+    s.channel_mixer.green.green = 70.0;
+    s.channel_mixer.green.red = 30.0;
+    check("calibration ahead of the tables + channel mixer", &src, &info, &s, &req);
+}
+
 /// Issue #523: a raw's clipped highlights rebuilt as the raw decode does it (fully clipped ones to the neutral of
 /// the colour model applied after them, here a look whose rows don't sum to one) stay neutral when darkened, on
 /// the GPU as on the CPU, and the two renders agree.

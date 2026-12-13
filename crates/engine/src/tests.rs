@@ -12,6 +12,7 @@ mod albums_local;
 mod autosync_wb;
 mod batch_sidebar;
 mod bursts;
+mod classic_shell;
 mod color;
 mod constrain_crop;
 mod crop_angle;
@@ -55,6 +56,7 @@ mod prefs;
 mod preset_ids;
 mod presets_scale;
 mod preview_prep;
+mod classic_previews;
 mod print;
 mod process;
 mod recheck;
@@ -2696,7 +2698,7 @@ fn ai_masks_without_the_model_explain_themselves() {
     assert!(!e.contains("invalid parameters"), "shown as is: {e}");
     assert!(s.develop_of(id).unwrap().masks.is_empty());
     // an empty Object component (as an older document may hold) still takes clicks
-    let shape = lightcraft_develop::MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+    let shape = lightcraft_develop::MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0, rect: None, feather: 0.0 };
     let mut d = (*s.develop_of(id).unwrap()).clone();
     d.masks.push(lightcraft_develop::Mask {
         id: 1,

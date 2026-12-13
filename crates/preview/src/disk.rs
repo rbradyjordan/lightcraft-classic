@@ -32,7 +32,7 @@
 //! (issue #1504).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lightcraft_raster::Rgba8;
@@ -40,6 +40,10 @@ use lightcraft_raster::Rgba8;
 use crate::Hash128;
 
 const QUALITY: u8 = 90;
+
+/// Pictures with a long edge up to this are thumbnails: they keep [`QUALITY`] whatever the view previews are stored at
+/// ([`DiskCache::set_quality`]).
+pub const THUMB_MAX_EDGE: usize = 600;
 
 /// What a cached thumbnail's file is named after its key: not a picture's ending, so that
 /// nothing that looks for the person's photos takes the cache for them.
@@ -87,6 +91,32 @@ pub struct DiskCache {
     read: Mutex<std::collections::HashSet<u128>>,
     /// Asked before anything in the folder is written, renamed or removed (issue #3240).
     gate: OnceLock<WriteGate>,
+    /// JPEG quality of the view previews written (pictures larger than [`THUMB_MAX_EDGE`]): [`QUALITY`] unless set
+    /// ([`Self::set_quality`], LightCraft Classic's Preview Quality).
+    quality: AtomicU8,
+}
+
+/// What [`DiskCache::shrink_large`] did: pictures made smaller, and the bytes that freed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shrunk {
+    pub shrunk: usize,
+    pub bytes_freed: u64,
+}
+
+/// What the cache holds, by kind ([`DiskCache::census`]): every file, and the view previews larger than a size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Census {
+    pub files: usize,
+    pub bytes: u64,
+    /// Pictures with a long edge up to [`THUMB_MAX_EDGE`].
+    pub thumbs: usize,
+    pub thumb_bytes: u64,
+    /// View previews up to the size asked about.
+    pub standard: usize,
+    pub standard_bytes: u64,
+    /// View previews larger than that (1:1 previews).
+    pub large: usize,
+    pub large_bytes: u64,
 }
 
 impl DiskCache {
@@ -100,7 +130,24 @@ impl DiskCache {
             writes: AtomicU64::new(0),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
+            quality: AtomicU8::new(QUALITY),
         }
+    }
+
+    /// The JPEG quality view previews are written at from now on (1–100; thumbnails stay at [`QUALITY`]). Files written
+    /// before stay as they are.
+    pub fn set_quality(&self, quality: u8) {
+        self.quality.store(quality.clamp(1, 100), Ordering::Relaxed);
+    }
+
+    /// The JPEG quality view previews are written at.
+    pub fn quality(&self) -> u8 {
+        self.quality.load(Ordering::Relaxed)
+    }
+
+    /// The quality `img` is written at: a thumbnail's [`QUALITY`], a view preview's [`Self::quality`].
+    fn quality_for(&self, img: &Rgba8) -> u8 {
+        if img.width.max(img.height) <= THUMB_MAX_EDGE { QUALITY } else { self.quality() }
     }
 
     pub fn dir(&self) -> &Path {
@@ -240,7 +287,7 @@ impl DiskCache {
         if !self.writable() {
             return false;
         }
-        let Some(bytes) = encode_jpeg(img) else { return false };
+        let Some(bytes) = encode_jpeg_q(img, self.quality_for(img)) else { return false };
         let p = self.path(key);
         let Some(parent) = p.parent() else { return false };
         // a folder the cache makes for itself says that it is a cache; one that was there
@@ -457,6 +504,99 @@ impl DiskCache {
         *self.total.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Lightroom's "Automatically Discard 1:1 Previews": every view preview whose long edge is over `above` and that was
+    /// not used for `unused_for` is made `to` pixels long (decoded, shrunk, written again under its key): the photo keeps
+    /// a standard preview, as Lightroom keeps it when it discards a 1:1. Dates are what a read leaves ([`STALE`]: a
+    /// read brings a file's date forward only after a week unused), so "unused for" is known to about a week.
+    /// `stop` is asked between files; `progress` is told (done, of). For a background thread: it reads every file's
+    /// header and decodes the large ones.
+    pub fn shrink_large(&self, above: usize, to: usize, unused_for: std::time::Duration, stop: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize)) -> Shrunk {
+        let mut out = Shrunk::default();
+        if !self.writable() || to == 0 || above < to {
+            return out;
+        }
+        let Some(files) = self.scan_until(stop) else { return out };
+        let now = std::time::SystemTime::now();
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let old: Vec<(PathBuf, u64)> = files
+            .into_iter()
+            .filter(|f| f.0.extension().is_some_and(|e| e == EXT))
+            .filter(|f| now.duration_since(f.2).is_ok_and(|d| d >= unused_for))
+            // (one read in this session is in use, whatever its date says)
+            .filter(|f| !key_of(&f.0).is_some_and(|k| read.contains(&k)))
+            .map(|f| (f.0, f.1))
+            .collect();
+        for (done, (path, len)) in old.iter().enumerate() {
+            if stop() || !self.may_go_on(done) {
+                break;
+            }
+            progress(done, old.len());
+            let Some((w, h)) = file_dims(path) else { continue };
+            if w.max(h) <= above {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            let Some(img) = decode_jpeg(&bytes) else { continue };
+            let s = to as f64 / w.max(h) as f64;
+            let (nw, nh) = (((w as f64 * s).round() as usize).max(1), ((h as f64 * s).round() as usize).max(1));
+            let small = shrink(&img, nw, nh);
+            let Some(bytes) = encode_jpeg_q(&small, self.quality_for(&small)) else { continue };
+            // (written as `put` writes: a new temp file renamed over the old one; the date stays the old one's, so the
+            // standard preview left is let go of first when the cache is full, as the 1:1 would have been)
+            let tmp = path.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
+            let _ = std::fs::remove_file(&tmp);
+            let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+                std::io::Write::write_all(&mut f, &bytes)?;
+                if let Ok(m) = std::fs::metadata(path).and_then(|m| m.modified()) {
+                    let _ = f.set_modified(m);
+                }
+                Ok(())
+            });
+            let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+            if written.is_err() || std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
+            if let Some(t) = total.as_mut() {
+                *t = t.saturating_sub(*len).saturating_add(bytes.len() as u64);
+            }
+            drop(total);
+            out.shrunk += 1;
+            out.bytes_freed = out.bytes_freed.saturating_add(len.saturating_sub(bytes.len() as u64));
+        }
+        progress(old.len(), old.len());
+        out
+    }
+
+    /// Count what the cache holds: thumbnails, view previews up to `standard_edge` and larger ones. Reads every file's
+    /// header: for a background thread. `None` when `stop` said so.
+    pub fn census(&self, standard_edge: usize, stop: &dyn Fn() -> bool) -> Option<Census> {
+        let files = self.scan_until(stop)?;
+        let mut c = Census::default();
+        for (i, (path, len, _)) in files.iter().enumerate() {
+            if i % 256 == 0 && stop() {
+                return None;
+            }
+            c.files += 1;
+            c.bytes += len;
+            match file_dims(path).map(|(w, h)| w.max(h)) {
+                Some(e) if e <= THUMB_MAX_EDGE => {
+                    c.thumbs += 1;
+                    c.thumb_bytes += len;
+                }
+                Some(e) if e > standard_edge => {
+                    c.large += 1;
+                    c.large_bytes += len;
+                }
+                _ => {
+                    c.standard += 1;
+                    c.standard_bytes += len;
+                }
+            }
+        }
+        Some(c)
+    }
+
     pub fn clear(&self) {
         if !self.writable() {
             return;
@@ -509,6 +649,46 @@ pub fn is_cache_file(shard: &str, name: &str) -> bool {
 
 /// Encode a thumbnail as the cache stores it (JPEG, RGB, 4:2:0).
 pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
+    encode_jpeg_q(img, QUALITY)
+}
+
+/// The size of the JPEG at `path`, from its headers.
+fn file_dims(path: &Path) -> Option<(usize, usize)> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    f.take(HEADER_BYTES).read_to_end(&mut head).ok()?;
+    jpeg_dims(&head)
+}
+
+/// `img` made `w × h` (smaller), each pixel the mean of the source pixels it covers.
+fn shrink(img: &Rgba8, w: usize, h: usize) -> Rgba8 {
+    let (sw, sh) = (img.width.max(1), img.height.max(1));
+    if img.data.len() < sw * sh {
+        return img.clone();
+    }
+    let mut out = Rgba8 { width: w, height: h, data: vec![[0, 0, 0, 255]; w * h] };
+    for y in 0..h {
+        let (y0, y1) = (y * sh / h, ((y + 1) * sh / h).max(y * sh / h + 1).min(sh));
+        for x in 0..w {
+            let (x0, x1) = (x * sw / w, ((x + 1) * sw / w).max(x * sw / w + 1).min(sw));
+            let mut acc = [0u32; 4];
+            for row in img.data[y0 * sw..y1 * sw].chunks_exact(sw) {
+                for p in &row[x0..x1] {
+                    for (a, v) in acc.iter_mut().zip(p) {
+                        *a += u32::from(*v);
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)).max(1) as u32;
+            out.data[y * w + x] = [(acc[0] + n / 2) / n, (acc[1] + n / 2) / n, (acc[2] + n / 2) / n, (acc[3] + n / 2) / n].map(|v| v.min(255) as u8);
+        }
+    }
+    out
+}
+
+/// [`encode_jpeg`] at `quality`.
+pub fn encode_jpeg_q(img: &Rgba8, quality: u8) -> Option<Vec<u8>> {
     if img.width == 0 || img.height == 0 || img.width > u16::MAX as usize || img.height > u16::MAX as usize {
         return None;
     }
@@ -517,7 +697,7 @@ pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
         rgb.extend_from_slice(&p[..3]);
     }
     let ic_img = craft_image_codecs::Image::from_u8(img.width as u32, img.height as u32, craft_image_codecs::ChannelLayout::Rgb, rgb).ok()?;
-    let opts = craft_image_codecs::EncodeOptions { jpeg_quality: QUALITY, jpeg_chroma_subsampling: true, ..Default::default() };
+    let opts = craft_image_codecs::EncodeOptions { jpeg_quality: quality, jpeg_chroma_subsampling: true, ..Default::default() };
     craft_image_codecs::encode(&ic_img, craft_image_codecs::Format::Jpeg, &opts).ok()
 }
 
@@ -576,4 +756,72 @@ pub fn decode_jpeg(bytes: &[u8]) -> Option<Rgba8> {
         _ => return None,
     };
     Some(Rgba8 { width: w, height: h, data })
+}
+
+#[cfg(test)]
+mod classic_tests {
+    //! LightCraft Classic: Preview Quality and Automatically Discard 1:1 Previews.
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lc-disk-classic-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A picture with detail (JPEG sizes depend on it).
+    fn picture(w: usize, h: usize, seed: u32) -> Rgba8 {
+        let mut x = seed.wrapping_mul(2_654_435_761).max(1);
+        let data = (0..w * h)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let v = ((i % w) as u32 * 3 + (i / w) as u32 * 2 + (x & 63)) as u8;
+                [v, v.wrapping_add(40), v.wrapping_mul(3), 255]
+            })
+            .collect();
+        Rgba8 { width: w, height: h, data }
+    }
+
+    #[test]
+    fn a_lower_preview_quality_writes_smaller_view_previews_and_leaves_thumbnails_alone() {
+        let d = dir("quality");
+        let c = DiskCache::new(&d, u64::MAX);
+        let view = picture(1600, 1000, 1);
+        let thumb = picture(512, 320, 2);
+        let size = |key: u128| std::fs::metadata(c.path(Hash128(key))).unwrap().len();
+        assert!(c.put(Hash128(1), &view) && c.put(Hash128(2), &thumb));
+        let (view_high, thumb_high) = (size(1), size(2));
+        c.set_quality(70);
+        assert!(c.put(Hash128(1), &view) && c.put(Hash128(2), &thumb));
+        assert!(size(1) < view_high * 9 / 10, "{} vs {view_high}", size(1));
+        assert_eq!(size(2), thumb_high, "thumbnails stay at the cache's own quality");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_large_preview_unused_for_long_is_shrunk_to_the_standard_size() {
+        let d = dir("shrink");
+        let c = DiskCache::new(&d, u64::MAX);
+        let big = picture(4000, 3000, 3);
+        assert!(c.put(Hash128(10), &big) && c.put(Hash128(11), &big) && c.put(Hash128(12), &picture(2048, 1536, 4)));
+        // one 1:1 preview unused for 40 days, the other used yesterday
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+        std::fs::File::options().write(true).open(c.path(Hash128(10))).unwrap().set_modified(old).unwrap();
+        let before = c.size();
+        let thirty = std::time::Duration::from_secs(30 * 24 * 3600);
+        let r = c.shrink_large(2560, 2048, thirty, &|| false, &|_, _| {});
+        assert_eq!(r.shrunk, 1, "{r:?}");
+        assert_eq!(c.dims(Hash128(10)), Some((2048, 1536)), "kept as a standard preview");
+        assert_eq!(c.dims(Hash128(11)), Some((4000, 3000)), "a recent one stays");
+        assert_eq!(c.dims(Hash128(12)), Some((2048, 1536)));
+        assert!(r.bytes_freed > 0);
+        assert_eq!(c.size(), before - r.bytes_freed, "the cache's total follows");
+        let modified = std::fs::metadata(c.path(Hash128(10))).unwrap().modified().unwrap();
+        assert!(modified <= old + std::time::Duration::from_secs(2), "the old date is kept, so it goes first when the cache is full");
+        let census = c.census(2560, &|| false).unwrap();
+        assert_eq!((census.files, census.large, census.standard), (3, 1, 2), "{census:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
 }

@@ -531,12 +531,29 @@ fn run_helper_with(
 impl Session {
     /// The Vision selection `kind` of photo `id`: `Ok(None)` when nothing was found.
     pub fn vision_seg(&mut self, id: PhotoId, kind: VisionKind) -> Result<Option<Selection>, String> {
+        self.vision_job(id, kind)?()
+    }
+
+    /// [`Session::vision_seg`] in two halves: what needs the session (the render job of the photo) is taken now, the
+    /// rest (the render, the helper or the scene model, the edge fit) is the returned work, which can run on another
+    /// thread so a click never waits for the model.
+    pub fn vision_job(&mut self, id: PhotoId, kind: VisionKind) -> Result<VisionWork, String> {
         if let VisionKind::Scene(k) = kind {
-            return Ok(self.scene_segs(id, &[k])?.pop().flatten());
+            let work = self.scene_job(id, vec![k])?;
+            return Ok(Box::new(move || Ok(work()?.pop().flatten())));
         }
         let helper = helper().ok_or("Select Subject needs the lcc-vision helper next to the app (macOS only)")?;
         let (_, d) = self.segment_key(id).ok_or("no such photo")?;
         let job = self.preview_job(id, FINE_EDGE, FINE_EDGE, false, &d).ok_or("no such photo")?;
+        Ok(Box::new(move || vision_work(job, helper, id, kind)))
+    }
+}
+
+/// The part of a Vision selection that needs no session ([`Session::vision_job`]).
+pub type VisionWork = Box<dyn FnOnce() -> Result<Option<Selection>, String> + Send>;
+
+fn vision_work(job: crate::media::RenderJob, helper: std::path::PathBuf, id: PhotoId, kind: VisionKind) -> Result<Option<Selection>, String> {
+    {
         let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select Subject: {e}"))?.image;
         let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
@@ -595,6 +612,9 @@ impl Session {
         logits.iter_mut().for_each(|v| *v *= sign);
         Ok(Some(Selection::from_fine(FINE_SIDE, &logits)))
     }
+}
+
+impl Session {
 
     /// The people of photo `id` one by one, from left to right, for the People panel: where each is and their face.
     /// Empty when Vision finds no one.

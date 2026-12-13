@@ -29,6 +29,7 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     }
     app.ui.note_right();
     let _ = app.session.end_interaction();
+    crate::classic::keys::track_crop(app);
 }
 
 /// `view.colorMixer`: the Color Mixer's tab, Adjust mode, HSL group and Color-mode band, each
@@ -555,6 +556,11 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             );
             Ok(Value::Null)
         }
+        "classic.saveQuick" => crate::classic::keys::save_quick(app),
+        "classic.newSnapshot" => crate::classic::keys::new_snapshot(app),
+        "classic.nextSetting" => crate::classic::keys::step_setting(app, 1),
+        "classic.previousSetting" => crate::classic::keys::step_setting(app, -1),
+        "classic.deleteRejected" => crate::classic::keys::delete_rejected(app),
         "view.gridToggle" => {
             app.ui.view = if app.ui.view == ViewMode::PhotoGrid { ViewMode::SquareGrid } else { ViewMode::PhotoGrid };
             Ok(Value::Null)
@@ -2009,8 +2015,12 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
         crate::panels::slideshow::end(app);
     } else if !app.ui.tool.is_empty() {
         app.ui.tool.clear();
+        // (Select Objects waiting for its stroke goes with its tool)
+        app.ui.pending_object = None;
     } else if app.ui.right == RightPanel::Crop && app.ui.view == ViewMode::Detail {
-        // Esc leaves the crop tool (the crop stays), as C does; the next Esc goes back
+        // Esc leaves the crop tool (the crop stays), as C does; the next Esc goes back. (LightCraft Classic: Esc
+        // cancels, as in Lightroom: the crop goes back to what the tool found)
+        crate::classic::keys::cancel_crop(app);
         panel(app, ctx, RightPanel::Crop, "Crop, Rotate, Geometry");
     } else if app.ui.view == ViewMode::People && app.ui.person_page.is_some() {
         app.ui.person_page = None;

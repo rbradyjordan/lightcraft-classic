@@ -24,6 +24,13 @@ pub fn release_free_memory() -> usize {
     }
 }
 
+/// Run the calling thread at the "utility" quality of service (macOS): the system then gives the performance cores
+/// to the user's own work first (LightCraft Classic's background preview builds). Does nothing elsewhere.
+pub fn utility_qos() {
+    #[cfg(target_os = "macos")]
+    macos::utility_qos();
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos {
@@ -31,6 +38,18 @@ mod macos {
         /// libSystem malloc: release free memory of `zone` (all zones when null) back to the
         /// system, up to `goal` bytes (0 = as much as possible). Returns the bytes released.
         fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        /// libSystem pthread (pthread/qos.h): set the calling thread's quality-of-service class.
+        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+    }
+
+    /// `QOS_CLASS_UTILITY` (sys/qos.h).
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+
+    pub fn utility_qos() {
+        // SAFETY: `pthread_set_qos_class_self_np` is a documented, thread-safe libSystem function that only changes
+        // the calling thread's scheduling class; it takes no pointers. A failure (an error code) leaves the thread
+        // as it was.
+        let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
     }
 
     pub fn release() -> usize {

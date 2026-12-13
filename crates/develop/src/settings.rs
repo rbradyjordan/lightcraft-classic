@@ -1326,6 +1326,13 @@ pub enum MaskShape {
         /// Edge −100..100: below 0 harder (a steeper transition), above 0 softer (feathered).
         #[serde(default, skip_serializing_if = "is_zero")]
         edge: f64,
+        /// The box drawn round the object (Select Objects' box mode, or a brush stroke's bounds), on the same
+        /// coordinates as `hint`: [x0, y0, x1, y1]. With it the model is prompted by the box and the clicks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<[f64; 4]>,
+        /// Feather 0..100: the selection's border blurred by up to 2% of the photo's long side more (Select Objects).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        feather: f64,
     },
     /// Everything a description names ("sky", "the red car": SAM 3 concept prompts); `seg` is
     /// the segmentation computed for it.

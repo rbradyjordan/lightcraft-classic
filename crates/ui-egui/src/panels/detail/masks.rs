@@ -438,6 +438,11 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         color_range_pick(app, ui, resp, map);
         return;
     }
+    // LightCraft Classic: Select Objects waiting for its stroke or box
+    if app.ui.tool == "object" && app.ui.pending_object.is_some() {
+        object_stroke_tool(app, ui, resp, map, d, clip);
+        return;
+    }
     if app.ui.tool == "object" {
         object_tool(app, ui, resp, map, d, &grips, clip);
         return;
@@ -698,7 +703,8 @@ fn object_marks(app: &LightcraftApp, p: &egui::Painter, map: &CanvasMap, d: &Dev
     for m in d.masks.iter().filter(|m| Some(m.id) == active) {
         let map = &map.for_mask(m.on_photo);
         for (k, c) in m.components.iter().enumerate() {
-            if let MaskShape::Object { hint, exclude, .. } = &c.shape {
+            // (a selection brushed or boxed with Select Objects shows no clicks, as Lightroom's)
+            if let MaskShape::Object { hint, exclude, rect: None, .. } = &c.shape {
                 let (hint, exclude) = match pending.as_ref().filter(|q| (q.mask, q.comp) == (m.id, k)) {
                     Some(q) => (&q.hint, &q.exclude),
                     None => (hint, exclude),
@@ -777,6 +783,208 @@ fn object_tool(
         }
     }
 }
+
+/// LightCraft Classic: what Select Objects has drawn and not yet sent goes (Reset, or the placeholder put away).
+pub(crate) fn forget_object_stroke(app: &mut LightcraftApp) {
+    if let Some(p) = app.ui.pending_object.as_mut() {
+        p.stroke.clear();
+    }
+}
+
+/// Lightroom's brush red for the Select Objects stroke.
+const OBJECT_RED: Color32 = Color32::from_rgb(230, 30, 30);
+
+/// LightCraft Classic's Select Objects, as Lightroom: brush over the object (a solid red stroke, Size its radius in
+/// points) or draw a box round it; on release the stroke becomes the prompt of an Object selection, a new mask or a
+/// component of the selected one ([`object_prompt`]). A click off the photo with nothing drawn puts it away.
+fn object_stroke_tool(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings, clip: Rect) {
+    let Some(pending) = app.ui.pending_object.clone() else { return };
+    // (a new mask is on the photo; a component goes into its mask's coordinates)
+    let map = &map.for_mask_id(d, pending.mask);
+    let boxed = app.ui.object_rect;
+    let r = app.ui.object_size.clamp(1.0, 100.0);
+    let mut canvas = ui.painter_at(clip);
+    if adjusting(app) {
+        canvas.set_invisible();
+    }
+    let p = &canvas;
+    if let Some(h) = resp.hover_pos() {
+        if boxed {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            p.circle_stroke(h, r, Stroke::new(2.0, Color32::from_black_alpha(140)));
+            p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
+        }
+    }
+    let press = click_press_origin(ui, resp.id);
+    let on_photo = |q: Pos2| map.rect.contains(q);
+    if let Some(q) = resp.interact_pointer_pos()
+        && (resp.drag_started() || resp.dragged() || resp.clicked())
+    {
+        let n = map.norm(q);
+        let n = [n.x, n.y];
+        let starting = resp.drag_started() || (resp.clicked() && pending.stroke.is_empty());
+        if let Some(po) = app.ui.pending_object.as_mut() {
+            if starting {
+                // a stroke starts on the photo, where it was pressed (a drag is seen a few points later)
+                let from = press.unwrap_or(q);
+                if press_in_clip(clip, Some(from)) && on_photo(from) {
+                    let f = map.norm(from);
+                    po.stroke = vec![[f.x, f.y]];
+                    if boxed || po.stroke.last() != Some(&n) {
+                        po.stroke.push(n);
+                    }
+                } else {
+                    po.stroke.clear();
+                }
+            } else if !po.stroke.is_empty() {
+                if boxed {
+                    po.stroke.truncate(1);
+                    po.stroke.push(n);
+                } else if po.stroke.last() != Some(&n) {
+                    po.stroke.push(n);
+                }
+            }
+        }
+    }
+    let stroke = app.ui.pending_object.as_ref().map(|p| p.stroke.clone()).unwrap_or_default();
+    let screen: Vec<Pos2> = stroke.iter().map(|q| map.screen(lightcraft_geom::Point::new(q[0], q[1]))).collect();
+    if boxed {
+        if let [a, b] = screen[..] {
+            let rect = Rect::from_two_pos(a, b);
+            p.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(230, 30, 30, 60));
+            dashed_rect(p, rect);
+        }
+    } else if !screen.is_empty() {
+        // one solid stroke: round ends and joints, so it reads as Lightroom's painted line
+        for q in &screen {
+            p.circle_filled(*q, r, OBJECT_RED);
+        }
+        for w in screen.windows(2) {
+            p.line_segment([w[0], w[1]], Stroke::new(2.0 * r, OBJECT_RED));
+        }
+    }
+    if resp.drag_stopped() || resp.clicked() {
+        if stroke.is_empty() {
+            // a click off the photo with nothing drawn: Select Objects is put away
+            if resp.clicked() && press.is_some_and(|q| !on_photo(q)) {
+                crate::panels::masking::drop_pending_object(app);
+            }
+            return;
+        }
+        // the brush's radius on the photo (0..1 of its long side)
+        let long = map.rect.width().max(map.rect.height()).max(1.0);
+        let radius = f64::from(r / long);
+        let Some((points, rect)) = object_prompt(&stroke, boxed, radius) else {
+            forget_object_stroke(app);
+            return;
+        };
+        let pending = app.ui.pending_object.take().unwrap_or(pending);
+        app.ui.tool.clear();
+        // its name: Object 1, Object 2… the first number no Object selection of the photo is named with
+        let taken: Vec<String> = d
+            .masks
+            .iter()
+            .flat_map(|m| &m.components)
+            .filter(|c| matches!(c.shape, MaskShape::Object { .. }))
+            .filter_map(|c| c.name.clone())
+            .collect();
+        let n = (1..).find(|n| !taken.iter().any(|t| *t == crate::i18n::tr_format!("Object {n}", n = n))).unwrap_or(1);
+        let mut params = json!({
+            "kind": "object",
+            "points": points,
+            "box": rect,
+            "edge": f64::from(app.ui.object_edge),
+            "feather": f64::from(app.ui.object_feather),
+            "invert": app.ui.object_invert,
+            "partName": crate::i18n::tr_format!("Object {n}", n = n),
+        });
+        let id = match &pending.op {
+            Some(op) => {
+                params["op"] = json!(op);
+                "mask.addComponent"
+            }
+            None => "mask.add",
+        };
+        match app.run_typed(id, params) {
+            Ok(_) => {
+                if let Some(mid) = app.session.active_mask {
+                    // one zoomed-in detail pass, once the selection is back
+                    app.ui.detail_due = Some((app.tick_now() + 1.0, mid));
+                }
+            }
+            Err(e) => app.ai_error(ui.ctx(), e, Some(("object", pending.op.as_deref().unwrap_or("new")))),
+        }
+    }
+}
+
+/// A rectangle drawn as Lightroom's marquee: white dashes over a dark line.
+fn dashed_rect(p: &egui::Painter, rect: Rect) {
+    let pts = vec![rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
+    p.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, Color32::from_black_alpha(200))));
+    p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, Color32::WHITE), 4.0, 4.0));
+}
+
+/// The prompt Select Objects sends for what was drawn (points on the photo, 0..1): the positive clicks and the box.
+/// A brush stroke gives up to [`OBJECT_STROKE_POINTS`] clicks spread along it by length, the first the stroke point
+/// nearest its centroid, and its bounds grown by the brush `radius`; a box gives its centre and itself. `None` for
+/// nothing drawn.
+fn object_prompt(stroke: &[[f64; 2]], boxed: bool, radius: f64) -> Option<(Vec<[f64; 2]>, [f64; 4])> {
+    let clamp = |b: [f64; 4]| [b[0].clamp(0.0, 1.0), b[1].clamp(0.0, 1.0), b[2].clamp(0.0, 1.0), b[3].clamp(0.0, 1.0)];
+    let first = *stroke.first()?;
+    if boxed {
+        let last = *stroke.last()?;
+        let b = clamp([first[0].min(last[0]), first[1].min(last[1]), first[0].max(last[0]), first[1].max(last[1])]);
+        // a box too small to hold anything: the click at its middle alone
+        let tiny = (b[2] - b[0]) < 1e-3 || (b[3] - b[1]) < 1e-3;
+        let centre = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+        let b = if tiny { clamp([centre[0] - radius, centre[1] - radius, centre[0] + radius, centre[1] + radius]) } else { b };
+        return Some((vec![centre], b));
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0], first[1]);
+    let (mut cx, mut cy) = (0.0, 0.0);
+    for q in stroke {
+        x0 = x0.min(q[0]);
+        y0 = y0.min(q[1]);
+        x1 = x1.max(q[0]);
+        y1 = y1.max(q[1]);
+        cx += q[0];
+        cy += q[1];
+    }
+    let k = stroke.len() as f64;
+    let (cx, cy) = (cx / k, cy / k);
+    let d2 = |q: &[f64; 2]| (q[0] - cx).powi(2) + (q[1] - cy).powi(2);
+    let centre = *stroke.iter().min_by(|a, b| d2(a).total_cmp(&d2(b)))?;
+    // the stroke's length, then points at equal steps along it
+    let seg: Vec<f64> = stroke.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()).collect();
+    let total: f64 = seg.iter().sum();
+    let mut points = vec![centre];
+    let more = OBJECT_STROKE_POINTS - 1;
+    if total > 1e-6 {
+        for i in 0..more {
+            let at = total * (i as f64 + 0.5) / more as f64;
+            let mut run = 0.0;
+            for (j, l) in seg.iter().enumerate() {
+                if run + l >= at {
+                    let t = if *l > 0.0 { (at - run) / l } else { 0.0 };
+                    let (a, b) = (stroke[j], stroke[j + 1]);
+                    let q = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    // (two clicks on one spot tell the model nothing more)
+                    if points.iter().all(|p: &[f64; 2]| (p[0] - q[0]).abs() + (p[1] - q[1]).abs() > 1e-4) {
+                        points.push(q);
+                    }
+                    break;
+                }
+                run += l;
+            }
+        }
+    }
+    Some((points, clamp([x0 - radius, y0 - radius, x1 + radius, y1 + radius])))
+}
+
+/// How many positive clicks a Select Objects brush stroke sends at most.
+const OBJECT_STROKE_POINTS: usize = 8;
 
 /// Brush tool: the cursor, the stroke being painted and its commit.
 fn brush_tool(
@@ -1325,5 +1533,38 @@ mod region_drag_tests {
         assert!(((moved.y1 - moved.y0) - 0.2).abs() < 0.02, "height kept: {moved:?}");
         assert!((moved.x0 - 0.3).abs() < 0.02 && (moved.y0 - 0.25).abs() < 0.02, "moved by the drag: {moved:?}");
         assert!(moved.x0 >= 0.0 && moved.y0 >= 0.0 && moved.x1 <= 1.0 && moved.y1 <= 1.0, "inside the photo: {moved:?}");
+    }
+}
+
+#[cfg(test)]
+mod object_prompt_tests {
+    use super::*;
+
+    /// A Select Objects brush stroke becomes a few clicks along it, the first at its middle, and the box round it
+    /// grown by the brush; a box becomes its centre and itself; nothing drawn, nothing sent.
+    #[test]
+    fn a_stroke_or_a_box_becomes_the_prompt() {
+        let stroke: Vec<[f64; 2]> = (0..40).map(|i| [0.2 + i as f64 * 0.01, 0.5 + (i as f64 * 0.2).sin() * 0.05]).collect();
+        let (points, rect) = object_prompt(&stroke, false, 0.02).unwrap();
+        assert!(points.len() <= OBJECT_STROKE_POINTS && points.len() >= 4, "{points:?}");
+        // the first click is a point of the stroke, near its middle
+        assert!(stroke.contains(&points[0]) && (points[0][0] - 0.395).abs() < 0.05, "{points:?}");
+        // every click on the stroke's path, inside the box, which holds the stroke and the brush round it
+        for p in &points {
+            assert!(p[0] >= rect[0] && p[0] <= rect[2] && p[1] >= rect[1] && p[1] <= rect[3]);
+        }
+        assert!((rect[0] - 0.18).abs() < 1e-9 && (rect[2] - 0.61).abs() < 1e-9, "{rect:?}");
+        // a box drawn from its bottom-right corner: put in order, its centre the click
+        let (points, rect) = object_prompt(&[[0.7, 0.8], [0.3, 0.2]], true, 0.02).unwrap();
+        assert_eq!(rect, [0.3, 0.2, 0.7, 0.8]);
+        assert!((points[0][0] - 0.5).abs() < 1e-9 && (points[0][1] - 0.5).abs() < 1e-9 && points.len() == 1);
+        // a box off the photo's edge stays on it
+        let (_, rect) = object_prompt(&[[-0.2, 0.1], [0.4, 1.3]], true, 0.02).unwrap();
+        assert_eq!(rect, [0.0, 0.1, 0.4, 1.0]);
+        // a click (one point): the click and a box the brush's size round it
+        let (points, rect) = object_prompt(&[[0.5, 0.5]], false, 0.05).unwrap();
+        assert_eq!(points, vec![[0.5, 0.5]]);
+        assert!((rect[0] - 0.45).abs() < 1e-9 && (rect[3] - 0.55).abs() < 1e-9);
+        assert!(object_prompt(&[], false, 0.02).is_none());
     }
 }

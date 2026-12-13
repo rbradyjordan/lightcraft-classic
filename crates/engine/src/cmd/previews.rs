@@ -42,6 +42,18 @@ pub struct PreviewBuild {
     /// Started by the background preparation ([`crate::prep`]): it yields to the photo on screen,
     /// and a build the user (or an import) asks for replaces it.
     pub background: bool,
+    /// LightCraft Classic (a preview policy in effect, [`Session::preview_policy`]): a background build that goes at the
+    /// app's pace ([`crate::prep::pace`]: paused while the user drags or types, light while they are around), renders on
+    /// its own low-priority threads ([`crate::prep::paced_pool`]), first sets aside the photos it would skip, and shows
+    /// a row only when there is something to render, counting only those ([`Self::to_render`]).
+    pub paced: bool,
+    /// Paced builds: the photos left to render once those already built, missing or online only were set aside
+    /// (known once [`Self::counted`]).
+    pub to_render: AtomicUsize,
+    /// Paced builds: the photos of [`Self::to_render`] gone through (rendered, failed, or made by another build).
+    pub rendered: AtomicUsize,
+    /// Paced builds: the photos were sorted out ([`Self::to_render`] is known).
+    pub counted: AtomicBool,
     /// The photos in build order (ids), and where the user is among them: the next photo built
     /// is the nearest one not built yet from there, in the direction of travel
     /// ([`PreviewBuild::focus_on`]).
@@ -68,6 +80,11 @@ impl PreviewBuild {
             "shared": self.shared.load(Ordering::Relaxed),
             "background": self.background,
             "error": self.error(),
+            "paced": self.paced,
+            "toRender": if self.paced && self.counted.load(Ordering::Relaxed) { json!(self.to_render.load(Ordering::Relaxed)) } else { Value::Null },
+            "rendered": self.rendered.load(Ordering::Relaxed),
+            "paused": self.paced && self.running() && crate::prep::paced_lanes(crate::prep::pace()) == 0,
+            "pace": if self.paced { json!(crate::prep::pace().name()) } else { Value::Null },
         })
     }
 
@@ -485,7 +502,7 @@ type PhotoJobs = (u64, Vec<RenderJob>);
 /// The photo's original is an online-only placeholder of a cloud folder ([`crate::cloud_files`]):
 /// the background preparation leaves it alone, since reading it downloads it. It is rendered when
 /// it is shown, or by a build asked for.
-fn online_only(jobs: &[RenderJob]) -> bool {
+pub(crate) fn online_only(jobs: &[RenderJob]) -> bool {
     jobs.first().is_some_and(|j| match &j.origin {
         lightcraft_catalog::Source::File { path } => crate::cloud_files::path_is_placeholder(std::path::Path::new(path)),
         _ => false,
@@ -496,9 +513,17 @@ fn online_only(jobs: &[RenderJob]) -> bool {
 /// background preparation leaves it alone, as it does an online-only one. Counted as failed, each of them kept the
 /// view from ever being remembered as prepared, so a library with one missing photo was gone over at every launch.
 /// It is rendered (and its failure shown) when it is on screen, or by a build asked for.
-fn original_missing(jobs: &[RenderJob]) -> bool {
+pub(crate) fn original_missing(jobs: &[RenderJob]) -> bool {
     jobs.first().is_some_and(|j| match &j.origin {
         lightcraft_catalog::Source::File { path } => !std::path::Path::new(path).exists(),
+        _ => false,
+    })
+}
+
+/// The photo's original is a file the library's availability checks already found missing (no file system call).
+fn known_missing(s: &Session, id: lightcraft_catalog::PhotoId) -> bool {
+    s.catalog.photo(id).is_some_and(|p| match &p.source {
+        lightcraft_catalog::Source::File { path } => s.media.availability.exists(path) == Some(false),
         _ => false,
     })
 }
@@ -508,14 +533,75 @@ fn original_missing(jobs: &[RenderJob]) -> bool {
 /// Getting photos ready).
 fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>, lanes: usize, force: bool) {
     let total = jobs.len();
-    let queue = std::sync::Mutex::new(jobs.into_iter().map(Some).collect::<Vec<_>>());
-    let work = || {
+    run_queue(jobs.into_iter().map(Some).collect(), total, state, task, lanes, force);
+}
+
+/// LightCraft Classic: a paced build ([`PreviewBuild::paced`]). The photos it would skip (previews there, original
+/// missing or online only) are set aside first, from file headers, on this worker thread; then its row (made with
+/// `row`, if given) shows only the photos left to render, and none at all when nothing is left: "Preparing photos 4059
+/// of 4334" counted every photo of the view, most of them skipped. The photos render as the pace allows
+/// ([`crate::prep::wait_for_turn`]) on the paced pool.
+fn run_paced(jobs: Vec<PhotoJobs>, state: &PreviewBuild, row: Option<(&crate::activity::Activity, &'static str, &'static str)>, force: bool) {
+    let total = jobs.len();
+    let mut skipped = 0usize;
+    let queue: Vec<Option<PhotoJobs>> = jobs
+        .into_iter()
+        .map(|(id, j)| {
+            if !force && (already_built(&j) || original_missing(&j) || online_only(&j)) {
+                skipped += 1;
+                None
+            } else {
+                Some((id, j))
+            }
+        })
+        .collect();
+    let to_render = total - skipped;
+    state.skipped.fetch_add(skipped, Ordering::Relaxed);
+    state.done.fetch_add(skipped, Ordering::Relaxed);
+    state.to_render.store(to_render, Ordering::Relaxed);
+    state.counted.store(true, Ordering::Release);
+    if to_render == 0 || state.cancel.load(Ordering::Relaxed) {
+        state.finished.store(true, Ordering::Release);
+        return;
+    }
+    let task = row.map(|(activity, kind, label)| {
+        let t = activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
+        t.progress(0, to_render as u64);
+        t
+    });
+    run_queue(queue, total, state, task.as_ref(), crate::prep::paced_lanes(crate::prep::Pace::Full), force);
+}
+
+/// The lanes of a build over `queue` (`total` photos in all). A paced build's lanes take turns as its pace allows; a
+/// background one waits while the photo on screen is made.
+fn run_queue(queue: Vec<Option<PhotoJobs>>, total: usize, state: &PreviewBuild, task: Option<&TaskGuard>, lanes: usize, force: bool) {
+    let queue = std::sync::Mutex::new(queue);
+    let to_render = state.to_render.load(Ordering::Relaxed);
+    let progress = |done: usize| {
+        if let Some(task) = task {
+            if state.paced {
+                let n = state.rendered.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                task.progress(n as u64, to_render as u64);
+            } else {
+                task.progress(done as u64, total as u64);
+            }
+        } else if state.paced {
+            state.rendered.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let work = |lane: usize| {
         loop {
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            // the background preparation waits while the photo on screen is being made
-            if state.background && crate::prep::wait_for_foreground(&state.cancel) {
+            // a paced build goes as the user's pace allows; the background preparation waits while the photo on
+            // screen is being made
+            if state.paced {
+                let nothing_left = || queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().all(Option::is_none);
+                if crate::prep::wait_for_turn(lane, &state.cancel, &nothing_left) {
+                    break;
+                }
+            } else if state.background && crate::prep::wait_for_foreground(&state.cancel) {
                 break;
             }
             let next = {
@@ -536,17 +622,22 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if !force && shared && (held.is_none() || already_built(&photo_jobs)) {
                     state.shared.fetch_add(1, Ordering::Relaxed);
                     let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                    if let Some(task) = task {
-                        task.progress(done as u64, total as u64);
-                    }
+                    progress(done);
                     continue;
                 }
                 #[cfg(test)]
                 if let Some(gate) = &state.gate {
                     gate.enter();
                 }
-                let outcome =
-                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force)).unwrap_or(Some(false));
+                let render = || crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force));
+                // (a paced build's photo renders on the low-priority pool: its decode and develop fan out there, not
+                // on the pool the loupe and the sliders use)
+                let pool = if state.paced { crate::prep::paced_pool(crate::prep::pace()) } else { None };
+                let outcome = match pool {
+                    Some(pool) => pool.install(render),
+                    None => render(),
+                }
+                .unwrap_or(Some(false));
                 let Some(ok) = outcome else { break };
                 if !ok {
                     state.failed.fetch_add(1, Ordering::Relaxed);
@@ -556,25 +647,32 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 break;
             }
             let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-            if let Some(task) = task {
-                task.progress(done as u64, total as u64);
-            }
+            progress(done);
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|sc| {
         for k in 1..lanes.max(1) {
             // a lane that can't start leaves its photos to the others (and to this thread)
-            if std::thread::Builder::new().name(format!("previews-{k}")).spawn_scoped(sc, work).is_err() {
+            let work = &work;
+            let lane = move || {
+                if state.paced {
+                    crate::prep::run_background_hook();
+                } else if state.background {
+                    crate::prep::background_thread();
+                }
+                work(k)
+            };
+            if std::thread::Builder::new().name(format!("previews-{k}")).spawn_scoped(sc, lane).is_err() {
                 break;
             }
         }
-        work();
+        work(0);
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = lanes;
-        work();
+        work(0);
     }
     state.finished.store(true, Ordering::Release);
 }
@@ -582,6 +680,11 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
 /// The long edge a standard preview is built at: [`STANDARD_EDGE`], or what the loupe asks for
 /// on this screen when that is more ([`Session::loupe_edge`]), so the loupe finds what was built.
 pub fn standard_edge(s: &Session) -> usize {
+    // LightCraft Classic: the Standard Preview Size of the library's preview settings (Catalog Settings), a fixed size,
+    // so the previews built (and the views remembered as prepared) don't follow every change of the window
+    if let Some(policy) = s.preview_policy() {
+        return policy.standard_edge(s.preview_display_edge());
+    }
     STANDARD_EDGE.max(s.loupe_edge.min(8192))
 }
 
@@ -597,6 +700,12 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false);
     let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
+    // LightCraft Classic: a background build under a preview policy goes at the app's pace (`pace`: for scripts and
+    // the CLI, which have no window to judge it from)
+    let paced = background && s.preview_policy().is_some();
+    if let Some(pace) = str_param(p, "pace") {
+        crate::prep::set_pace(crate::prep::Pace::parse(pace).ok_or_else(|| bad(C, format!("unknown pace `{pace}` (pause|light|normal|full)")))?);
+    }
     // (`row: false`: the job that asked shows the progress in its own row)
     let row = p.get("row").and_then(Value::as_bool).unwrap_or(true);
     let queue = queue_param(p);
@@ -620,6 +729,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, REFUSED));
     }
     s.fit_disk_cache();
+    s.sync_preview_quality();
     // explicit ids, else the selected photos (more than one: as the menu says), else everything in
     // view (a single photo selected is the one open, not a choice of photos: "Visible" in the menu)
     let ids = if p.get("ids").is_some() || p.get("id").is_some() || (!background && s.selection.ids.len() > 1) {
@@ -630,13 +740,20 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     if queue && let Some(queued) = wait_in_line(s, C, p, "", busy, &request_for(C, p, &ids)) {
         return queued;
     }
+    // LightCraft Classic: the background preparation leaves out the photos whose original is known to be missing (it
+    // skips them anyway), so its count is of the photos it will make
+    let ids: Vec<lightcraft_catalog::PhotoId> = if background && crate::classic_defaults::classic_on() {
+        ids.into_iter().filter(|id| !known_missing(s, *id)).collect()
+    } else {
+        ids
+    };
     let jobs: Vec<PhotoJobs> = ids.iter().map(|id| (id.0, jobs_for(s, *id, edge))).filter(|j| !j.1.is_empty()).collect();
     // the background build stays the session's until this one has started (a worker that can't
     // start leaves it running and in place: CodeRabbit on #3544)
     let previous = s.preview_build.clone();
     let order = jobs.iter().map(|j| j.0).collect();
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), background, order, ..Default::default() };
+    let mut build_state = PreviewBuild { total: jobs.len(), background, paced, order, ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = gate;
@@ -646,15 +763,24 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         state.focus_on(lightcraft_catalog::PhotoId(at), p.get("backward").and_then(Value::as_bool).unwrap_or(false));
     }
     set_current(s, state.clone());
-    let run = Running { task: row.then(|| task_for(s, &state)), state: state.clone() };
+    // (a paced build makes its row on its worker, once it knows there is something to render)
+    let run = Running { task: (row && !paced).then(|| task_for(s, &state)), state: state.clone() };
+    let paced_row = (row && paced).then(|| (s.activity.clone(), row_of(state.what, true)));
     // the background preparation leaves most of the machine to the photo on screen and the user
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
+    let go = move |run: Running| {
+        if paced {
+            run_paced(jobs, &run.state, paced_row.as_ref().map(|(a, (kind, label))| (a, *kind, *label)), force);
+        } else {
+            run_all(jobs, &run.state, run.task.as_ref(), lanes, force);
+        }
+    };
     if wait {
         if let Some(cancel) = gives_way {
             cancel.store(true, Ordering::Relaxed);
         }
-        run_all(jobs, &run.state, run.task.as_ref(), lanes, force);
+        go(run);
         return Ok(state.json());
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -665,11 +791,24 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
             drop(run);
             Err(std::io::Error::other("no thread (test)"))
         } else {
-            std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force))
+            std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || {
+                if paced {
+                    crate::prep::run_background_hook();
+                } else if background {
+                    crate::prep::background_thread();
+                }
+                go(run)
+            })
         };
         #[cfg(not(test))]
-        let started =
-            std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force));
+        let started = std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || {
+            if paced {
+                crate::prep::run_background_hook();
+            } else if background {
+                crate::prep::background_thread();
+            }
+            go(run)
+        });
         if let Err(e) = started {
             // never started: not left "running", which would hold every later build back, and the
             // build it was to replace carries on

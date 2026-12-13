@@ -147,6 +147,8 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         })),
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
+        "toast": app.ui.toast.as_ref().map(|t| t.0.as_str()),
+        "dialog": crate::dialogs::open_title(app),
         "copied": app.copied,
         "notices": app.notices,
         "quitPrompt": app.quit_prompt.as_ref().map(crate::QuitPrompt::text),
@@ -797,6 +799,14 @@ pub(crate) fn gesture_events_at(
     match method {
         "ui.clickWidget" | "ui.dragWidget" | "ui.hoverWidget" => {
             let Some(id) = s("id") else { return Err("missing `id`".into()) };
+            // Classic's Create New Mask rows live in a menu: with it shut, `maskNew:<kind>` still picks the row
+            if method == "ui.clickWidget"
+                && widget_rect(app, id).is_none()
+                && let Some(create) = widget_rect(app, "maskCreate")
+                && crate::panels::masking::queue_classic_new(ctx, id)
+            {
+                return Ok(GestureOutcome::done(json!({"rect": rect_json(create), "via": "maskCreate"})));
+            }
             let Some(r) = widget_rect(app, id) else { return Err(format!("no widget `{id}` on screen (see ui.widgets)")) };
             let m = modifiers(p);
             let (fx, fy) = (f("fx").unwrap_or(0.5), f("fy").unwrap_or(0.5));
@@ -895,6 +905,10 @@ pub(crate) fn gesture_events_at(
                 "up" => (false, true),
                 other => return Err(format!("ui.key: action {other:?} (press, down or up)")),
             };
+            // {capsLock: true}: as if Caps Lock were on (LightCraft Classic's auto advance)
+            if p.get("capsLock").and_then(Value::as_bool) == Some(true) {
+                app.classic_keys.caps_once = true;
+            }
             for pressed in [down.then_some(true), up.then_some(false)].into_iter().flatten() {
                 app.synthetic.push(egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: m });
             }

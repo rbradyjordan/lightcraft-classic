@@ -105,9 +105,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     } else {
         stock_top(app, ui, &d, &t);
     }
+    // LightCraft Classic: Select Objects waiting for its stroke shows its own section (for a new mask, over the
+    // greyed "No Mask Selected")
+    let pending = if classic { app.ui.pending_object.clone() } else { None };
+    if pending.as_ref().is_some_and(|p| p.op.is_none()) {
+        classic_object_section(app, ui, &t);
+        classic_no_mask(ui, &t);
+        ui.add_space(30.0);
+        return;
+    }
     let Some(mid) = app.session.active_mask else { return };
     let Some(m) = d.masks.iter().find(|m| m.id == mid).cloned() else { return };
-    if classic {
+    if pending.is_some() {
+        classic_object_section(app, ui, &t);
+    } else if classic {
         classic_component(app, ui, &m, &t);
     } else {
         stock_components(app, ui, &m, &t);
@@ -133,6 +144,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if classic {
         let amt = ControlSpec { id: "amount", label: "Amount", section: Section::Light, min: 0.0, max: 200.0, default: 100.0, step: 1.0, decimals: 0, track: Track::Plain };
         classic_local_row(app, ui, (id, m.id), &amt, m.adjust.amount);
+        reset_sliders_line(ui, &t);
         ui.add_space(4.0);
     }
     // (Lens Blur has its own block below)
@@ -455,59 +467,235 @@ fn new_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, label: &st
     }
 }
 
-/// What Create New Mask offers under the Classic shell, in Lightroom's order: (kind, name, key), `---` a rule.
-fn classic_kinds() -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut v = vec![("subject", "Select Subject", ""), ("sky", "Select Sky", ""), ("background", "Select Background", "")];
+/// A row of LightCraft Classic's Create New Mask menu, which Add, Subtract and Intersect offer too.
+enum MenuRow {
+    Item { kind: &'static str, label: &'static str, key: &'static str, enabled: bool },
+    Sep,
+    /// Select Landscape ▸ and its classes ([`LANDSCAPE`]).
+    Landscape,
+}
+
+/// Select Landscape's classes, as the brief lists Lightroom's: (kind, name). `land:sky` is the scene model's sky.
+const LANDSCAPE: [(&str, &str); 7] = [
+    ("land:mountains", "Mountains"),
+    ("land:architecture", "Architecture"),
+    ("land:vegetation", "Vegetation"),
+    ("land:water", "Water"),
+    ("land:natural ground", "Natural Ground"),
+    ("land:artificial ground", "Artificial Ground"),
+    ("land:sky", "Sky"),
+];
+
+/// What Create New Mask offers under the Classic shell (`op` "new"), or Add / Subtract / Intersect (`op`), in
+/// Lightroom's order with its keys; LightCraft Classic's own Select Text and Describe… come last, under a rule.
+/// Face and body parts are not listed: Select People offers them.
+fn classic_rows(op: &str) -> Vec<MenuRow> {
     let vision = lightcraft_engine::classic_vision::available();
+    let sam = lightcraft_engine::segment::Segmenter::AVAILABLE;
+    let item = |kind, label, key| MenuRow::Item { kind, label, key, enabled: true };
+    let mut v = vec![item("subject", "Select Subject", ""), item("sky", "Select Sky", ""), item("background", "Select Background", "")];
     if vision {
-        v.push(("people", "Select People", ""));
-        v.push(("text", "Select Text", ""));
+        v.push(item("people", "Select People", ""));
     }
-    v.push(("---", "", ""));
-    if lightcraft_engine::segment::Segmenter::AVAILABLE {
-        v.push(("object", "Select Objects", ""));
-        v.push(("prompt", "Describe…", ""));
-    }
-    v.extend([("brush", "Brush", "(K)"), ("linear", "Linear Gradient", "(M)"), ("radial", "Radial Gradient", "(Shift + M)"), ("---", "", "")]);
-    v.extend([("colorRange", "Color Range", "(Shift + J)"), ("luminanceRange", "Luminance Range", "(Shift + Q)")]);
-    // Lightroom's Landscape masks, with the scene model installed
+    v.push(MenuRow::Sep);
     if lightcraft_engine::classic_scene::scene_installed() {
-        v.push(("---", "", ""));
-        v.extend([
-            ("land:mountains", "Mountains", ""),
-            ("land:architecture", "Architecture", ""),
-            ("land:vegetation", "Vegetation", ""),
-            ("land:water", "Water", ""),
-            ("land:natural ground", "Natural Ground", ""),
-            ("land:artificial ground", "Artificial Ground", ""),
-        ]);
+        v.push(MenuRow::Landscape);
+    }
+    if sam {
+        v.push(item("object", "Select Objects", ""));
+    }
+    // painting only adds or erases
+    if op != "intersect" {
+        v.push(item("brush", "Brush", "(K)"));
+    }
+    v.extend([item("linear", "Linear Gradient", "(M)"), item("radial", "Radial Gradient", "(Shift + M)"), MenuRow::Sep]);
+    v.extend([item("colorRange", "Color Range", "(Shift + J)"), item("luminanceRange", "Luminance Range", "(Shift + Q)")]);
+    // (a Depth Range mask renders nothing yet: listed as Lightroom lists it, not offered)
+    v.push(MenuRow::Item { kind: "depthRange", label: "Depth Range", key: "(Shift + D)", enabled: false });
+    if vision || sam {
+        v.push(MenuRow::Sep);
     }
     if vision {
-        v.push(("---", "", ""));
-        v.extend([
-            ("part:face skin", "Face Skin", ""),
-            ("part:teeth", "Teeth", ""),
-            ("part:iris and pupil", "Iris and Pupil", ""),
-            ("part:eye sclera", "Eye Sclera", ""),
-            ("part:lips", "Lips", ""),
-            ("part:eyebrows", "Eyebrows", ""),
-            ("part:hair", "Hair", ""),
-        ]);
+        v.push(item("text", "Select Text", ""));
+    }
+    if sam {
+        v.push(item("prompt", "Describe…", ""));
     }
     v
 }
 
-fn kind_icon(kind: &str) -> Icon {
+/// LightCraft Classic's Create New Mask menu (`op` "new") or the menu of Add / Subtract / Intersect (`op`): a glyph
+/// before each row as Lightroom draws them, its key after, Select Landscape a submenu. Rows publish `maskNew:<kind>`
+/// (and the older `maskMenu:new:<kind>`) or `maskComp:<op>:<kind>`; the submenu row is `maskLandscape` /
+/// `maskComp:<op>:landscape`. `scope` tells this menu's rows from another's.
+fn classic_create_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: impl std::hash::Hash + std::fmt::Debug + Copy) {
+    use crate::classic::mask_icons::{Glyph, MaskIcon, of_kind};
+    use craft::ui::primitives::IconSpec;
+    let ids = |kind: &str| -> Vec<String> {
+        if op == "new" { vec![format!("maskNew:{kind}"), format!("maskMenu:new:{kind}")] } else { vec![format!("maskComp:{op}:{kind}")] }
+    };
+    // (Select Landscape's classes are words alone, as Lightroom lists them)
+    let row = |ui: &mut egui::Ui, kind: &str, label: &str, key: &str, enabled: bool| -> bool {
+        let glyph = Glyph(of_kind(kind));
+        let enabled = enabled && ui.is_enabled();
+        let mut item = MenuItem::new(menu_label(label).to_owned()).id_salt(("classic-mask-menu", scope, op, kind)).enabled(enabled);
+        if !kind.starts_with("land:") {
+            item = item.icon(IconSpec::glyph(&glyph));
+        }
+        if !key.is_empty() {
+            item = item.shortcut(key.to_owned());
+        }
+        let shown = item.show(ui);
+        if measuring(ui) {
+            return false;
+        }
+        // (a menu fading out after it closed publishes nothing)
+        if crate::widgets::on_live_layer(&shown.response) {
+            for id in ids(kind) {
+                crate::widgets::register_response(id, shown.response.rect, &shown.response);
+            }
+        }
+        enabled && shown.ran
+    };
+    let mut picked: Option<(&'static str, &'static str)> = None;
+    for r in classic_rows(op) {
+        match r {
+            MenuRow::Sep => {
+                craft::ui::display::Divider::horizontal().show(ui);
+            }
+            MenuRow::Item { kind, label, key, enabled } => {
+                if row(ui, kind, label, key, enabled) {
+                    picked = Some((kind, label));
+                }
+            }
+            MenuRow::Landscape => {
+                let mut sub = None;
+                let head = Menu::submenu_row_enabled(ui, menu_label("Select Landscape").to_owned(), ui.is_enabled(), |ui, _| {
+                    for (kind, label) in LANDSCAPE {
+                        if row(ui, kind, label, "", true) {
+                            sub = Some((kind, label));
+                        }
+                    }
+                });
+                if !measuring(ui) {
+                    // the framework's submenu row takes no icon: the glyph goes in the icon column the other rows share
+                    let r = head.response.rect;
+                    let at = Rect::from_center_size(pos2(r.left() + CLASSIC_MENU_ICON_X, r.center().y), vec2(18.0, 18.0));
+                    let ink = if ui.is_enabled() { egui::Color32::from_gray(0xc8) } else { egui::Color32::from_gray(0x80) };
+                    crate::classic::mask_icons::paint(ui.painter(), at, MaskIcon::Landscape, ink);
+                    if crate::widgets::on_live_layer(&head.response) {
+                        let id = if op == "new" { "maskLandscape".to_string() } else { format!("maskComp:{op}:landscape") };
+                        crate::widgets::register_response(id, r, &head.response);
+                    }
+                }
+                if sub.is_some() {
+                    picked = sub;
+                }
+            }
+        }
+    }
+    let Some((kind, label)) = picked else { return };
+    let ctx = ui.ctx().clone();
+    if op == "new" {
+        new_mask(app, &ctx, kind, menu_label(label));
+    } else {
+        component_pick(app, &ctx, op, kind, menu_label(label));
+    }
+}
+
+/// Where a `maskNew:<kind>` asked for while the Classic Create New Mask menu is shut waits for the panel's next pass.
+fn queued_new_id() -> egui::Id {
+    egui::Id::unique("classic-mask-new-queued")
+}
+
+/// `ui.clickWidget maskNew:<kind>` (or `maskMenu:new:<kind>`) when the Classic Create New Mask menu is shut: the row
+/// is not on screen, so the pick is queued as if the menu had been opened and the row clicked. `false` when the
+/// Classic Create New Mask button is not on screen either, or the menu has no such row.
+pub(crate) fn queue_classic_new(ctx: &egui::Context, id: &str) -> bool {
+    let Some(kind) = id.strip_prefix("maskNew:").or_else(|| id.strip_prefix("maskMenu:new:")) else { return false };
+    if classic_new_row(kind).is_none() {
+        return false;
+    }
+    ctx.data_mut(|d| d.insert_temp(queued_new_id(), kind.to_string()));
+    ctx.request_repaint();
+    true
+}
+
+/// The Create New Mask row of `kind` (its label), when the Classic menu offers it enabled.
+fn classic_new_row(kind: &str) -> Option<&'static str> {
+    if let Some((_, label)) = LANDSCAPE.iter().find(|(k, _)| *k == kind) {
+        return classic_rows("new").iter().any(|r| matches!(r, MenuRow::Landscape)).then_some(*label);
+    }
+    classic_rows("new").into_iter().find_map(|r| match r {
+        MenuRow::Item { kind: k, label, enabled: true, .. } if k == kind => Some(label),
+        _ => None,
+    })
+}
+
+/// Where the centre of a Classic menu row's glyph is, from the row's left edge (the row's padding and half the icon
+/// column): the Select Landscape row paints its own glyph there.
+const CLASSIC_MENU_ICON_X: f32 = 16.0;
+
+/// A kind picked from Add / Subtract / Intersect (`op`) under the Classic shell: a component of the selected mask.
+fn component_pick(app: &mut LightcraftApp, ctx: &egui::Context, op: &str, kind: &str, label: &str) {
+    let run = |app: &mut LightcraftApp, params: serde_json::Value| {
+        if let Err(e) = app.run("mask.addComponent", params) {
+            app.toast(ctx, e.to_string());
+        }
+    };
     match kind {
-        "sky" => Icon::Sky,
-        k if k.starts_with("land:") => Icon::Sky,
-        "brush" => Icon::Brush,
-        "linear" => Icon::Linear,
-        "radial" => Icon::Radial,
-        "colorRange" => Icon::Picker,
-        "luminanceRange" => Icon::Sliders,
-        k if k == "people" || k.starts_with("part:") => Icon::FaceBox,
-        _ => Icon::Subject,
+        "object" => start_object(app, ctx, op),
+        "prompt" => start_describe(app, op),
+        "brush" => {
+            let _ = app.run("tool.brush", json!({"op": op}));
+        }
+        "people" if lightcraft_engine::classic_vision::available() => people::open(app, ctx, Some(op)),
+        "colorRange" => {
+            // an empty colour range; clicking the photo samples it
+            run(app, json!({"op": op, "kind": "colorRange"}));
+            app.ui.tool = "colorRange".into();
+            app.toast(ctx, crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"));
+        }
+        k => match k.strip_prefix("part:") {
+            Some(part) => run(app, json!({"op": op, "kind": "part", "part": part, "partName": label})),
+            None if k.starts_with("land:") => run(app, json!({"op": op, "kind": "landscape", "class": &k[5..], "partName": label})),
+            None => run(app, json!({"op": op, "kind": k})),
+        },
+    }
+}
+
+/// The glyph of a mask component in the Classic mask list, by what it selects.
+fn shape_icon(s: &MaskShape) -> crate::classic::mask_icons::MaskIcon {
+    use crate::classic::mask_icons::MaskIcon as I;
+    match s {
+        MaskShape::Brush { .. } => I::Brush,
+        MaskShape::Linear { .. } => I::Linear,
+        MaskShape::Radial { .. } => I::Radial,
+        MaskShape::ColorRange { .. } => I::ColorRange,
+        MaskShape::LuminanceRange { .. } => I::LuminanceRange,
+        MaskShape::DepthRange { .. } => I::DepthRange,
+        MaskShape::Subject => I::Subject,
+        MaskShape::Sky => I::Sky,
+        MaskShape::Background => I::Background,
+        MaskShape::Object { .. } => I::Objects,
+        MaskShape::People { .. } => I::People,
+        MaskShape::Landscape { .. } => I::Landscape,
+        MaskShape::Prompt { text, .. } => {
+            let t = text.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "subject" | "" => I::Subject,
+                "sky" => I::Sky,
+                "background" => I::Background,
+                "text" => I::Text,
+                "people" => I::People,
+                _ if t.starts_with("person") => I::People,
+                _ if LANDSCAPE.iter().any(|(k, _)| k[5..] == *t) => I::Landscape,
+                _ if matches!(lightcraft_engine::classic_vision::VisionKind::parse(&t), Some(lightcraft_engine::classic_vision::VisionKind::Part(_))) => {
+                    I::FacePart
+                }
+                _ => I::Describe,
+            }
+        }
     }
 }
 
@@ -527,78 +715,60 @@ fn classic_check(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, on: bool,
     (hit.clicked(), r)
 }
 
-/// Lightroom Classic's Masks panel, above the selected mask's settings: Add New Mask with its three tiles and list
-/// while the photo has none; then Create New Mask, the masks (newest first) with the selected one's components and
-/// its Add and Subtract under it, and Show Overlay.
+/// Lightroom Classic's Masks panel, above the selected mask's settings: the round Create New Mask button (its menu has
+/// everything a mask can select), the masks (newest first) with the selected one's components and its Add and Subtract
+/// under it, and Show Overlay. While Select Objects waits for its stroke, Lightroom's placeholder "New Mask" /
+/// "New Objects" stands in the list.
 fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings, t: &Tokens) {
+    use crate::classic::mask_icons::{self, MaskIcon};
     use egui::Color32;
     let g = Color32::from_gray;
-    let kinds = classic_kinds();
     let ctx = ui.ctx().clone();
     if people::show(app, ui, t) {
         return;
     }
+    forget_stale_object(app);
+    // a Create New Mask row picked by name while the menu was shut (`queue_classic_new`)
+    if let Some(kind) = ctx.data_mut(|d| d.remove_temp::<String>(queued_new_id()))
+        && let Some(label) = classic_new_row(&kind)
+    {
+        new_mask(app, &ctx, &kind, menu_label(label));
+    }
+    let pending = app.ui.pending_object.clone();
     egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 0, bottom: 6 }).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        if d.masks.is_empty() {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-            ui.painter().text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Add New Mask:"), t.font(11.0), g(0xd0));
-            // Subject, Sky, Background: the three framed tiles
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
-            let step = row.width() / 3.0;
-            for (i, (kind, label)) in [("subject", "Subject"), ("sky", "Sky"), ("background", "Background")].into_iter().enumerate() {
-                let c = pos2(row.left() + step * (i as f32 + 0.5), row.top() + 26.0);
-                let tile = Rect::from_center_size(c, vec2(46.0, 46.0));
-                let hit = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).show_at(ui, Rect::from_min_max(pos2(tile.left() - 8.0, row.top()), pos2(tile.right() + 8.0, row.bottom())));
-                let hot = hit.hovered();
-                ui.painter().rect(tile, 1.0, g(if hot { 0x58 } else { 0x44 }), Stroke::new(1.5, g(if hot { 0xe0 } else { 0xb0 })), egui::StrokeKind::Inside);
-                paint(ui.painter(), Rect::from_center_size(c, vec2(22.0, 22.0)), kind_icon(kind), g(0xd8));
-                ui.painter().text(pos2(c.x, row.bottom() - 8.0), egui::Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(10.5), g(if hot { 0xd0 } else { 0x98 }));
-                if hit.clicked() {
-                    new_mask(app, &ctx, kind, crate::i18n::tr(label));
-                }
-            }
-            divider(ui);
-            for (kind, label, key) in kinds.iter().skip(3) {
-                if *kind == "---" {
-                    ui.add_space(3.0);
-                    continue;
-                }
-                let (_, r) = ui.allocate_space(vec2(ui.available_width(), 25.0));
-                let hit = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).fill(Fill::new(Color32::TRANSPARENT, g(0x5a), 2.0)).show_at(ui, r);
-                paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 18.0, r.center().y), vec2(15.0, 15.0)), kind_icon(kind), g(0xb8));
-                ui.painter().text(pos2(r.left() + 36.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(11.0), g(0xd0));
-                ui.painter().text(pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, *key, t.font(10.0), g(0x98));
-                if hit.clicked() {
-                    new_mask(app, &ctx, kind, crate::i18n::tr(label));
-                }
-            }
-            describe_field(app, ui, true);
-            return;
-        }
         // the Masks bar: the eye that hides every mask's effect while it is held, and the name
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
         ui.painter().rect_filled(bar, 0.0, g(0x38));
         paint(ui.painter(), Rect::from_center_size(pos2(bar.left() + 12.0, bar.center().y), vec2(12.0, 12.0)), Icon::Eye, g(0xc0));
         ui.painter().text(pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Masks"), t.font(10.5), g(0xc0));
-        // Create New Mask
+        // Create New Mask: Lightroom's round + button, and its menu
         let (_, r) = ui.allocate_space(vec2(ui.available_width(), 40.0));
-        let create = Hit::new("maskCreateNew", crate::i18n::tr("Create New Mask")).fill(Fill::new(Color32::TRANSPARENT, g(0x56), 2.0)).show_at(ui, r);
+        let create = Hit::new("maskCreate", crate::i18n::tr("Create New Mask")).fill(Fill::new(Color32::TRANSPARENT, g(0x56), 2.0)).show_at(ui, r);
+        if !measuring(ui) {
+            // (the name scripts used before)
+            crate::widgets::register_response("maskCreateNew".to_string(), r, &create.response);
+        }
         let c = pos2(r.left() + 24.0, r.center().y);
-        ui.painter().circle(c, 13.0, g(0x3a), Stroke::new(1.0, g(0xa8)));
+        let hot = create.hovered();
+        ui.painter().circle(c, 13.0, g(if hot { 0x48 } else { 0x3a }), Stroke::new(1.0, g(if hot { 0xd0 } else { 0xa8 })));
         ui.painter().line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.5, g(0xe8)));
         ui.painter().line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], Stroke::new(1.5, g(0xe8)));
         ui.painter().text(pos2(r.left() + 52.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Create New Mask"), t.font(11.0), g(0xdc));
-        opener_menu_at(ui, &create.response, create.clicked(), "maskCreateNew", "Create New Mask", |ui| {
-            for (kind, label, _) in &kinds {
-                if *kind == "---" {
-                    craft::ui::display::Divider::horizontal().show(ui);
-                } else if menu_run(ui, "maskCreateNew", &format!("new:{kind}"), label, true) {
-                    new_mask(app, &ctx, kind, crate::i18n::tr(label));
-                }
-            }
-        });
+        opener_menu_at(ui, &create.response, create.clicked(), "maskCreateNew", "Create New Mask", |ui| classic_create_menu(app, ui, "new", "maskCreateNew"));
         describe_field(app, ui, true);
+        // Select Objects chosen, nothing drawn yet: Lightroom's placeholder for the mask being made
+        if pending.as_ref().is_some_and(|p| p.op.is_none()) {
+            let (_, r) = ui.allocate_space(vec2(ui.available_width(), 42.0));
+            let (_, cr) = ui.allocate_space(vec2(ui.available_width(), 28.0));
+            ui.painter().rect_filled(Rect::from_min_max(r.min, cr.max), 0.0, g(0x2c));
+            let thumb = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 16.0), vec2(32.0, 32.0));
+            ui.painter().rect(thumb, 0.0, Color32::BLACK, Stroke::new(1.5, g(0xe8)), egui::StrokeKind::Inside);
+            let name = people::italic(ui, crate::i18n::tr("New Mask"), t, g(0xf0));
+            ui.painter().galley(pos2(r.left() + 52.0, r.center().y - name.size().y / 2.0), name, g(0xf0));
+            register(ui, "maskPending".to_string(), r);
+            pending_component_row(ui, t, cr);
+        }
         let count = d.masks.len();
         for (index, m) in d.masks.iter().enumerate().rev() {
             let sel = app.session.active_mask == Some(m.id);
@@ -624,18 +794,18 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
             let plate = ui.painter().add(egui::Shape::Noop);
             let (_, r) = ui.allocate_space(vec2(ui.available_width(), 42.0));
             let resp = Hit::new(&format!("mask:{}", m.id), m.name.clone()).selected(sel).fill(Fill::new(Color32::TRANSPARENT, if sel { Color32::TRANSPARENT } else { g(0x56) }, 0.0)).show_at(ui, r);
-            // the mask's picture: its kind, white on black in a light frame
+            // the mask's picture: what it selects, white on black in a light frame
             let thumb = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 16.0), vec2(32.0, 32.0));
             ui.painter().rect(thumb, 0.0, Color32::BLACK, Stroke::new(if sel { 1.5 } else { 1.0 }, g(if sel { 0xe8 } else { 0x98 })), egui::StrokeKind::Inside);
             if let Some(tex) = app.session.active().and_then(|id| classic_mask_thumb(ui.ctx(), &app.session, id, m)) {
-                // Lightroom's: the selection itself, white on black
                 let inner = thumb.shrink(1.5);
                 let sz = tex.size_vec2();
                 let k = (inner.width() / sz.x).min(inner.height() / sz.y);
                 egui::Image::new(&tex).paint_at(ui, Rect::from_center_size(inner.center(), sz * k));
+            } else if let Some(first) = m.components.first() {
+                mask_icons::paint(ui.painter(), thumb.shrink(6.0), shape_icon(&first.shape), Color32::WHITE);
             } else {
-                let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
-                paint(ui.painter(), thumb.shrink(7.0), icon, Color32::WHITE);
+                paint(ui.painter(), thumb.shrink(7.0), Icon::Mask, Color32::WHITE);
             }
             let ink = if !m.visible { g(0x80) } else if sel { g(0xf0) } else { g(0xc4) };
             let name = one_line(ui.painter(), &m.name, t.font(11.0), ink, r.width() - 52.0 - 50.0);
@@ -655,6 +825,8 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
                 opener_menu_at(ui, &more.response, more.clicked(), ("maskMore", m.id), "Mask options", |ui| mask_menu(app, ui, m.id, &m.name, m.visible, index, count));
             }
             if resp.clicked() {
+                // a click in the list puts a Select Objects still waiting for its stroke away
+                drop_pending_object(app);
                 // a click on the chosen mask lets go of it
                 let _ = app.run("mask.select", if sel { json!({"id": null}) } else { json!({"id": m.id}) });
             }
@@ -665,10 +837,10 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
                 Menu::context(m.name.clone(), &resp.response).id_salt(("mask-context-menu", m.id)).show(ui, |ui, _| mask_menu(app, ui, m.id, &m.name, m.visible, index, count));
             }
             if sel {
-                // its components, each with its own picture, then Add and Subtract
+                // its components, each with its glyph in a frame, then Add and Subtract
                 let mut same: std::collections::HashMap<&'static str, usize> = Default::default();
                 for (i, c) in m.components.iter().enumerate() {
-                    let (kind, icon) = kind_label(&c.shape);
+                    let kind = kind_label(&c.shape).0;
                     let n = same.entry(kind).or_insert(0);
                     *n += 1;
                     let label = c.name.clone().unwrap_or_else(|| match &c.shape {
@@ -685,7 +857,7 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
                     let hit = Hit::new(&format!("component:{i}"), label.clone()).show_at(ui, Rect::from_min_max(cr.min, pos2(cr.right() - 30.0, cr.bottom())));
                     let b = Rect::from_min_size(pos2(cr.left() + 26.0, cr.center().y - 10.0), vec2(20.0, 20.0));
                     ui.painter().rect(b, 0.0, Color32::TRANSPARENT, Stroke::new(1.5, g(0xe0)), egui::StrokeKind::Inside);
-                    paint(ui.painter(), b.shrink(4.0), icon, g(0xe0));
+                    mask_icons::paint(ui.painter(), b.shrink(2.0), shape_icon(&c.shape), g(0xe0));
                     let op = match c.op {
                         lightcraft_develop::MaskOp::Add => "",
                         lightcraft_develop::MaskOp::Subtract => "− ",
@@ -707,16 +879,28 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
                     }
                     component_row_popup(app, ui, &hit, &more, m.id, i, &label, m.components.len());
                 }
+                // Add / Subtract → Select Objects, nothing drawn yet: the component being made
+                if pending.as_ref().is_some_and(|p| p.op.is_some() && p.mask == Some(m.id)) {
+                    let (_, cr) = ui.allocate_space(vec2(ui.available_width(), 28.0));
+                    pending_component_row(ui, t, cr);
+                }
+                // Add and Subtract (⌥: Intersect), each with Lightroom's glyph before its name
                 let (_, br) = ui.allocate_space(vec2(ui.available_width(), 30.0));
                 let half = (br.width() - 26.0 - 8.0 - 4.0) / 2.0;
-                for (k, (key, label, op)) in [("maskAddComp", "Add", "add"), ("maskSubComp", "Subtract", "subtract")].into_iter().enumerate() {
+                let alt = ui.input(|i| i.modifiers.alt);
+                let second = if alt { ("maskIntComp", "Intersect", "intersect", MaskIcon::Intersect) } else { ("maskSubComp", "Subtract", "subtract", MaskIcon::Subtract) };
+                for (k, (key, label, op, icon)) in [("maskAddComp", "Add", "add", MaskIcon::Add), second].into_iter().enumerate() {
                     let b = Rect::from_min_size(pos2(br.left() + 26.0 + k as f32 * (half + 4.0), br.top() + 3.0), vec2(half, 22.0));
                     let hit = Hit::new(key, crate::i18n::tr(label)).show_at(ui, b);
                     let name = if hit.is_pointer_button_down_on() { "panel_content_button_md" } else if hit.hovered() { "panel_content_button_ro" } else { "panel_content_button_st" };
                     if !crate::classic::lrc::paint_nine(ui.painter(), name, b, [6.0, 6.0, 6.0, 6.0]) {
                         ui.painter().rect(b, 1.0, g(if hit.hovered() { 0x62 } else { 0x54 }), Stroke::new(1.0, g(0x24)), egui::StrokeKind::Inside);
                     }
-                    ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(11.0), g(0xdc));
+                    let text = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), t.font(11.0), g(0xdc));
+                    let w = 14.0 + 5.0 + text.size().x;
+                    let x = b.center().x - w / 2.0;
+                    mask_icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 7.0, b.center().y), vec2(14.0, 14.0)), icon, g(0xd0));
+                    ui.painter().galley(pos2(x + 19.0, b.center().y - text.size().y / 2.0), text, g(0xdc));
                     opener_menu_at(ui, &hit.response, hit.clicked(), key, label, |ui| component_menu(app, ui, op, key));
                 }
                 ui.add_space(4.0);
@@ -750,7 +934,155 @@ fn classic_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develo
             ui.spacing_mut().item_spacing.y = 3.0;
             egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 8, top: 2, bottom: 4 }).show(ui, |ui| overlay_options(app, ui));
         }
+        let _ = &ctx;
     });
+}
+
+/// Lightroom's "New Objects" row in `r`: the component Select Objects is about to make, italic until it is made.
+fn pending_component_row(ui: &egui::Ui, t: &Tokens, r: Rect) {
+    let g = egui::Color32::from_gray;
+    let b = Rect::from_min_size(pos2(r.left() + 26.0, r.center().y - 10.0), vec2(20.0, 20.0));
+    ui.painter().rect(b, 0.0, egui::Color32::TRANSPARENT, Stroke::new(1.5, g(0xa8)), egui::StrokeKind::Inside);
+    crate::classic::mask_icons::paint(ui.painter(), b.shrink(2.0), crate::classic::mask_icons::MaskIcon::Objects, g(0xd8));
+    let line = people::italic(ui, crate::i18n::tr("New Objects"), t, g(0xe4));
+    ui.painter().galley(pos2(r.left() + 52.0, r.center().y - line.size().y / 2.0), line, g(0xe4));
+    register(ui, "maskPendingObjects".to_string(), r);
+}
+
+/// LightCraft Classic: puts away a Select Objects still waiting for its stroke (the placeholder goes); its tool too.
+pub(crate) fn drop_pending_object(app: &mut LightcraftApp) {
+    if app.ui.pending_object.take().is_some() && app.ui.tool == "object" {
+        app.ui.tool.clear();
+    }
+    crate::panels::detail::forget_object_stroke(app);
+}
+
+/// A Select Objects placeholder whose tool was put down (Escape, another tool) or whose photo or mask is gone goes.
+pub(crate) fn forget_stale_object(app: &mut LightcraftApp) {
+    let Some(p) = app.ui.pending_object.clone() else { return };
+    let mask_gone = p.mask.is_some_and(|mid| {
+        app.session.active_mask != Some(mid) || !app.session.develop_of(p.photo).is_some_and(|d| d.masks.iter().any(|m| m.id == mid))
+    });
+    if app.ui.tool != "object" || app.session.active() != Some(p.photo) || mask_gone {
+        app.ui.pending_object = None;
+        crate::panels::detail::forget_object_stroke(app);
+    }
+}
+
+/// Select Objects as Lightroom sets it out: "Select Objects  Reset | Invert", Mode (brush or box), Size (brush
+/// only), Feather and Edge — while it waits for its stroke; under it, for a new mask, "No Mask Selected" with the
+/// mask's settings greyed until there is one.
+fn classic_object_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    use crate::classic::mask_icons::{self, MaskIcon};
+    let g = egui::Color32::from_gray;
+    divider(ui);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().text(pos2(r.left() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Select Objects"), t.font(11.0), g(0xc8));
+    let w = ui.painter().layout_no_wrap(crate::i18n::tr("Invert").to_string(), t.font(11.0), t.text).size().x + 20.0;
+    let (clicked, inv) = classic_check(ui, t, "maskObjInvert", "Invert", app.ui.object_invert, pos2(r.right() - 12.0 - w, r.center().y));
+    if clicked {
+        app.ui.object_invert = !app.ui.object_invert;
+    }
+    // Reset | — Lightroom's word, a rule, then Invert
+    let rg = ui.painter().layout_no_wrap(crate::i18n::tr("Reset").to_string(), t.font(11.0), t.text_label);
+    let rr = Rect::from_min_size(pos2(inv.left() - 14.0 - rg.size().x, r.center().y - rg.size().y / 2.0), rg.size());
+    let reset = Hit::new("maskObjReset", crate::i18n::tr("Reset")).show_at(ui, rr.expand(3.0));
+    ui.painter().galley(rr.min, rg, if reset.hovered() { g(0xf0) } else { t.text_label });
+    ui.painter().line_segment([pos2(inv.left() - 7.0, r.center().y - 6.0), pos2(inv.left() - 7.0, r.center().y + 6.0)], Stroke::new(1.0, g(0x80)));
+    if reset.clicked() {
+        app.ui.object_size = 21.0;
+        app.ui.object_feather = 0.0;
+        app.ui.object_edge = 0.0;
+        app.ui.object_invert = false;
+        crate::panels::detail::forget_object_stroke(app);
+    }
+    // Mode : the brush, or a box
+    let (mr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    ui.painter().text(pos2(mr.left() + 14.0, mr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Mode :"), t.font(11.0), t.text_label);
+    for (k, (id, rect_mode, icon, tip)) in [
+        ("maskObjMode:brush", false, MaskIcon::ObjectBrush, "Brush over the object"),
+        ("maskObjMode:rect", true, MaskIcon::ObjectRect, "Draw a box round the object"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let b = Rect::from_center_size(pos2(mr.left() + 70.0 + k as f32 * 28.0, mr.center().y), vec2(24.0, 22.0));
+        let on = app.ui.object_rect == rect_mode;
+        let hit = Hit::new(id, crate::i18n::tr(tip)).selected(on).show_at(ui, b);
+        if on {
+            ui.painter().rect(b, 2.0, g(0x3c), Stroke::new(1.0, g(0x8c)), egui::StrokeKind::Inside);
+        }
+        mask_icons::paint(ui.painter(), b.shrink(3.0), icon, g(if on || hit.hovered() { 0xf0 } else { 0xb0 }));
+        if hit.clicked() {
+            app.ui.object_rect = rect_mode;
+        }
+    }
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 10, top: 0, bottom: 4 }).show(ui, |ui| {
+        let rows: [(&str, &str, f64, f64, f64, Track); 3] = [
+            ("objSize", "Size", 1.0, 100.0, 21.0, Track::Plain),
+            ("objFeather", "Feather", 0.0, 100.0, 0.0, Track::Plain),
+            ("objEdge", "Edge", -100.0, 100.0, 0.0, Track::Centered),
+        ];
+        for (i, (id, label, min, max, default, track)) in rows.into_iter().enumerate() {
+            // (Lightroom's Size belongs to the brush: a box has none)
+            if i == 0 && app.ui.object_rect {
+                continue;
+            }
+            let spec = ControlSpec { id, label, section: Section::Light, min, max, default, step: 1.0, decimals: 0, track };
+            let current = f64::from([app.ui.object_size, app.ui.object_feather, app.ui.object_edge][i]);
+            let hit = format!("slider:mask{}", &id[..1].to_uppercase().chars().chain(id[1..].chars()).collect::<String>());
+            let row = classic_row(ui, ui.scope_id().with(("classic-object-row", id)), &[hit], &spec, current);
+            if let Some(v) = row.value {
+                let v = v as f32;
+                match i {
+                    0 => app.ui.object_size = v,
+                    1 => app.ui.object_feather = v,
+                    _ => app.ui.object_edge = v,
+                }
+            }
+        }
+    });
+}
+
+/// Lightroom's mask section while no mask is selected (Select Objects waiting for its stroke): "No Mask Selected",
+/// Preset, Amount and Reset Sliders Automatically, then the groups, all greyed.
+fn classic_no_mask(ui: &mut egui::Ui, t: &Tokens) {
+    let g = egui::Color32::from_gray;
+    divider(ui);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().text(pos2(r.left() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("No Mask Selected"), t.font(11.0), g(0x86));
+    ui.painter().text(pos2(r.right() - 14.0, r.center().y), egui::Align2::RIGHT_CENTER, crate::i18n::tr("Reset"), t.font(11.0), g(0x86));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().text(pos2(r.left() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Preset :"), t.font(10.5), g(0x86));
+    ui.painter().text(pos2(r.left() + 76.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Custom"), t.font(10.5), g(0x86));
+    ui.add_enabled_ui(false, |ui| {
+        let amt = ControlSpec { id: "amount", label: "Amount", section: Section::Light, min: 0.0, max: 200.0, default: 100.0, step: 1.0, decimals: 0, track: Track::Plain };
+        classic_row(ui, ui.scope_id().with("classic-no-mask-amount"), &[], &amt, 100.0);
+        reset_sliders_line(ui, t);
+        for (title, keys) in CLASSIC_GROUPS {
+            if !classic_group_head(ui, t, title) {
+                continue;
+            }
+            for s in LOCAL.iter().filter(|s| keys.contains(&s.id)) {
+                classic_row(ui, ui.scope_id().with(("classic-no-mask", s.id)), &[], s, s.default);
+            }
+            ui.add_space(4.0);
+        }
+    });
+}
+
+/// Lightroom's "Reset Sliders Automatically" line under Amount: a new mask always starts from zeroed sliders here
+/// (or the effect last chosen for its tool), so it shows ticked and is not a choice.
+fn reset_sliders_line(ui: &mut egui::Ui, t: &Tokens) {
+    let g = egui::Color32::from_gray;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let b = Rect::from_center_size(pos2(r.left() + 96.0, r.center().y), vec2(11.0, 11.0));
+    if !crate::classic::lrc::paint(ui.painter(), "DuskDarkCheckboxChecked", b.center() + vec2(1.0, 0.0), 1.0) {
+        ui.painter().rect(b, 1.0, g(0x2a), Stroke::new(1.0, g(0x88)), egui::StrokeKind::Inside);
+        ui.painter().line(vec![b.left_center() + vec2(2.0, 0.5), b.center_bottom() + vec2(-1.0, -2.5), b.right_top() + vec2(-1.5, 2.0)], Stroke::new(1.5, g(0xb0)));
+    }
+    let ink = if ui.is_enabled() { t.text_label } else { g(0x86) };
+    ui.painter().text(pos2(b.right() + 8.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Reset Sliders Automatically"), t.font(11.0), ink);
 }
 
 /// Under the masks, the selected mask's kind with its Invert box, then what its components can be tuned by.
@@ -768,14 +1100,39 @@ fn classic_component(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_
                 "background" => "Select Background",
                 _ => "Describe",
             },
+            MaskShape::Object { .. } => "Select Objects",
             shape => kind_label(shape).0,
         })
         .unwrap_or("Mask");
     ui.painter().text(pos2(r.left() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, menu_label(kind), t.font(11.0), egui::Color32::from_gray(0xc8));
     let w = ui.painter().layout_no_wrap(crate::i18n::tr("Invert").to_string(), t.font(11.0), t.text).size().x + 20.0;
-    let (clicked, _) = classic_check(ui, t, "maskInvert", "Invert", m.invert, pos2(r.right() - 12.0 - w, r.center().y));
+    let (clicked, inv) = classic_check(ui, t, "maskInvert", "Invert", m.invert, pos2(r.right() - 12.0 - w, r.center().y));
     if clicked {
         let _ = app.run("mask.invert", json!({}));
+    }
+    // Select Objects: Lightroom's "Reset |" before Invert (Feather and Edge back to 0)
+    if kind == "Select Objects" {
+        let g = egui::Color32::from_gray;
+        let rg = ui.painter().layout_no_wrap(crate::i18n::tr("Reset").to_string(), t.font(11.0), t.text_label);
+        let rr = Rect::from_min_size(pos2(inv.left() - 14.0 - rg.size().x, r.center().y - rg.size().y / 2.0), rg.size());
+        let reset = Hit::new("maskObjReset", crate::i18n::tr("Reset")).show_at(ui, rr.expand(3.0));
+        ui.painter().galley(rr.min, rg, if reset.hovered() { g(0xf0) } else { t.text_label });
+        ui.painter().line_segment([pos2(inv.left() - 7.0, r.center().y - 6.0), pos2(inv.left() - 7.0, r.center().y + 6.0)], Stroke::new(1.0, g(0x80)));
+        if reset.clicked() {
+            for (i, c) in m.components.iter().enumerate() {
+                if let MaskShape::Object { feather, edge, .. } = &c.shape
+                    && (*feather != 0.0 || *edge != 0.0)
+                {
+                    let mut s = c.shape.clone();
+                    if let MaskShape::Object { feather, edge, .. } = &mut s {
+                        (*feather, *edge) = (0.0, 0.0);
+                    }
+                    if let Err(e) = app.run("mask.update", json!({"component": i, "shape": s})) {
+                        app.toast(ui.ctx(), e.to_string());
+                    }
+                }
+            }
+        }
     }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 10, top: 0, bottom: 4 }).show(ui, |ui| {
         for (i, c) in m.components.iter().enumerate() {
@@ -1977,6 +2334,28 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             }
         }
         MaskShape::Object { edge, .. } | MaskShape::Prompt { edge, .. } => {
+            // Select Objects' Feather (0..100): how far the selection's border is softened, as Lightroom's
+            if let MaskShape::Object { feather, .. } = shape {
+                let spec = ControlSpec {
+                    id: "objectFeather",
+                    label: "Feather",
+                    section: Section::Light,
+                    min: 0.0,
+                    max: 100.0,
+                    default: 0.0,
+                    step: 1.0,
+                    decimals: 0,
+                    track: Track::Plain,
+                };
+                let base = shape.clone();
+                scalar(app, ui, comp, &spec, *feather, |app, v| {
+                    let mut s = base.clone();
+                    if let MaskShape::Object { feather, .. } = &mut s {
+                        *feather = v.clamp(0.0, 100.0);
+                    }
+                    app.run("mask.update", json!({"component": comp, "shape": s}))
+                });
+            }
             // Edge: how crisp the selection's border is (−100 hard … 0 as computed … 100 soft)
             let spec = ControlSpec {
                 id: "edge",
@@ -1997,7 +2376,9 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 }
                 app.run("mask.update", json!({"component": comp, "shape": s}))
             });
-            ui.label(egui::RichText::new(crate::i18n::tr("− harder border · + softer border")).color(t.text_dim).size(11.0));
+            if !crate::classic::compact_sliders(ui.ctx()) {
+                ui.label(egui::RichText::new(crate::i18n::tr("− harder border · + softer border")).color(t.text_dim).size(11.0));
+            }
         }
         MaskShape::ColorRange { samples, refine } => {
             ui.horizontal(|ui| {
@@ -2243,6 +2624,25 @@ pub(crate) fn start_object(app: &mut LightcraftApp, ctx: &egui::Context, op: &st
     if needs_model(app, "object", op) {
         return;
     }
+    // LightCraft Classic, as Lightroom: nothing is made until the object is brushed over (or boxed); the photo is
+    // analyzed meanwhile, so the selection comes soon after the stroke
+    if crate::classic::compact_sliders(ctx)
+        && let Some(photo) = app.session.active()
+        && (op == "new" || app.session.active_mask.is_some())
+    {
+        if op == "new" {
+            let _ = app.run("mask.select", json!({"id": null}));
+        }
+        let mask = if op == "new" { None } else { app.session.active_mask };
+        app.ui.pending_object = Some(crate::state::PendingObject { photo, op: (op != "new").then(|| op.to_string()), mask, stroke: Vec::new() });
+        app.ui.tool = "object".into();
+        if let Err(e) = app.run_typed("segment.prepare", json!({})) {
+            app.ui.pending_object = None;
+            app.ui.tool.clear();
+            app.ai_error(ctx, e, Some(("object", op)));
+        }
+        return;
+    }
     let r = if op == "new" {
         app.run_typed("mask.add", json!({"kind": "object"}))
     } else {
@@ -2260,7 +2660,19 @@ pub(crate) fn start_object(app: &mut LightcraftApp, ctx: &egui::Context, op: &st
 /// Start an AI mask of `kind` (object|prompt) combined by `op` (new|add|subtract|intersect),
 /// after the model was installed.
 pub(crate) fn begin_ai(app: &mut LightcraftApp, kind: &str, op: &str) -> Result<serde_json::Value, String> {
+    let photo = app.session.active();
     match kind {
+        // LightCraft Classic: back to Select Objects waiting for its stroke, now the model is there
+        "object" if crate::classic::shell_on() && photo.is_some() => {
+            let Some(photo) = photo else { return Ok(serde_json::Value::Null) };
+            if op == "new" {
+                let _ = app.run("mask.select", json!({"id": null}));
+            }
+            let mask = if op == "new" { None } else { app.session.active_mask };
+            app.ui.pending_object = Some(crate::state::PendingObject { photo, op: (op != "new").then(|| op.to_string()), mask, stroke: Vec::new() });
+            app.ui.tool = "object".into();
+            app.run("segment.prepare", json!({}))
+        }
         "object" => {
             let r = if op == "new" {
                 app.run("mask.add", json!({"kind": "object"}))
@@ -2453,47 +2865,9 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         }
         enabled && shown.ran
     };
-    // LightCraft Classic: Add, Subtract and Intersect offer everything Create New Mask does, in Lightroom's order:
-    // the people of the photo one by one and their parts, the landscape's parts, the ranges, the drawn tools
+    // LightCraft Classic: Add, Subtract and Intersect offer what Create New Mask does, the same menu with its glyphs
     if crate::classic::compact_sliders(ui.ctx()) {
-        for (kind, label, _) in classic_kinds() {
-            if kind == "---" {
-                craft::ui::display::Divider::horizontal().show(ui);
-                continue;
-            }
-            // painting only adds or erases
-            if kind == "brush" && op == "intersect" {
-                continue;
-            }
-            if !item(ui, kind, menu_label(label)) {
-                continue;
-            }
-            let ctx = ui.ctx().clone();
-            let run = |app: &mut LightcraftApp, params: serde_json::Value| {
-                if let Err(e) = app.run("mask.addComponent", params) {
-                    app.toast(&ctx, e.to_string());
-                }
-            };
-            match kind {
-                "object" => start_object(app, &ctx, op),
-                "prompt" => start_describe(app, op),
-                "brush" => {
-                    let _ = app.run("tool.brush", json!({"op": op}));
-                }
-                "people" if lightcraft_engine::classic_vision::available() => people::open(app, &ctx, Some(op)),
-                "colorRange" => {
-                    // an empty colour range; clicking the photo samples it
-                    run(app, json!({"op": op, "kind": "colorRange"}));
-                    app.ui.tool = "colorRange".into();
-                    app.toast(&ctx, crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"));
-                }
-                k => match k.strip_prefix("part:") {
-                    Some(part) => run(app, json!({"op": op, "kind": "part", "part": part, "partName": label})),
-                    None if k.starts_with("land:") => run(app, json!({"op": op, "kind": "landscape", "class": &k[5..], "partName": label})),
-                    None => run(app, json!({"op": op, "kind": k})),
-                },
-            }
-        }
+        classic_create_menu(app, ui, op, scope);
         return;
     }
     if lightcraft_engine::segment::Segmenter::AVAILABLE && item(ui, "object", crate::i18n::tr("Object")) {
@@ -2804,3 +3178,45 @@ mod mask_component_actions_flow_tests;
 #[cfg(test)]
 #[path = "mask_local_consumer_flow_tests.rs"]
 mod mask_local_consumer_flow_tests;
+
+#[cfg(test)]
+mod classic_menu_tests {
+    use super::{LANDSCAPE, MenuRow, classic_rows};
+
+    fn items(op: &str) -> Vec<(&'static str, &'static str, bool)> {
+        classic_rows(op)
+            .into_iter()
+            .filter_map(|r| match r {
+                MenuRow::Item { kind, key, enabled, .. } => Some((kind, key, enabled)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// LightCraft Classic's Create New Mask menu in Lightroom's order with its keys: the AI selections, then the tools,
+    /// then the ranges (Depth Range listed and not offered); no face or body parts (Select People has them); Add /
+    /// Subtract offer the same, Intersect without the Brush.
+    #[test]
+    fn create_new_mask_lists_lightrooms_rows() {
+        let new = items("new");
+        let kinds: Vec<&str> = new.iter().map(|r| r.0).collect();
+        let pos = |k: &str| kinds.iter().position(|x| *x == k).unwrap_or_else(|| panic!("{k} missing: {kinds:?}"));
+        assert_eq!(&kinds[..3], &["subject", "sky", "background"]);
+        assert!(pos("brush") < pos("linear") && pos("linear") < pos("radial") && pos("radial") < pos("colorRange"));
+        assert!(pos("colorRange") < pos("luminanceRange") && pos("luminanceRange") < pos("depthRange"));
+        assert!(kinds.iter().all(|k| !k.starts_with("part:") && !k.starts_with("land:")), "{kinds:?}");
+        for (kind, key) in
+            [("brush", "(K)"), ("linear", "(M)"), ("radial", "(Shift + M)"), ("colorRange", "(Shift + J)"), ("luminanceRange", "(Shift + Q)"), ("depthRange", "(Shift + D)")]
+        {
+            assert_eq!(new[pos(kind)].1, key, "{kind}");
+        }
+        assert!(!new[pos("depthRange")].2, "Depth Range renders nothing yet");
+        assert!(new.iter().filter(|r| r.0 != "depthRange").all(|r| r.2));
+        // two rules at least: after the AI selections and before the ranges
+        assert!(classic_rows("new").iter().filter(|r| matches!(r, MenuRow::Sep)).count() >= 2);
+        assert_eq!(items("add").iter().map(|r| r.0).collect::<Vec<_>>(), kinds);
+        assert!(!items("intersect").iter().any(|r| r.0 == "brush"));
+        assert_eq!(LANDSCAPE.len(), 7);
+        assert!(LANDSCAPE.iter().all(|(k, _)| k.starts_with("land:")) && LANDSCAPE[6].0 == "land:sky");
+    }
+}

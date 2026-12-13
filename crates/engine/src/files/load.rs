@@ -273,6 +273,12 @@ fn load_bytes_now(
             None => (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new),
         };
         let local_tone = local_tone(&raw);
+        // LightCraft Classic: on Camera Raw's base path the Calibration primaries go ahead of these tables, as in
+        // Camera Raw (`lightcraft_pipeline::calib_pre`)
+        let decode_tables = adobe
+            .as_ref()
+            .and(tables.clone())
+            .map(|t| lightcraft_pipeline::calib_pre::DecodeTables::shared(t, colour.gain));
         let (temp, tint) = scale.as_shot(xy);
         return Ok((
             img,
@@ -289,6 +295,7 @@ fn load_bytes_now(
                 mattes,
                 local_tone,
                 proraw,
+                decode_tables,
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
             },

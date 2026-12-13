@@ -829,11 +829,17 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
     }
 }
 
+/// The title of the open dialog (the control channel's `ui.inspect`).
+pub(crate) fn open_title(app: &LightcraftApp) -> Option<String> {
+    app.ui.dialog.as_ref().map(|d| dialog_title(app, d))
+}
+
 /// The title of a dialog.
 fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
     match dlg {
         Dialog::TextPrompt { title, .. } => title.as_str(),
         Dialog::NewAlbum { folder: true, .. } => "Create Folder",
+        Dialog::NewAlbum { .. } if crate::classic::layout::on(app) => "Create Collection",
         Dialog::NewAlbum { .. } => "Create Album",
         Dialog::RenameAlbum { .. } => "Rename Album",
         Dialog::Rename { .. } => "Rename Photos",
@@ -872,6 +878,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MergeResult { .. } => "Photo Merge Result",
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
+        Dialog::DeleteRejected { .. } => "Delete Rejected Photos",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
@@ -999,7 +1006,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::KeywordSet { .. } => "Save",
         Dialog::KeywordTag { editing: None, .. } => "Create",
         Dialog::KeywordTag { .. } => "Save",
-        Dialog::RemoveFolder { .. } => "Remove",
+        Dialog::RemoveFolder { .. } | Dialog::DeleteRejected { .. } => "Remove",
         Dialog::LightroomCatalog { .. } => "Import Lightroom Catalog…",
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::Welcome { .. } => "",
@@ -1153,7 +1160,8 @@ const BACKDROP_SHOWN: &str = "dialog-backdrop-shown";
 fn prompt_verb(command: &str) -> &'static str {
     match command {
         "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "mask.renameEffect" => "Rename",
-        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" => "Create",
+        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" | "version.create" => "Create",
+        "album.saveQuick" => "Save",
         "preset.move" => "Move",
         "keyword.saveSet" | "filter.savePreset" | "curve.savePreset" | "metadata.savePreset" => "Save",
         "photo.tagFromTracklog" => "Add Locations",
@@ -2332,6 +2340,10 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
+        }
+        Dialog::DeleteRejected { ids } => {
+            let ids = ids.clone();
+            *close |= crate::classic::keys::delete_rejected_body(app, ui, &ids);
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),

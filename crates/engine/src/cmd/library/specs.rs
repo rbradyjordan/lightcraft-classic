@@ -1290,14 +1290,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         );
                     }
                     let target = s.target_album.filter(|a| s.catalog.album(*a).is_some_and(|al| !al.is_smart() && !al.folder));
-                    let id = match target.or_else(|| s.catalog.quick_collection()) {
+                    let id = match target {
                         Some(id) => id,
-                        None => {
-                            let id = s.catalog.alloc_album_id();
-                            let album = Album { quick: true, ..Album::new(id, "Quick Collection") };
-                            s.commit("New Quick Collection", Op::AddAlbum { album })?;
-                            id
-                        }
+                        None => quick_or_create(s)?,
                     };
                     let al = s.catalog.album(id).ok_or_else(|| bad("album.toggleTarget", "no target album"))?;
                     // looked up, not searched for: thousands toggled in a big album stay linear
@@ -1337,6 +1332,48 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             Ok(json!({"target": s.target_album.map(|a| a.0)}))
         }),
+        cmd!(
+            "album.showQuick",
+            "Show Quick Collection",
+            [],
+            None,
+            "{} — shows the Quick Collection (made, empty, when there is none yet; that is no undo step) → {id, count}",
+            always,
+            |s, _| {
+                let id = quick_or_create(s)?;
+                s.filter.album = None;
+                s.source = LibrarySource::Album(id);
+                s.keep_active_in_view();
+                Ok(json!({"id": id.0, "count": s.catalog.album_count(id)}))
+            }
+        ),
+        cmd!(
+            "album.saveQuick",
+            "Save Quick Collection",
+            [],
+            None,
+            "{name, clear?: bool = true} — a new collection holding the Quick Collection's photos; with `clear` the Quick Collection is emptied in the same step → {album, count}",
+            always,
+            |s, p| {
+                let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad("album.saveQuick", "missing name"))?.to_string();
+                let clear = p.get("clear").and_then(Value::as_bool).unwrap_or(true);
+                let quick = s.catalog.quick_collection().ok_or_else(|| bad("album.saveQuick", "the Quick Collection is empty"))?;
+                let photos = s.catalog.album(quick).map(|a| a.photos.clone()).unwrap_or_default();
+                if photos.is_empty() {
+                    return Err(bad("album.saveQuick", "the Quick Collection is empty"));
+                }
+                let id = s.catalog.alloc_album_id();
+                let count = photos.len();
+                let album = Album { cover: photos.first().copied(), photos, ..Album::new(id, &name) };
+                let mut ops = vec![Op::AddAlbum { album }];
+                if clear {
+                    ops.push(Op::SetAlbumPhotos { id: quick, photos: vec![] });
+                    ops.push(Op::SetAlbumCover { id: quick, cover: None });
+                }
+                s.commit("Save Quick Collection", Op::Batch { ops })?;
+                Ok(json!({"album": id.0, "count": count}))
+            }
+        ),
         cmd!("album.clearQuick", "Clear Quick Collection", [], None, "{}", always, |s, _| {
             let Some(id) = s.catalog.quick_collection() else { return ok() };
             s.commit(
@@ -1618,4 +1655,23 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
     ]
+}
+
+/// The Quick Collection, made when there is none yet. Making it is no undo step: it is a fixture of the catalog
+/// (Lightroom's is always there), so undoing the first B or Show Quick Collection can never leave the view on an
+/// album that is gone. The new album is journaled like any other change.
+fn quick_or_create(s: &mut crate::Session) -> crate::Result<lightcraft_catalog::AlbumId> {
+    if let Some(id) = s.catalog.quick_collection() {
+        return Ok(id);
+    }
+    let id = s.catalog.alloc_album_id();
+    let album = Album { quick: true, ..Album::new(id, "Quick Collection") };
+    // journalled like any change, but not an undo step of its own; and the user's undo and redo history is put back as
+    // it was (a commit clears the redo steps, and at the limit drops the oldest undo step)
+    let (undo, redo) = (std::mem::take(&mut s.undo), std::mem::take(&mut s.redo));
+    let r = s.commit("New Quick Collection", Op::AddAlbum { album });
+    s.undo = undo;
+    s.redo = redo;
+    r?;
+    Ok(id)
 }

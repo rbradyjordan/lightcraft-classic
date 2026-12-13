@@ -159,6 +159,8 @@ pub struct LightcraftApp {
     pub session: Session,
     pub ui: UiState,
     pub services: Services,
+    /// LightCraft Classic's key state (`classic::keys`): the crop at tool entry, the chosen Basic setting.
+    pub(crate) classic_keys: classic::keys::Keys,
     pub renderer: render::Renderer,
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.

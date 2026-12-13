@@ -35,6 +35,13 @@ use crate::widgets::{icon_button, register};
 
 #[path = "library.rs"]
 mod library;
+#[path = "plate.rs"]
+mod plate;
+pub use plate::plate_took_tasks;
+#[path = "history.rs"]
+mod history;
+#[path = "wb_loupe.rs"]
+mod wb_loupe;
 pub(crate) use library::{filter_bar as library_filter_bar, grid_cell, grid_thumb_frame};
 
 // Measured on Lightroom Classic 15 (macOS, 1× points): a 286-pt left group and 280-pt right
@@ -135,6 +142,7 @@ fn apply_folds(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// The whole window below the system title bar.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     apply_folds(app, ui.ctx());
+    super::keys::track_crop(app);
     // (Previous Import is the last import alone, as Lightroom's is)
     lightcraft_engine::LAST_IMPORT_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
     let t = Tokens::get(ui.ctx());
@@ -224,6 +232,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     });
     super::set_compact_sliders(ui.ctx(), false);
+    set_default_dialog(app, ui.ctx());
 }
 
 // ------------------------------------------------------------------------------ fine detail
@@ -385,10 +394,10 @@ fn topbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
             p.rect(badge, CornerRadius::same(5), rgb(0x1f1f1f), Stroke::new(1.5, rgb(0xa8a8a8)), StrokeKind::Inside);
             p.text(badge.center(), Align2::CENTER_CENTER, "LcC", t.semibold(10.5), rgb(0xd0d0d0));
             let x = badge.right() + 11.0;
-            p.text(pos2(x, full.center().y - 9.0), Align2::LEFT_CENTER, "LightCraft Classic", t.font(9.5), rgb(0xb4b4b4));
             let library = crate::panels::settings::open_library_name(app).unwrap_or_else(|| crate::i18n::tr("Library").to_string());
-            p.text(pos2(x, full.center().y + 7.0), Align2::LEFT_CENTER, library, t.font(14.5), rgb(0xc6c6c6));
             register(ui, "label:identityPlate", Rect::from_min_max(badge.min, pos2(x + 220.0, full.bottom())));
+            // "LightCraft Classic" over the library's name, or the task running over its progress
+            plate::plate_lines(app, ui, t, x, full, library);
             // in-window menus where there is no native menu bar
             let mut menus_right = x + 230.0;
             if !app.native_menu {
@@ -619,12 +628,30 @@ fn develop_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &C
                     resp.clicked()
                 };
                 divider(ui);
-                if check(ui, "softProof", "Soft Proofing", app.ui.soft_proof) {
-                    let _ = app.run("view.softProof", json!({}));
-                }
-                divider(ui);
-                if check(ui, "focusPoints", "Focus Points", app.ui.settings.focus_point) {
-                    let _ = app.run("view.focusPoint", json!({}));
+                if app.ui.tool == "wbPicker" {
+                    // the White Balance Selector in the hand: Lightroom's toolbar shows its options instead
+                    let ctx = ui.ctx().clone();
+                    if check(ui, "wbAutoDismiss", "Auto Dismiss", wb_loupe::auto_dismiss(&ctx)) {
+                        wb_loupe::set_auto_dismiss(&ctx, !wb_loupe::auto_dismiss(&ctx));
+                    }
+                    divider(ui);
+                    if check(ui, "wbLoupe", "Show Loupe", wb_loupe::show_loupe(&ctx)) {
+                        wb_loupe::set_show_loupe(&ctx, !wb_loupe::show_loupe(&ctx));
+                    }
+                    divider(ui);
+                    let done = ui.add(egui::Button::new(egui::RichText::new(crate::i18n::tr("Done")).font(t.font(12.0))).min_size(vec2(54.0, 20.0)));
+                    register(ui, "button:classic-wbDone", done.rect);
+                    if done.clicked() {
+                        app.ui.tool.clear();
+                    }
+                } else {
+                    if check(ui, "softProof", "Soft Proofing", app.ui.soft_proof) {
+                        let _ = app.run("view.softProof", json!({}));
+                    }
+                    divider(ui);
+                    if check(ui, "focusPoints", "Focus Points", app.ui.settings.focus_point) {
+                        let _ = app.run("view.focusPoint", json!({}));
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (tr, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
@@ -728,7 +755,7 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
                     }
                 };
                 row(ui, "all", crate::i18n::tr("All Photographs"), true, json!({"kind": "all"}));
-                row(ui, "quick", crate::i18n::tr("Quick Collection"), quick.is_some(), json!({"kind": "album", "id": quick.map(|q| q.0)}));
+                row(ui, "quick", crate::i18n::tr("Quick Collection"), true, json!({"showQuick": true}));
                 row(ui, "previous", crate::i18n::tr("Previous Import"), true, json!({"kind": "recentlyAdded"}));
                 if !albums.is_empty() {
                     craft::ui::display::Divider::horizontal().show(ui);
@@ -741,7 +768,8 @@ fn status_strip(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
         child.data_mut(|d| d.insert_temp(open_id, open));
         if let Some(to) = go {
             let ctx = child.ctx().clone();
-            if let Err(e) = app.run("library.source", to) {
+            let r = if to["showQuick"] == true { app.run("album.showQuick", json!({})) } else { app.run("library.source", to) };
+            if let Err(e) = r {
                 app.toast(&ctx, e);
             }
         }
@@ -882,14 +910,124 @@ fn end_sliding(ui: &mut egui::Ui) {
     ui.add_space(-h * (1.0 - s.open));
 }
 
+// ------------------------------------------------------------------------------ panel columns, Solo Mode
+
+/// Panels Solo Mode leaves alone: Lightroom keeps the Navigator and the Histogram at the top of their columns.
+const SOLO_EXEMPT: [&str; 2] = ["navigator", "histogram"];
+
+fn column_now_id() -> egui::Id {
+    egui::Id::unique("classic-column-now")
+}
+
+/// The headers drawn from here on belong to column `col` ("left", "right", or "window": the clock's floating window,
+/// which takes no part in Solo Mode). The headers seen in the column's last pass become its list.
+fn begin_column(ctx: &egui::Context, col: &'static str) {
+    ctx.data_mut(|d| {
+        let seen = d.remove_temp::<Vec<(String, String)>>(egui::Id::unique(("classic-column-next", col))).unwrap_or_default();
+        if !seen.is_empty() {
+            d.insert_temp(egui::Id::unique(("classic-column", col)), seen);
+        }
+        d.insert_temp(column_now_id(), col);
+    });
+}
+
+fn column_now(ctx: &egui::Context) -> &'static str {
+    ctx.data(|d| d.get_temp::<&'static str>(column_now_id())).unwrap_or("left")
+}
+
+/// The panels of column `col` as last drawn: `(id, title)`.
+fn column_panels(ctx: &egui::Context, col: &str) -> Vec<(String, String)> {
+    ctx.data(|d| d.get_temp::<Vec<(String, String)>>(egui::Id::unique(("classic-column", col)))).unwrap_or_default()
+}
+
+fn note_panel(ctx: &egui::Context, col: &'static str, id: &str, title: &str) {
+    ctx.data_mut(|d| {
+        let v = d.get_temp_mut_or_default::<Vec<(String, String)>>(egui::Id::unique(("classic-column-next", col)));
+        if !v.iter().any(|(k, _)| k == id) {
+            v.push((id.to_string(), title.to_string()));
+        }
+    });
+}
+
+/// Whether Solo Mode is on for a column (kept between launches): opening a panel there closes the others.
+fn solo_on(ctx: &egui::Context, col: &str) -> bool {
+    col != "window" && hidden(ctx, &format!("solo-{col}"))
+}
+
+/// Whether panel `id` is on show (unticked in its header's menu: not drawn at all).
+fn shown(ctx: &egui::Context, id: &str) -> bool {
+    !hidden(ctx, &format!("panel-off:{id}"))
+}
+
+/// Lightroom's disclosure triangle in Solo Mode: drawn in dots.
+fn dotted_triangle(p: &egui::Painter, pts: &[egui::Pos2], col: Color32) {
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        let n = ((b - a).length() / 1.7).ceil().max(1.0) as usize;
+        for k in 0..n {
+            p.circle_filled(a + (b - a) * (k as f32 / n as f32), 0.65, col);
+        }
+    }
+}
+
+/// The menu a header's right-click opens: the column's panels, ticked when on show, then Solo Mode, Expand All and
+/// Collapse All.
+fn header_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, col: &'static str) {
+    let panels = column_panels(ui.ctx(), col);
+    for (key, title) in &panels {
+        let id = key.strip_prefix("classic.").unwrap_or(key);
+        let mut on = shown(ui.ctx(), id);
+        let r = ui.checkbox(&mut on, title.as_str());
+        register(ui, format!("classicPanelMenu:{id}"), r.rect);
+        if r.changed() {
+            set_hidden(ui.ctx(), &format!("panel-off:{id}"), !on);
+        }
+    }
+    if col == "window" {
+        return;
+    }
+    ui.separator();
+    let mut solo = solo_on(ui.ctx(), col);
+    let r = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
+    register(ui, "classicPanelMenu:solo", r.rect);
+    if r.changed() {
+        set_hidden(ui.ctx(), &format!("solo-{col}"), solo);
+        ui.close();
+    }
+    ui.separator();
+    let expand = ui.button(crate::i18n::tr("Expand All"));
+    register(ui, "classicPanelMenu:expandAll", expand.rect);
+    let collapse = ui.button(crate::i18n::tr("Collapse All"));
+    register(ui, "classicPanelMenu:collapseAll", collapse.rect);
+    if expand.clicked() {
+        app.ui.folded_sections.retain(|k| !panels.iter().any(|(p, _)| p == k));
+        ui.close();
+    }
+    if collapse.clicked() {
+        for (k, _) in &panels {
+            if !app.ui.section_folded(k) {
+                app.ui.folded_sections.push(k.clone());
+            }
+        }
+        ui.close();
+    }
+}
+
 fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: &str, title: &str, left: bool) -> bool {
     end_sliding(ui);
     let key = format!("classic.{id}");
+    let title = crate::i18n::tr(title);
+    let col = column_now(ui.ctx());
+    note_panel(ui.ctx(), col, &key, title);
+    // unticked in the header's menu: not on show
+    if !shown(ui.ctx(), id) {
+        return false;
+    }
     let open = !app.ui.section_folded(&key);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::click());
-    let title = crate::i18n::tr(title);
     crate::widgets::announce_disclosure(&resp, true, open, title);
     register(ui, format!("section:{key}"), r);
+    let solo = solo_on(ui.ctx(), col);
     let p = ui.painter();
     // the header warms up under the pointer instead of switching
     let warm = ui.ctx().animate_bool_with_time(resp.id.with("warm"), resp.hovered(), 0.12);
@@ -917,7 +1055,10 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
         vec![pos2(tri_x + s * 0.6, cy - s), pos2(tri_x + s * 0.6, cy + s), pos2(tri_x - s * 0.7, cy)]
     };
     let disclosure = if open { "PanelDisclosureOpen" } else if left { "PanelDisclosureClosed" } else { "PanelDisclosureClosedRt" };
-    if !lrc::paint(p, disclosure, pos2(tri_x, cy), 1.0) {
+    if solo && !SOLO_EXEMPT.contains(&id) {
+        // (Solo Mode: Lightroom's triangles are dotted)
+        dotted_triangle(p, &tri, rgb(0xb4b4b4));
+    } else if !lrc::paint(p, disclosure, pos2(tri_x, cy), 1.0) {
         p.add(egui::Shape::convex_polygon(tri, rgb(0xb4b4b4), Stroke::NONE));
     }
     p.line_segment([pos2(r.left(), r.top() + 0.5), pos2(r.right(), r.top() + 0.5)], Stroke::new(1.0, rgb(0x3c3c3c)));
@@ -928,7 +1069,18 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id
     }
     if resp.clicked() {
         app.ui.toggle_folded(&key);
+        // ⌥-click, or any click in Solo Mode: the panel opens alone in its column
+        let alt = ui.input(|i| i.modifiers.alt);
+        if !open && (alt || solo) && col != "window" && !SOLO_EXEMPT.contains(&id) {
+            for (k, _) in column_panels(ui.ctx(), col) {
+                let exempt = SOLO_EXEMPT.iter().any(|e| k == format!("classic.{e}"));
+                if k != key && !exempt && !app.ui.section_folded(&k) {
+                    app.ui.folded_sections.push(k);
+                }
+            }
+        }
     }
+    resp.context_menu(|ui| header_menu(app, ui, col));
     // the body slides: drawn while it is on its way, clipped to the part that is open
     let linear = ui.ctx().animate_bool_with_time(resp.id.with("slide"), open, 0.18);
     let eased = 1.0 - (1.0 - linear).powi(3);
@@ -1008,14 +1160,139 @@ fn group_title(ui: &mut egui::Ui, t: &Tokens, title: &str) {
     text_shadowed(ui.painter(), pos2(r.left() + 6.0 + name_w + 10.0, r.center().y + 1.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.font(10.5), rgb(0xc8c8c8));
 }
 
-/// Two wide buttons at the foot of a group ("Copy… Paste", "Previous Reset").
+/// A group sub-heading that resets its group, as Lightroom's: a double-click on "Tone" puts Exposure … Blacks back;
+/// while ⌥ is held every such heading reads "Reset Tone" and a single click does it.
+fn group_title_reset(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, title: &str, controls: &[&str]) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
+    register(ui, format!("groupTitle:{title}"), r);
+    let alt = ui.input(|i| i.modifiers.alt);
+    let name_w = (r.width() * 0.24).clamp(56.0, 90.0);
+    let text = if alt { crate::i18n::tr_format!("Reset {title}", title = crate::i18n::tr(title)) } else { crate::i18n::tr(title).to_string() };
+    let ink = if alt && resp.hovered() { rgb(0xf0f0f0) } else { rgb(0xc8c8c8) };
+    text_shadowed(ui.painter(), pos2(r.left() + 6.0 + name_w + 10.0, r.center().y + 1.0), Align2::LEFT_CENTER, text, t.font(10.5), ink);
+    let resp = resp.on_hover_text(crate::i18n::tr_format!("Double-click to reset {title}", title = crate::i18n::tr(title)));
+    if resp.double_clicked() || (alt && resp.clicked()) {
+        let label = format!("Reset {title}");
+        if let Err(e) = app.run("classic.resetControls", json!({"controls": controls, "label": label})) {
+            app.toast(ui.ctx(), e);
+        }
+    }
+}
+
+/// What a foot button's ⌥ alternative is, as Lightroom's: Reset → Set Default…, Sync… → Sync (no dialog). `None`:
+/// the button stays as it is.
+fn alt_of(cmd: &str) -> Option<(&'static str, &'static str)> {
+    match cmd {
+        "develop.reset" => Some(("Set Default…", "classic:setDefault")),
+        "develop.sync" => Some(("Sync", "develop.sync")),
+        _ => None,
+    }
+}
+
+fn set_default_id() -> egui::Id {
+    egui::Id::unique("classic-set-default")
+}
+
+/// Lightroom's Set Default Develop Settings dialog (⌥ over Reset): the current settings become the default for the
+/// photo's camera, or the camera goes back to the built-in defaults.
+fn set_default_dialog(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if !ctx.data(|d| d.get_temp::<bool>(set_default_id())).unwrap_or(false) {
+        return;
+    }
+    let camera = app.session.active().and_then(|id| app.session.catalog.photo(id)).map(|p| p.meta.camera.trim().to_string()).unwrap_or_default();
+    let mut close = false;
+    let mut run: Option<&str> = None;
+    egui::Window::new(crate::i18n::tr("Set Default Develop Settings"))
+        .id(egui::Id::unique("classic-set-default-window"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -60.0))
+        .fixed_size(vec2(470.0, 0.0))
+        .show(ctx, |ui| {
+            let t = Tokens::get(ui.ctx());
+            ui.add_space(4.0);
+            if camera.is_empty() {
+                ui.label(egui::RichText::new(crate::i18n::tr("This photo's camera is not known, so there is no camera to set a default for.")).font(t.font(12.0)));
+            } else {
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr_format!(
+                        "Update the default settings for “{camera}” to the current settings? Photos of this camera are reset to them, and new imports from it get them.",
+                        camera = camera
+                    ))
+                    .font(t.font(12.0)),
+                );
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(crate::i18n::tr("Crop, geometry, masks and spot removal are not part of a default.")).font(t.font(10.5)).color(t.text_dim));
+                // Update turns camera-specific defaults on for the whole library (as Lightroom ticks "Override master
+                // setting for specific cameras"): say so when that wakes up defaults kept for other cameras
+                let d = &app.session.import_defaults;
+                let others = d.cameras.iter().filter(|c| !c.camera.eq_ignore_ascii_case(&camera)).count();
+                if !d.per_camera {
+                    let note = if others > 0 {
+                        crate::i18n::tr_format!(
+                            "Updating also turns on camera-specific defaults (Settings → Import), so the defaults kept for {n} other cameras apply again.",
+                            n = others
+                        )
+                    } else {
+                        crate::i18n::tr("Updating also turns on camera-specific defaults (Settings → Import).").to_string()
+                    };
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(note).font(t.font(10.5)).color(t.text_dim));
+                }
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let restore = ui.add_enabled(!camera.is_empty(), egui::Button::new(crate::i18n::tr("Restore Adobe Default Settings")));
+                register(ui, "button:classic-setDefault-restore", restore.rect);
+                if restore.clicked() {
+                    run = Some("restore");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let update = ui.add_enabled(!camera.is_empty(), egui::Button::new(crate::i18n::tr("Update to Current Settings")));
+                    register(ui, "button:classic-setDefault-update", update.rect);
+                    if update.clicked() {
+                        run = Some("update");
+                    }
+                    let cancel = ui.button(crate::i18n::tr("Cancel"));
+                    register(ui, "button:classic-setDefault-cancel", cancel.rect);
+                    if cancel.clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+    if let Some(action) = run {
+        close = true;
+        match app.run("classic.cameraDefault", json!({"action": action})) {
+            Ok(_) if action == "update" => app.toast(ctx, crate::i18n::tr_format!("New default settings for {camera}", camera = camera)),
+            Ok(_) => app.toast(ctx, crate::i18n::tr_format!("{camera} is back to the default settings", camera = camera)),
+            Err(e) => app.toast(ctx, e),
+        }
+    }
+    if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ctx.data_mut(|d| d.remove::<bool>(set_default_id()));
+    }
+}
+
+/// Two wide buttons at the foot of a group ("Copy… Paste", "Previous Reset"). While ⌥ is held a button with an
+/// alternative ([`alt_of`]) shows and does that instead.
 fn foot_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, left: (&str, &str), right: (&str, &str)) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let gap = 8.0;
     let w = (r.width() - gap - 8.0) / 2.0;
+    let alt = ui.input(|i| i.modifiers.alt);
     for (i, (label, cmd)) in [left, right].into_iter().enumerate() {
         let b = Rect::from_min_size(pos2(r.left() + 4.0 + i as f32 * (w + gap), r.top() + 6.0), vec2(w, 24.0));
         let resp = ui.interact(b, egui::Id::unique(("classic-foot", cmd)), Sense::click());
+        // (the button keeps its own id under ⌥ too, so a click that holds ⌥ lands on it)
+        register(ui, format!("button:classic-{cmd}"), b);
+        let (label, cmd) = match alt_of(cmd).filter(|_| alt) {
+            Some((l, c)) => {
+                register(ui, if c == "classic:setDefault" { "button:classic-setDefault".to_string() } else { format!("button:classic-{c}-alt") }, b);
+                (l, c)
+            }
+            None => (label, cmd),
+        };
         // Lightroom's push button: a soft top-to-bottom gradient, a light top rim, a dark edge
         let (top, bottom) = if resp.is_pointer_button_down_on() {
             (rgb(0x3a3a3a), rgb(0x444444))
@@ -1039,9 +1316,12 @@ fn foot_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
         }
         text_shadowed(ui.painter(), b.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(12.5), rgb(0xc4c4c4));
         let _ = c;
-        register(ui, format!("button:classic-{cmd}"), b);
         if resp.clicked() {
-            let _ = app.run(cmd, json!({}));
+            if cmd == "classic:setDefault" {
+                ui.ctx().data_mut(|d| d.insert_temp(set_default_id(), true));
+            } else if let Err(e) = app.run(cmd, json!({})) {
+                app.toast(ui.ctx(), e);
+            }
         }
     }
 }
@@ -1050,6 +1330,7 @@ fn foot_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chro
 
 fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, module: Module) {
     ui.spacing_mut().item_spacing.y = 0.0;
+    begin_column(ui.ctx(), "left");
     let foot = 34.0;
     let avail = ui.available_height() - foot;
     ui.allocate_ui(vec2(ui.available_width(), avail), |ui| {
@@ -1057,33 +1338,21 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
         ui.spacing_mut().item_spacing.y = 0.0;
         let nav_top = ui.cursor().min;
         let nav_open = header(app, ui, t, c, "navigator", "Navigator", true);
-        navigator_zoom(app, ui, t, Rect::from_min_size(nav_top, vec2(ui.available_width(), HEADER_H)));
+        if shown(ui.ctx(), "navigator") {
+            navigator_zoom(app, ui, t, Rect::from_min_size(nav_top, vec2(ui.available_width(), HEADER_H)));
+        }
         if nav_open {
             navigator(app, ui, t, c);
         }
+        end_sliding(ui);
         match module {
             Module::Develop => {
                 let id = app.session.active();
-                // "Preset : name" and its Amount, in their own box over the Presets panel
-                panel_box(ui, c, |ui| crate::panels::presets::classic_amount(app, ui));
-                let presets_top = ui.cursor().min;
-                let presets_open = header(app, ui, t, c, "presets", "Presets", true);
-                presets_buttons(app, ui, Rect::from_min_size(presets_top, vec2(ui.available_width(), HEADER_H)));
-                if presets_open {
-                    ml_presets(app, ui, t, c);
-                    // Presets has the rest of the rail: Snapshots and History live in their own window (the clock
-                    // on this header opens it)
-                    let h = (ui.available_height() - 6.0).max(120.0);
-                    panel_box(ui, c, |ui| {
-                        ui.allocate_ui(vec2(ui.available_width(), h), |ui| crate::panels::presets::show(app, ui));
-                    });
-                }
-                end_sliding(ui);
+                develop_left(app, ui, t, c, id);
                 history_window(app, ui, t, c, id);
             }
             _ => {
                 // Catalog, Folders, Collections at Lightroom's sizes
-                end_sliding(ui);
                 library::left_panels(app, ui, t, c);
             }
         }
@@ -1094,24 +1363,117 @@ fn left_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
     }
 }
 
+/// Develop's left column under the Navigator, as Lightroom's: Presets, Snapshots, History, Collections, scrolling
+/// together on the rail. Presets takes the room the others leave while they are closed, and when
+/// one of them is open, about a quarter of the column (its list scrolls inside).
+fn develop_left(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: Option<PhotoId>) {
+    let view_h = ui.available_height();
+    let out = rail_scroll(ui, "left", "classic-develop-left").show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let top0 = ui.cursor().top();
+        let ctx = ui.ctx().clone();
+        if shown(&ctx, "presets") {
+            // "Preset : name" and its Amount, in their own box over the Presets panel
+            panel_box(ui, c, |ui| crate::panels::presets::classic_amount(app, ui));
+        }
+        let presets_top = ui.cursor().min;
+        let presets_open = header(app, ui, t, c, "presets", "Presets", true);
+        if shown(&ctx, "presets") {
+            presets_buttons(app, ui, Rect::from_min_size(presets_top, vec2(ui.available_width(), HEADER_H)));
+        }
+        if presets_open {
+            ml_presets(app, ui, t, c);
+            let others = ["snapshots", "history", "collections"];
+            let closed = others.iter().all(|k| !shown(&ctx, k) || app.ui.section_folded(&format!("classic.{k}")));
+            let below = others.iter().filter(|k| shown(&ctx, k)).count() as f32 * HEADER_H;
+            let used = ui.cursor().top() - top0;
+            let h = if closed { view_h - used - below - 16.0 } else { view_h * 0.28 };
+            let h = h.max(120.0);
+            panel_box(ui, c, |ui| {
+                ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
+                    ui.set_min_height(h);
+                    crate::panels::presets::show(app, ui);
+                });
+            });
+        }
+        let snap_top = ui.cursor().min;
+        let snap_open = header(app, ui, t, c, "snapshots", "Snapshots", true);
+        if shown(&ctx, "snapshots") {
+            history::snapshots_plus(app, ui, Rect::from_min_size(snap_top, vec2(ui.available_width(), HEADER_H)), "");
+        }
+        if snap_open && let Some(id) = id {
+            library::list_box(ui, c, |ui| history::snapshots_body(app, ui, t, id, ""));
+        }
+        let hist_top = ui.cursor().min;
+        let hist_open = header(app, ui, t, c, "history", "History", true);
+        if shown(&ctx, "history") {
+            history::history_clear(app, ui, Rect::from_min_size(hist_top, vec2(ui.available_width(), HEADER_H)), "");
+        }
+        if hist_open && let Some(id) = id {
+            library::list_box(ui, c, |ui| history::history_body(app, ui, t, id, ""));
+        }
+        let coll_top = ui.cursor().min;
+        let coll_open = header(app, ui, t, c, "collections", "Collections", true);
+        if shown(&ctx, "collections") {
+            library::new_collection(app, ui, Rect::from_min_size(coll_top, vec2(ui.available_width(), HEADER_H)));
+        }
+        if coll_open {
+            library::list_box(ui, c, |ui| library::collections(app, ui, t));
+        }
+        end_sliding(ui);
+    });
+    note_scroll(ui, "left", &out);
+}
+
 /// Machine Learning Presets: what the library's own edits suggest for the photo in front (`classic_suggest`), each
 /// in a ring whose colours say where it comes from: blue to magenta from photos like this one, teal to blue the
 /// owner's usual, amber to pink what they do lately, grey a general starting point. A click applies one; + keeps it
 /// as a preset.
 fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome) {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<(u64, f64, serde_json::Value)>> = Mutex::new(None);
     let Some(id) = app.session.active() else { return };
     let now = ui.input(|i| i.time);
+    // worked out on a worker thread (the statistics go over every edited photo of the catalog: about a second on a
+    // large one), again when the catalog changes, at most every 1.5 s for the same photo; the last result for this
+    // photo shows meanwhile, nothing for another photo
+    let key = (id.0, app.session.catalog.revision);
+    let start = {
+        let st = ML.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.done_key != Some(key) && !st.running && (st.last_photo != Some(id.0) || now - st.last_start > 1.5 || now < st.last_start)
+    };
+    if start && let Some(input) = app.session.classic_suggest_input(id) {
+        {
+            let mut st = ML.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.running = true;
+            st.last_start = now;
+            st.last_photo = Some(id.0);
+        }
+        let started = crate::tasks::spawn(
+            app,
+            "Machine Learning Presets",
+            None,
+            move || lightcraft_engine::classic_suggest::classic_suggest_run(input),
+            move |_app, ctx, v| {
+                let mut st = ML.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.running = false;
+                st.done_key = Some(key);
+                st.shown = Some((key.0, v));
+                ctx.request_repaint();
+            },
+        );
+        if started.is_err() {
+            // (no worker thread: worked out here)
+            let v = app.session.classic_suggest(id);
+            let mut st = ML.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.running = false;
+            st.done_key = Some(key);
+            st.shown = Some((id.0, v));
+        }
+    }
     let found = {
-        let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*cache {
-            Some((pid, at, v)) if *pid == id.0 && now - at < 5.0 && now >= *at => v.clone(),
-            _ => {
-                let v = app.session.classic_suggest(id);
-                *cache = Some((id.0, now, v.clone()));
-                v
-            }
+        let st = ML.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &st.shown {
+            Some((pid, v)) if *pid == id.0 => v.clone(),
+            _ => return,
         }
     };
     let list: Vec<serde_json::Value> = found["suggestions"].as_array().cloned().unwrap_or_default();
@@ -1185,9 +1547,22 @@ fn ml_presets(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome
             Ok(_) => crate::panels::presets::open_masks_after(app, masks_before),
             Err(e) => app.toast(&ctx, e),
         }
-        *CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // (worked out again: a saved preset or an applied one changes what the library suggests)
+        ML.lock().unwrap_or_else(std::sync::PoisonError::into_inner).done_key = None;
     }
 }
+
+/// The Machine Learning Presets strip's state: what shows, for which photo and catalog revision it was worked out,
+/// whether a worker is on it.
+struct MlState {
+    shown: Option<(u64, serde_json::Value)>,
+    done_key: Option<(u64, u64)>,
+    running: bool,
+    last_start: f64,
+    last_photo: Option<u64>,
+}
+
+static ML: std::sync::Mutex<MlState> = std::sync::Mutex::new(MlState { shown: None, done_key: None, running: false, last_start: f64::NEG_INFINITY, last_photo: None });
 
 /// The active photo at Navigator size in its well, FIT · FILL · 100% under it.
 fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, _c: &Chrome) {
@@ -1219,7 +1594,8 @@ fn history_open_id() -> egui::Id {
     egui::Id::unique("classic-history-window-open")
 }
 
-/// Snapshots and History in a floating window of their own, off the left rail.
+/// Snapshots and History in a floating window of their own (the clock on the Presets header): the same panels as in
+/// the left column, kept apart from it (their own fold state; no part in Solo Mode).
 fn history_window(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: Option<PhotoId>) {
     let ctx = ui.ctx().clone();
     let mut open = ctx.data_mut(|d| d.get_persisted::<bool>(history_open_id())).unwrap_or(false);
@@ -1235,18 +1611,25 @@ fn history_window(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
         .default_pos(pos2(360.0, 120.0))
         .frame(egui::Frame::window(ui.style()).fill(rgb(0x3a3a3a)).inner_margin(egui::Margin::same(4)))
         .show(&ctx, |ui| {
+            begin_column(ui.ctx(), "window");
             ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if header(app, ui, t, c, "snapshots", "Snapshots", true)
-                    && let Some(id) = id
-                {
-                    panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Versions));
+                let top = ui.cursor().min;
+                let snap = header(app, ui, t, c, "snapshotsWindow", "Snapshots", true);
+                if shown(ui.ctx(), "snapshotsWindow") {
+                    history::snapshots_plus(app, ui, Rect::from_min_size(top, vec2(ui.available_width(), HEADER_H)), "window");
                 }
-                if header(app, ui, t, c, "history", "History", true)
-                    && let Some(id) = id
-                {
-                    panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Activity));
+                if snap && let Some(id) = id {
+                    library::list_box(ui, c, |ui| history::snapshots_body(app, ui, t, id, "window"));
+                }
+                let top = ui.cursor().min;
+                let hist = header(app, ui, t, c, "historyWindow", "History", true);
+                if shown(ui.ctx(), "historyWindow") {
+                    history::history_clear(app, ui, Rect::from_min_size(top, vec2(ui.available_width(), HEADER_H)), "window");
+                }
+                if hist && let Some(id) = id {
+                    library::list_box(ui, c, |ui| history::history_body(app, ui, t, id, "window"));
                 }
                 end_sliding(ui);
             });
@@ -1325,6 +1708,7 @@ fn navigator_zoom(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, hr: Re
 
 fn right_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, module: Module) {
     ui.spacing_mut().item_spacing.y = 0.0;
+    begin_column(ui.ctx(), "right");
     let Some(id) = app.session.active() else {
         let r = ui.max_rect();
         if crate::panels::empty_library::shown(&app.session) {
@@ -1580,7 +1964,12 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                             }
                         }
                         ui.add_space(14.0);
-                        ui.label(egui::RichText::new(crate::i18n::tr("WB:")).font(t.font(10.5)).color(rgb(0xb4b4b4)));
+                        // (a double-click on "WB:" puts the white balance back, as Lightroom's)
+                        let wb = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("WB:")).font(t.font(10.5)).color(rgb(0xb4b4b4))).sense(Sense::click()));
+                        register(ui, "groupTitle:White Balance", wb.rect);
+                        if wb.double_clicked() || (wb.clicked() && ui.input(|i| i.modifiers.alt)) {
+                            let _ = app.run("classic.resetControls", json!({"controls": ["wb.temp", "wb.tint"], "label": "Reset White Balance"}));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
                             let r = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(d.wb.mode.label()), t.font(11.5), t.text_label);
@@ -1599,8 +1988,9 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                     });
                 });
                 if raw {
-                    edit::control(app, ui, d, "wb.temp", true);
-                    edit::control(app, ui, d, "wb.tint", true);
+                    for c2 in ["wb.temp", "wb.tint"] {
+                        super::keys::basic_row(app, ui, c2, |app, ui| edit::control(app, ui, d, c2, true));
+                    }
                 } else {
                     let out = crate::widgets::slider(ui, &edit::REL_TEMP, edit::k_to_rel(d.wb.temp), true, None);
                     edit::apply_slider_out(app, &edit::REL_TEMP, out, |app, v| {
@@ -1611,23 +2001,25 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                 }
             });
             group_box(ui, |ui| {
-                group_title(ui, t, "Tone");
+                group_title_reset(app, ui, t, "Tone", &["light.exposure", "light.contrast", "light.highlights", "light.shadows", "light.whites", "light.blacks"]);
                 edit::hdr_row(app, ui, d, id);
-                edit::control(app, ui, d, "light.exposure", true);
-                edit::control(app, ui, d, "light.contrast", true);
+                for c2 in ["light.exposure", "light.contrast"] {
+                    super::keys::basic_row(app, ui, c2, |app, ui| edit::control(app, ui, d, c2, true));
+                }
                 ui.add_space(8.0);
                 for c2 in ["light.highlights", "light.shadows", "light.whites", "light.blacks"] {
-                    edit::control(app, ui, d, c2, true);
+                    super::keys::basic_row(app, ui, c2, |app, ui| edit::control(app, ui, d, c2, true));
                 }
             });
             group_box(ui, |ui| {
-                group_title(ui, t, "Presence");
+                group_title_reset(app, ui, t, "Presence", &["effects.texture", "effects.clarity", "effects.dehaze", "color.vibrance", "color.saturation"]);
                 for c2 in ["effects.texture", "effects.clarity", "effects.dehaze"] {
-                    edit::control(app, ui, d, c2, true);
+                    super::keys::basic_row(app, ui, c2, |app, ui| edit::control(app, ui, d, c2, true));
                 }
                 ui.add_space(8.0);
-                edit::control(app, ui, d, "color.vibrance", true);
-                edit::control(app, ui, d, "color.saturation", true);
+                for c2 in ["color.vibrance", "color.saturation"] {
+                    super::keys::basic_row(app, ui, c2, |app, ui| edit::control(app, ui, d, c2, true));
+                }
             });
         });
     }
@@ -1644,7 +2036,7 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
     }
     if header(app, ui, t, c, "detail", "Detail", false) {
         panel_box(ui, c, |ui| {
-            group_title(ui, t, "Sharpening");
+            group_title_reset(app, ui, t, "Sharpening", &["detail.sharpenAmount", "detail.sharpenRadius", "detail.sharpenDetail", "detail.sharpenMasking"]);
             for c2 in ["detail.sharpenAmount", "detail.sharpenRadius", "detail.sharpenDetail", "detail.sharpenMasking"] {
                 edit::control(app, ui, d, c2, c2 == "detail.sharpenAmount" || d.detail.sharpen_amount > 0.0);
             }
@@ -1654,7 +2046,13 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
             crate::panels::denoise::detail_toggle(app, ui, id, on, applicable);
             edit::control(app, ui, d, "enhance.denoise", applicable && on);
             crate::panels::denoise::detail_status(app, ui, id, if on { d.enhance.denoise } else { 0.0 });
-            group_title(ui, t, "Manual Noise Reduction");
+            group_title_reset(
+                app,
+                ui,
+                t,
+                "Manual Noise Reduction",
+                &["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"],
+            );
             for c2 in
                 ["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"]
             {
@@ -1686,17 +2084,30 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
                 }
             });
             if d.optics.lens_profile {
-                group_title(ui, t, "Amount");
+                group_title_reset(app, ui, t, "Amount", &["optics.profileDistortion", "optics.profileVignetting"]);
                 for c2 in ["optics.profileDistortion", "optics.profileVignetting"] {
                     edit::control(app, ui, d, c2, has_lens);
                 }
             }
-            group_title(ui, t, "Manual");
+            group_title_reset(app, ui, t, "Manual", &["optics.distortion", "optics.vignetting", "optics.vignettingMidpoint"]);
             for c2 in ["optics.distortion", "optics.vignetting"] {
                 edit::control(app, ui, d, c2, true);
             }
             edit::control(app, ui, d, "optics.vignettingMidpoint", d.optics.vignetting != 0.0);
-            group_title(ui, t, "Defringe");
+            group_title_reset(
+                app,
+                ui,
+                t,
+                "Defringe",
+                &[
+                    "optics.defringePurple",
+                    "optics.defringePurpleHueLo",
+                    "optics.defringePurpleHueHi",
+                    "optics.defringeGreen",
+                    "optics.defringeGreenHueLo",
+                    "optics.defringeGreenHueHi",
+                ],
+            );
             edit::control(app, ui, d, "optics.defringePurple", true);
             let on = d.optics.defringe_purple_amount > 0.0;
             edit::control(app, ui, d, "optics.defringePurpleHueLo", on);
@@ -1709,16 +2120,22 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
     }
     if header(app, ui, t, c, "effects", "Effects", false) {
         panel_box(ui, c, |ui| {
-            group_title(ui, t, "Post-Crop Vignetting");
+            group_title_reset(
+                app,
+                ui,
+                t,
+                "Post-Crop Vignetting",
+                &["vignette.amount", "vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"],
+            );
             for c2 in ["vignette.amount", "vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"] {
                 edit::control(app, ui, d, c2, c2 == "vignette.amount" || d.vignette.amount != 0.0);
             }
-            group_title(ui, t, "Grain");
+            group_title_reset(app, ui, t, "Grain", &["grain.amount", "grain.size", "grain.roughness"]);
             for c2 in ["grain.amount", "grain.size", "grain.roughness"] {
                 edit::control(app, ui, d, c2, c2 == "grain.amount" || d.grain.amount != 0.0);
             }
             // Camera Raw's Glow: the style, then Amount, Range, Spread, Warmth (and a direction for the trails)
-            group_title(ui, t, "Glow");
+            group_title_reset(app, ui, t, "Glow", &["glow.amount", "glow.range", "glow.spread", "glow.warmth", "glow.direction", "glow.softness"]);
             egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 }).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -1742,15 +2159,44 @@ fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
     }
     if header(app, ui, t, c, "calibration", "Calibration", false) {
         panel_box(ui, c, |ui| {
-            group_title(ui, t, "Shadows");
-            edit::control(app, ui, d, "calibration.shadowsTint", true);
+            calibration_process_row(app, ui, t);
+            group_title_reset(app, ui, t, "Shadows", &["calibration.shadowsTint"]);
+            edit::control_override(app, ui, d, "calibration.shadowsTint", true, Some(crate::i18n::tr("Tint")));
             for (title, k) in [("Red Primary", "red"), ("Green Primary", "green"), ("Blue Primary", "blue")] {
-                group_title(ui, t, title);
-                edit::control(app, ui, d, &format!("calibration.{k}Hue"), true);
-                edit::control(app, ui, d, &format!("calibration.{k}Sat"), true);
+                let (hue, sat) = (format!("calibration.{k}Hue"), format!("calibration.{k}Sat"));
+                group_title_reset(app, ui, t, title, &[hue.as_str(), sat.as_str()]);
+                edit::control_override(app, ui, d, &hue, true, Some(crate::i18n::tr("Hue")));
+                edit::control_override(app, ui, d, &sat, true, Some(crate::i18n::tr("Saturation")));
             }
         });
     }
+}
+
+/// Lightroom Classic's first Calibration row, `Process :  Version 6 ÷`. LightCraft has no Lightroom process
+/// versions (its own `ProcessVersion` is not touched here), so the popup holds the one current version, ticked.
+fn calibration_process_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 2 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Process :")).font(t.font(10.5)).color(rgb(0xb4b4b4)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let max = ui.available_width();
+                let r = crate::widgets::dropdown_within(ui, "calibrationProcess", crate::i18n::tr("Version 6"), t.font(11.0), t.text_label, max);
+                if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                    use craft::ui::contract::overlay::Trigger;
+                    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+                    craft::ui::menu::Menu::new(crate::i18n::tr("Process").to_owned())
+                        .id_salt(("classic-process-menu", app.session.active()))
+                        .opened_by(&r, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            let _ = craft::ui::menu::MenuItem::new(crate::i18n::tr("Version 6 (Current)").to_owned())
+                                .id_salt("process-v6")
+                                .entry_checked(true)
+                                .show(ui);
+                        });
+                }
+            });
+        });
+    });
 }
 
 /// The top of Lightroom Classic's Healing panel: its name, then `Mode :` with one button per mode, the one in
@@ -1976,22 +2422,29 @@ fn wb_dropper(p: &egui::Painter, c: egui::Pos2, hot: bool) {
 }
 
 /// Lightroom's White Balance Selector in the hand: its dropper follows the pointer, tip on the pixel it will read.
-pub fn wb_cursor(app: &LightcraftApp, ctx: &egui::Context) {
+pub fn wb_cursor(app: &mut LightcraftApp, ctx: &egui::Context) {
     let drag = egui::Id::unique("classic-wb-drag");
     if !ctx.input(|i| i.pointer.primary_down()) {
         ctx.data_mut(|d| d.remove::<bool>(drag));
     }
-    if app.ui.tool != "wbPicker" || lrc::get(ctx, "EyedropperCursor").is_none() {
+    if app.ui.tool != "wbPicker" || !layout::on(app) {
         return;
     }
     let Some(at) = ctx.input(|i| i.pointer.latest_pos()) else { return };
     let dragging = ctx.data(|d| d.get_temp::<bool>(drag)).unwrap_or(false);
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("classic-wb-cursor")));
+    // the loupe over the photo (also with no Lightroom cursor image to draw)
+    wb_loupe::loupe(app, ctx, &p, at);
+    if lrc::get(ctx, "EyedropperCursor").is_none() {
+        return;
+    }
     // over the photo's side of the window, or anywhere while it is being carried there
     if !dragging && at.x > ctx.content_rect().right() - 300.0 {
         return;
     }
     ctx.set_cursor_icon(egui::CursorIcon::None);
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("classic-wb-cursor")));
     lrc::paint(&p, "EyedropperCursor", at + vec2(15.0, -15.0), 1.0);
     ctx.request_repaint();
 }
+
+pub use wb_loupe::wb_keep_after_pick;

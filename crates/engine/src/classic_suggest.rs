@@ -7,7 +7,8 @@
 //! does ("Night · Punchy & Faded"). It is nearest-neighbour statistics over the catalog, computed on this computer
 //! each time it is asked for; nothing is trained elsewhere and nothing leaves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_catalog::Photo;
 use lightcraft_develop::DevelopSettings;
@@ -109,20 +110,60 @@ impl Context {
     }
 }
 
-/// What the owner changed on `p`, the taste controls only: `(path, value)`; `None` when it is not edited.
-fn taste(p: &Photo, default: &DevelopSettings) -> Option<(Vec<(String, f64)>, Value)> {
-    p.edited.as_ref()?;
-    let base = p.import_look.as_deref().cloned().unwrap_or_else(|| p.camera_defaults());
-    if *p.develop == base {
+/// What the owner changed on a photo, the taste controls only: `(path, value)` leaves and the profile.
+type Taste = (Vec<(String, f64)>, Value);
+
+/// What the owner changed from `base` to `develop`, the taste controls only; `None` when nothing changed.
+fn taste(develop: &DevelopSettings, base: &DevelopSettings) -> Option<Taste> {
+    if *develop == *base {
         return None;
     }
-    let _ = default;
-    let v = serde_json::to_value(&*p.develop).ok()?;
-    let b = serde_json::to_value(&base).ok()?;
+    let v = serde_json::to_value(develop).ok()?;
+    let b = serde_json::to_value(base).ok()?;
     let (mut path, mut leaves) = (String::new(), Vec::new());
     crate::classic_style::moved(&v, &b, &mut path, &mut leaves);
     leaves.retain(|(k, _)| TASTE.iter().any(|t| k.starts_with(t)) && k != "grain.seed");
     Some((leaves, v["profile"].clone()))
+}
+
+/// The diffs worked out so far, by photo: kept while the photo's settings (and import look) are the same
+/// allocations. Settings are immutable behind their `Arc`, and a `Weak` keeps its allocation from being reused, so
+/// a pointer match means the same settings (the pattern of `media/settings_hash.rs`).
+type Memo = HashMap<u64, (Weak<DevelopSettings>, Option<Weak<DevelopSettings>>, Option<Arc<Taste>>)>;
+static TASTE_MEMO: Mutex<Option<Memo>> = Mutex::new(None);
+
+fn same(w: &Weak<DevelopSettings>, a: &Arc<DevelopSettings>) -> bool {
+    std::ptr::eq(w.as_ptr(), Arc::as_ptr(a))
+}
+
+/// One edited photo, as the worker needs it: no reference into the session.
+struct Edited {
+    id: u64,
+    ctx: Context,
+    lately: bool,
+    work: Work,
+}
+
+enum Work {
+    /// diffed before, with these very settings
+    Known(Option<Arc<Taste>>),
+    /// to diff: the settings, the import look (if any) and the base they are compared with
+    Diff { develop: Arc<DevelopSettings>, look: Option<Arc<DevelopSettings>>, base: Arc<DevelopSettings> },
+}
+
+/// Everything [`classic_suggest_run`] needs, gathered cheaply from the session ([`Session::classic_suggest_input`]):
+/// `Send`, so the statistics can run off the UI thread.
+pub struct SuggestInput {
+    id: u64,
+    here: Context,
+    edited: Vec<Edited>,
+}
+
+impl SuggestInput {
+    /// The photo the suggestions are for.
+    pub fn photo(&self) -> u64 {
+        self.id
+    }
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -146,7 +187,7 @@ fn set(obj: &mut Map<String, Value>, path: &str, x: f64) {
 
 /// The preset a set of edits has in common: each control at least `share` of them move, at its median; and the
 /// profile most of them use. `None` when they have nothing in common.
-fn common(edits: &[&(Vec<(String, f64)>, Value)], share: f64) -> Option<Value> {
+fn common(edits: &[&Taste], share: f64) -> Option<Value> {
     let n = edits.len();
     let mut by: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for (leaves, _) in edits {
@@ -235,66 +276,120 @@ impl Session {
     /// The Machine Learning Presets for photo `id`: `{photo, context: [word], suggestions: [{key, kind: similar |
     /// usual | lately | craft, name, why, photos, settings}]}`.
     pub fn classic_suggest(&self, id: lightcraft_catalog::PhotoId) -> Value {
-        let Some(photo) = self.catalog.photo(id) else { return json!({"suggestions": []}) };
+        match self.classic_suggest_input(id) {
+            Some(input) => classic_suggest_run(input),
+            None => json!({"suggestions": []}),
+        }
+    }
+
+    /// What [`classic_suggest_run`] needs for photo `id`: the other edited photos' situations and settings (shared,
+    /// not copied), with the diffs already known from earlier runs. Cheap enough for the UI thread; `None` when the
+    /// photo is not in the catalog.
+    pub fn classic_suggest_input(&self, id: lightcraft_catalog::PhotoId) -> Option<SuggestInput> {
+        let photo = self.catalog.photo(id)?;
         let here = context(photo);
-        let default = DevelopSettings::default();
         let recent_from = {
             let today = crate::classic_style::today();
             crate::classic_style::days_before(&today, 90)
         };
-        // every other edited photo: how alike its situation is, what was changed, whether lately
-        let mut edits: Vec<(u32, bool, (Vec<(String, f64)>, Value))> = Vec::new();
+        let memo = TASTE_MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut edited = Vec::new();
         for p in self.catalog.photos() {
-            if p.deleted || p.id == id {
+            if p.deleted || p.id == id || p.edited.is_none() {
                 continue;
             }
-            if let Some(t) = taste(p, &default)
-                && !t.0.is_empty()
-            {
-                let lately = p.edited.as_deref().and_then(|e| e.get(..10)).is_some_and(|d| d >= recent_from.as_str());
-                edits.push((here.alike(&context(p)), lately, t));
-            }
+            let known = memo.as_ref().and_then(|m| m.get(&p.id.0)).filter(|(d, look, _)| {
+                same(d, &p.develop)
+                    && match (look, &p.import_look) {
+                        (None, None) => true,
+                        (Some(w), Some(a)) => same(w, a),
+                        _ => false,
+                    }
+            });
+            let work = match known {
+                Some((_, _, t)) => Work::Known(t.clone()),
+                None => {
+                    let base = p.import_look.clone().unwrap_or_else(|| Arc::new(p.camera_defaults()));
+                    Work::Diff { develop: p.develop.clone(), look: p.import_look.clone(), base }
+                }
+            };
+            let lately = p.edited.as_deref().and_then(|e| e.get(..10)).is_some_and(|d| d >= recent_from.as_str());
+            edited.push(Edited { id: p.id.0, ctx: context(p), lately, work });
         }
-        let mut out = Vec::new();
-        let mut seen: Vec<Value> = Vec::new();
-        let mut push = |out: &mut Vec<Value>, v: Value, settings: &Value| {
-            if !seen.contains(settings) {
-                seen.push(settings.clone());
-                out.push(v);
+        Some(SuggestInput { id: id.0, here, edited })
+    }
+}
+
+/// Works out the Machine Learning Presets from [`Session::classic_suggest_input`]: the statistics over the edited
+/// photos. Runs anywhere (the Classic shell runs it on a worker thread); diffs are remembered for the next run.
+pub fn classic_suggest_run(input: SuggestInput) -> Value {
+    let SuggestInput { id, here, edited } = input;
+    // every other edited photo: how alike its situation is, what was changed, whether lately
+    let mut edits: Vec<(u32, bool, Arc<Taste>)> = Vec::new();
+    let mut learned: Vec<(u64, Weak<DevelopSettings>, Option<Weak<DevelopSettings>>, Option<Arc<Taste>>)> = Vec::new();
+    for e in edited {
+        let t = match e.work {
+            Work::Known(t) => t,
+            Work::Diff { develop, look, base } => {
+                let t = taste(&develop, &base).map(Arc::new);
+                learned.push((e.id, Arc::downgrade(&develop), look.as_ref().map(Arc::downgrade), t.clone()));
+                t
             }
         };
-        // photos like this one: the most alike first, at most 60 of them
-        let mut like: Vec<&(u32, bool, (Vec<(String, f64)>, Value))> = edits.iter().filter(|e| e.0 >= 6).collect();
-        like.sort_by(|a, b| b.0.cmp(&a.0));
-        like.truncate(60);
-        if like.len() >= 3 {
-            let set: Vec<_> = like.iter().map(|e| &e.2).collect();
-            if let Some(s) = common(&set, 0.4) {
-                let name = format!("{} · {}", here.word(), adjectives(&s));
-                let why = format!("From {} photos you edited in the same situation ({}).", like.len(), here.words().join(", "));
-                push(&mut out, suggestion("similar", "similar", name, why, like.len(), s.clone()), &s);
-            }
+        if let Some(t) = t
+            && !t.0.is_empty()
+        {
+            edits.push((here.alike(&e.ctx), e.lately, t));
         }
-        if edits.len() >= 5 {
-            let all: Vec<_> = edits.iter().map(|e| &e.2).collect();
-            if let Some(s) = common(&all, 0.34) {
-                let why = format!("What you do to most photos: the controls a third or more of your {} edited photos move, at your typical values.", edits.len());
-                push(&mut out, suggestion("usual", "usual", format!("Signature · {}", adjectives(&s)), why, edits.len(), s.clone()), &s);
-            }
-            let late: Vec<_> = edits.iter().filter(|e| e.1).map(|e| &e.2).collect();
-            if late.len() >= 5
-                && late.len() < edits.len()
-                && let Some(s) = common(&late, 0.34)
-            {
-                let why = format!("How you have been editing in the last 90 days ({} photos).", late.len());
-                push(&mut out, suggestion("lately", "lately", format!("Lately · {}", adjectives(&s)), why, late.len(), s.clone()), &s);
-            }
-        }
-        let (name, s) = craft(&here);
-        let why = format!("A gentle starting point for this kind of photo ({}), from general practice rather than your own edits.", here.words().join(", "));
-        push(&mut out, suggestion("craft", "craft", name.to_string(), why, 0, s.clone()), &s);
-        json!({"photo": id.0, "context": here.words(), "edited": edits.len(), "suggestions": out})
     }
+    if !learned.is_empty() {
+        let mut memo = TASTE_MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let m = memo.get_or_insert_with(HashMap::new);
+        // (settings no photo holds any more: dropped, so the memo stays the size of the catalog)
+        m.retain(|_, (d, _, _)| d.strong_count() > 0);
+        for (pid, d, look, t) in learned {
+            m.insert(pid, (d, look, t));
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen: Vec<Value> = Vec::new();
+    let mut push = |out: &mut Vec<Value>, v: Value, settings: &Value| {
+        if !seen.contains(settings) {
+            seen.push(settings.clone());
+            out.push(v);
+        }
+    };
+    // photos like this one: the most alike first, at most 60 of them
+    let mut like: Vec<&(u32, bool, Arc<Taste>)> = edits.iter().filter(|e| e.0 >= 6).collect();
+    like.sort_by(|a, b| b.0.cmp(&a.0));
+    like.truncate(60);
+    if like.len() >= 3 {
+        let set: Vec<&Taste> = like.iter().map(|e| &*e.2).collect();
+        if let Some(s) = common(&set, 0.4) {
+            let name = format!("{} · {}", here.word(), adjectives(&s));
+            let why = format!("From {} photos you edited in the same situation ({}).", like.len(), here.words().join(", "));
+            push(&mut out, suggestion("similar", "similar", name, why, like.len(), s.clone()), &s);
+        }
+    }
+    if edits.len() >= 5 {
+        let all: Vec<&Taste> = edits.iter().map(|e| &*e.2).collect();
+        if let Some(s) = common(&all, 0.34) {
+            let why = format!("What you do to most photos: the controls a third or more of your {} edited photos move, at your typical values.", edits.len());
+            push(&mut out, suggestion("usual", "usual", format!("Signature · {}", adjectives(&s)), why, edits.len(), s.clone()), &s);
+        }
+        let late: Vec<&Taste> = edits.iter().filter(|e| e.1).map(|e| &*e.2).collect();
+        if late.len() >= 5
+            && late.len() < edits.len()
+            && let Some(s) = common(&late, 0.34)
+        {
+            let why = format!("How you have been editing in the last 90 days ({} photos).", late.len());
+            push(&mut out, suggestion("lately", "lately", format!("Lately · {}", adjectives(&s)), why, late.len(), s.clone()), &s);
+        }
+    }
+    let (name, s) = craft(&here);
+    let why = format!("A gentle starting point for this kind of photo ({}), from general practice rather than your own edits.", here.words().join(", "));
+    push(&mut out, suggestion("craft", "craft", name.to_string(), why, 0, s.clone()), &s);
+    json!({"photo": id, "context": here.words(), "edited": edits.len(), "suggestions": out})
 }
 
 #[cfg(test)]

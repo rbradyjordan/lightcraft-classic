@@ -275,8 +275,12 @@ pub struct FinishParams {
     /// then the neighbourhood blur ([`crate::proraw::LR_CONTEXT_SIGMA`]) and `hl` / `sh` are 0.
     pub lr_hs: Option<crate::proraw::LrHs>,
     pub ops: ColorOps,
-    /// Calibration: primaries matrix (row-major, linear Rec.2020) and shadows tint (−1..1).
+    /// Calibration: primaries matrix (row-major, linear Rec.2020) and shadows tint (−1..1). When the primaries go
+    /// ahead of the decode's tables (`calib_pre`), `calib` is the channel mixer's alone.
     pub calib: Option<[[f32; 3]; 3]>,
+    /// LightCraft Classic: the Calibration primaries ahead of the camera profile's tables, applied to each decoded
+    /// colour first ([`crate::calib_pre`]).
+    pub calib_pre: Option<std::sync::Arc<crate::calib_pre::CalibTable>>,
     pub shadow_tint: f32,
     /// Tone curves (parametric ∘ point, per channel) on encoded values, 1024 entries each.
     pub curves: Option<[Lut1; 3]>,
@@ -383,6 +387,11 @@ impl FinishParams {
             None
         };
         let calibration = s.section_enabled("calibration");
+        let calib_pre = if calibration {
+            info.decode_tables.as_ref().and_then(|t| crate::colorops::calibration_prophoto(&s.calibration).map(|m| t.table_for(&m)))
+        } else {
+            None
+        };
         let peak = s.hdr.peak();
         let l = &s.light;
         let lr = crate::proraw::active(s, info);
@@ -400,8 +409,10 @@ impl FinishParams {
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, whites, l.blacks, lr_hs.is_some(), peak));
         FinishParams {
             peak,
-            // the channel mixer and the calibration primaries, composed (each only when its section is on)
-            calib: crate::colorops::scene_colour_matrix(s),
+            // the channel mixer and the calibration primaries, composed (each only when its section is on); the
+            // primaries go ahead of the decode's tables instead when it has some (`calib_pre`)
+            calib: if calib_pre.is_some() { crate::colorops::scene_colour_matrix_without_calibration(s) } else { crate::colorops::scene_colour_matrix(s) },
+            calib_pre,
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
             light: crate::light_v3::LightOps::new(s, info),
@@ -680,6 +691,8 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let raw = p.img.data[i];
+            // (the Calibration primaries ahead of the decode's tables: the colour as it decodes with them)
+            let raw = fp.calib_pre.as_ref().map_or(raw, |t| t.apply(raw));
             let local = pixel_local_terms(p, &terms, i);
             let l_sat = local.values[11];
             let l_hue = local.values[12];

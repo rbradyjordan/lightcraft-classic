@@ -183,6 +183,8 @@ pub struct AppSettings {
     pub keymap: crate::shortcuts::Keymap,
     /// LightCraft Classic's window (`crate::classic::layout`): Module Picker and panel tabs.
     pub classic_layout: bool,
+    /// LightCraft Classic's Import ▸ File Handling: Build Previews and Build Smart Previews.
+    pub classic_import: crate::classic::import::ImportPrefs,
     /// Auto (follow the system), Dark or Light.
     pub appearance_mode: AppearanceMode,
     /// The theme of the dark appearance.
@@ -267,6 +269,7 @@ impl Default for AppSettings {
             background_prep: Default::default(),
             keymap: Default::default(),
             classic_layout: false,
+            classic_import: Default::default(),
             appearance_mode: AppearanceMode::Dark,
             dark_theme: DarkTheme::Charcoal,
             light_theme: LightTheme::Silver,

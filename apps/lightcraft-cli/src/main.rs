@@ -177,6 +177,8 @@ fn main() -> ExitCode {
         eprintln!("{refusal}");
         return ExitCode::from(2);
     }
+    // (LightCraft Classic: paced background preview builds run at utility quality of service, as in the app)
+    lightcraft_engine::prep::set_background_thread_hook(lightcraft_sysmem::utility_qos);
     // `--features dhat-heap`: count allocations; the profile is written when `_heap` drops
     // (LIGHTCRAFT_DHAT_FILE, default dhat-heap.json).
     #[cfg(feature = "dhat-heap")]
@@ -974,6 +976,8 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         .with_system_clock()
         .with_default_face_models()
         .with_default_lens_database()
+        // (AI masks in a snapshot script: the model folder the app uses, or LIGHTCRAFT_SAM3_DIR)
+        .with_default_sam3_model()
         .with_default_slide_templates();
     if let Some(dir) = &library {
         session.open_library(dir, false).map_err(|e| library_error(dir, e))?;

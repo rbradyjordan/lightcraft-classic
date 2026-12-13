@@ -292,8 +292,14 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             let e = (*edge / 100.0).clamp(-1.0, 1.0) as f32;
             let gain = if e < 0.0 { 1.0 - 7.0 * e } else { 1.0 };
             sample_seg(seg.as_ref(), detail, gain, frame, w, h, log_l, &mut out);
-            if e > 0.0 {
-                smooth_plane(&mut out, e * 0.02 * frame_px(frame, w));
+            // Select Objects' Feather: the border blurred too, by up to 2 % of the long edge more
+            let feather = match shape {
+                MaskShape::Object { feather, .. } => (*feather / 100.0).clamp(0.0, 1.0) as f32,
+                _ => 0.0,
+            };
+            let sigma = (e.max(0.0) * e.max(0.0) + feather * feather).sqrt() * 0.02 * frame_px(frame, w);
+            if e > 0.0 || feather > 0.0 {
+                smooth_plane(&mut out, sigma);
             }
         }
         // not computed yet (no clicks, or a build without the model): nothing selected

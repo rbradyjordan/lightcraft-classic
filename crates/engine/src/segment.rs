@@ -58,8 +58,8 @@ pub(crate) enum Tag {
     Wait,
     /// Load the model and encode the photo ahead of the first click.
     Prepare,
-    /// Object clicks on component `comp` of mask `mask`.
-    Clicks { photo: PhotoId, mask: u32, comp: usize, hint: Vec<Point>, exclude: Vec<Point> },
+    /// Object clicks (and box, `rect`) on component `comp` of mask `mask`.
+    Clicks { photo: PhotoId, mask: u32, comp: usize, hint: Vec<Point>, exclude: Vec<Point>, rect: Option<[f64; 4]> },
     /// A Describe selection: a new mask (`mask: None`) or a component combined by `op`.
     NewPrompt { photo: PhotoId, mask: Option<u32>, op: String, name: Option<String>, text: String },
     /// A zoomed-in pass for a component, computed from `shape` (without its detail).
@@ -81,7 +81,8 @@ pub(crate) struct Input {
 #[derive(Clone)]
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
 pub(crate) enum Prompt {
-    Clicks(Vec<Click>),
+    /// Clicks, and the box drawn round the object (mask coordinates).
+    Clicks(Vec<Click>, Option<[f64; 4]>),
     Text(String),
 }
 
@@ -94,6 +95,8 @@ pub struct PendingClicks {
     pub comp: usize,
     pub hint: Vec<Point>,
     pub exclude: Vec<Point>,
+    /// The box drawn round the object (Select Objects), when there is one.
+    pub rect: Option<[f64; 4]>,
 }
 
 /// What [`Session::segment_poll`] did.
@@ -176,6 +179,9 @@ pub struct Segmenter {
     pub background: bool,
     pending: Option<PendingClicks>,
     messages: Vec<String>,
+    /// LightCraft Classic: Vision and scene-model selections being found on their own threads (background mode),
+    /// applied in [`Session::segment_poll`].
+    pub(crate) vision: Vec<VisionLater>,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -196,6 +202,7 @@ impl Default for Segmenter {
             background: false,
             pending: None,
             messages: Vec::new(),
+            vision: Vec::new(),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -206,9 +213,26 @@ impl Default for Segmenter {
     }
 }
 
+/// A Classic Vision or scene selection on its way (background mode): where it goes once found.
+pub(crate) struct VisionLater {
+    pub rx: std::sync::mpsc::Receiver<std::result::Result<Option<crate::classic_vision::Selection>, String>>,
+    pub photo: PhotoId,
+    pub kind: crate::classic_vision::VisionKind,
+    /// `None`: a new mask (`mask.add`); else a component of this mask, by `op`
+    pub mask: Option<u32>,
+    pub op: String,
+    /// the `mask.add` / `mask.addComponent` parameters asked with (name, partName, invert…)
+    pub params: serde_json::Value,
+}
+
 impl Segmenter {
     /// Whether this build can compute AI masks at all.
     pub const AVAILABLE: bool = cfg!(feature = "sam");
+
+    /// Whether a Classic Vision or scene selection is being found on its own thread.
+    pub fn vision_busy(&self) -> bool {
+        !self.vision.is_empty()
+    }
 
     /// Where SAM 3 runs: the user's choice.
     pub fn run_on(&self) -> RunOn {
@@ -251,6 +275,17 @@ impl Segmenter {
             return lightcraft_segment::is_model_dir(dir);
         }
         false
+    }
+
+    /// What the model folder in use takes on disk (its files, not sub-folders), when the model is installed: the
+    /// model there may be SAM 2.1 (~0.3 GB), not the SAM 3 download ([`MODEL_BYTES`]).
+    pub fn installed_bytes(&self) -> Option<u64> {
+        if !self.installed() {
+            return None;
+        }
+        let dir = self.dir.as_ref()?;
+        let files = std::fs::read_dir(dir).ok()?;
+        Some(files.filter_map(Result::ok).filter_map(|e| e.metadata().ok()).filter(std::fs::Metadata::is_file).map(|m| m.len()).sum())
     }
 
     /// Whether requests are queued or running (loading, analyzing the photo, a click…).
@@ -462,12 +497,21 @@ pub fn detail_region(seg: &SegMask, aspect: f64) -> Option<[f64; 4]> {
 /// `shape` without its detail patches (what a detail pass was computed from)
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
 fn strip_detail(mut shape: MaskShape) -> MaskShape {
-    // (nor its edge setting: moving the slider meanwhile keeps the pass)
+    // (nor its edge and feather settings: moving the sliders meanwhile keeps the pass)
     if let MaskShape::Object { detail, edge, .. } | MaskShape::Prompt { detail, edge, .. } = &mut shape {
         detail.clear();
         *edge = 0.0;
     }
+    if let MaskShape::Object { feather, .. } = &mut shape {
+        *feather = 0.0;
+    }
     shape
+}
+
+/// A box for the model (normalized, f32).
+#[cfg(feature = "sam")]
+fn model_rect(r: [f64; 4]) -> [f32; 4] {
+    r.map(|v| v.clamp(0.0, 1.0) as f32)
 }
 
 fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
@@ -594,8 +638,14 @@ impl Session {
 
     /// Segment the object `clicks` pick on photo `id`, waiting for the model.
     pub fn segment_clicks(&mut self, id: PhotoId, clicks: &[Click]) -> Result<SegMask, String> {
+        self.segment_prompt(id, clicks, None)
+    }
+
+    /// Segment the object `clicks` and the box `rect` ([x0, y0, x1, y1], normalized) pick on photo `id`, waiting
+    /// for the model.
+    pub fn segment_prompt(&mut self, id: PhotoId, clicks: &[Click], rect: Option<[f64; 4]>) -> Result<SegMask, String> {
         self.segmenter.model_dir()?;
-        if !clicks.iter().any(|c| c.include) {
+        if !clicks.iter().any(|c| c.include) && rect.is_none() {
             return Err("click the object to include it first".into());
         }
         if clicks.len() > MAX_CLICKS {
@@ -603,7 +653,8 @@ impl Session {
         }
         #[cfg(feature = "sam")]
         {
-            self.segment_wait(id, worker::Kind::Clicks(Self::model_clicks(clicks)), None)?.ok_or_else(|| "nothing was selected".to_string())
+            let kind = worker::Kind::Clicks(Self::model_clicks(clicks), rect.map(model_rect));
+            self.segment_wait(id, kind, None)?.ok_or_else(|| "nothing was selected".to_string())
         }
         #[cfg(not(feature = "sam"))]
         {
@@ -633,22 +684,30 @@ impl Session {
 
     /// Background mode: queue Object clicks for component `comp` of mask `mask`; the result
     /// (clicks and segmentation, one undo step) is applied by [`Session::segment_poll`].
-    pub(crate) fn segment_clicks_later(&mut self, id: PhotoId, mask: u32, comp: usize, hint: Vec<Point>, exclude: Vec<Point>) -> Result<(), String> {
+    pub(crate) fn segment_clicks_later(
+        &mut self,
+        id: PhotoId,
+        mask: u32,
+        comp: usize,
+        hint: Vec<Point>,
+        exclude: Vec<Point>,
+        rect: Option<[f64; 4]>,
+    ) -> Result<(), String> {
         self.segmenter.model_dir()?;
-        if hint.is_empty() {
+        if hint.is_empty() && rect.is_none() {
             return Err("click the object to include it first".into());
         }
         #[cfg(feature = "sam")]
         {
             let clicks = Self::model_clicks(&clicks_of(&hint, &exclude));
-            let tag = Tag::Clicks { photo: id, mask, comp, hint: hint.clone(), exclude: exclude.clone() };
-            self.segment_queue(id, worker::Kind::Clicks(clicks), tag, None)?;
-            self.segmenter.pending = Some(PendingClicks { photo: id, mask, comp, hint, exclude });
+            let tag = Tag::Clicks { photo: id, mask, comp, hint: hint.clone(), exclude: exclude.clone(), rect };
+            self.segment_queue(id, worker::Kind::Clicks(clicks, rect.map(model_rect)), tag, None)?;
+            self.segmenter.pending = Some(PendingClicks { photo: id, mask, comp, hint, exclude, rect });
             Ok(())
         }
         #[cfg(not(feature = "sam"))]
         {
-            let _ = (id, mask, comp, exclude);
+            let _ = (id, mask, comp, exclude, rect);
             Err("AI masks are not available in this build".into())
         }
     }
@@ -713,8 +772,8 @@ impl Session {
         let shape = d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()).ok_or("no such mask")?;
         let (seg, prompt) = match &shape {
             // (a document with absurdly many clicks isn't run through the model)
-            MaskShape::Object { hint, exclude, seg: Some(seg), .. } if !hint.is_empty() && hint.len() + exclude.len() <= MAX_CLICKS => {
-                (seg.clone(), Prompt::Clicks(clicks_of(hint, exclude)))
+            MaskShape::Object { hint, exclude, seg: Some(seg), rect, .. } if (!hint.is_empty() || rect.is_some()) && hint.len() + exclude.len() <= MAX_CLICKS => {
+                (seg.clone(), Prompt::Clicks(clicks_of(hint, exclude), *rect))
             }
             MaskShape::Prompt { text, seg: Some(seg), .. } => (seg.clone(), Prompt::Text(text.clone())),
             _ => return Ok(false),
@@ -750,8 +809,8 @@ impl Session {
     /// Apply finished background requests (to masks that haven't changed since) and collect
     /// their messages. Cheap when nothing is pending: call it every frame.
     pub fn segment_poll(&mut self) -> Polled {
-        #[cfg_attr(not(feature = "sam"), allow(unused_mut))]
         let mut polled = Polled { messages: std::mem::take(&mut self.segmenter.messages), ..Default::default() };
+        self.vision_poll(&mut polled);
         #[cfg(feature = "sam")]
         {
             // (before draining: a worker that is idle now has sent everything)
@@ -768,6 +827,87 @@ impl Session {
         polled
     }
 
+    /// Start finding the Classic selection `kind` of the active photo on its own thread; `mask.add` (`mask` `None`)
+    /// or `mask.addComponent` with `params` runs once it is found (in [`Session::segment_poll`]).
+    pub(crate) fn vision_later(
+        &mut self,
+        kind: crate::classic_vision::VisionKind,
+        mask: Option<u32>,
+        op: &str,
+        params: &serde_json::Value,
+    ) -> std::result::Result<(), String> {
+        let photo = self.active().ok_or("no active photo")?;
+        let work = self.vision_job(photo, kind)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("lcc-vision-mask".into())
+            .spawn(move || {
+                let _ = tx.send(work());
+            })
+            .map_err(|e| format!("couldn't start finding the mask: {e}"))?;
+        self.segmenter.vision.push(VisionLater { rx, photo, kind, mask, op: op.to_string(), params: params.clone() });
+        Ok(())
+    }
+
+    /// Apply the Classic selections found since the last poll ([`Session::vision_later`]).
+    fn vision_poll(&mut self, polled: &mut Polled) {
+        if self.segmenter.vision.is_empty() {
+            return;
+        }
+        let mut done = Vec::new();
+        self.segmenter.vision.retain(|v| match v.rx.try_recv() {
+            Ok(r) => {
+                done.push((v.photo, v.kind, v.mask, v.op.clone(), v.params.clone(), r));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                done.push((v.photo, v.kind, v.mask, v.op.clone(), v.params.clone(), Err("finding the mask stopped".into())));
+                false
+            }
+        });
+        for (photo, kind, mask, op, params, r) in done {
+            let found = match r {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    polled.messages.push(format!("No {} found in this photo", kind.label().to_lowercase()));
+                    continue;
+                }
+                Err(e) => {
+                    polled.messages.push(e);
+                    continue;
+                }
+            };
+            if self.active() != Some(photo) {
+                polled.messages.push(format!("The photo changed before the {} was found; try again.", kind.label().to_lowercase()));
+                continue;
+            }
+            let mut p = params;
+            p["kind"] = serde_json::json!("prompt");
+            p["text"] = serde_json::json!(kind.text());
+            let (Ok(seg), Ok(detail)) = (serde_json::to_value(&found.seg), serde_json::to_value(&found.detail)) else { continue };
+            p["seg"] = seg;
+            p["detail"] = detail;
+            let r = match mask {
+                None => self.execute("mask.add", &p),
+                Some(m) => {
+                    if !self.develop_of(photo).is_some_and(|d| d.masks.iter().any(|x| x.id == m)) {
+                        polled.messages.push("The mask was removed before the selection was found.".into());
+                        continue;
+                    }
+                    self.active_mask = Some(m);
+                    p["op"] = serde_json::json!(op);
+                    p["id"] = serde_json::json!(m);
+                    self.execute("mask.addComponent", &p)
+                }
+            };
+            match r {
+                Ok(_) => polled.changed = true,
+                Err(e) => polled.messages.push(e.to_string()),
+            }
+        }
+    }
+
     #[cfg(feature = "sam")]
     fn apply_outcome(&mut self, o: worker::Outcome, polled: &mut Polled) {
         if o.superseded {
@@ -781,8 +921,8 @@ impl Session {
                     polled.messages.push(e);
                 }
             }
-            Tag::Clicks { photo, mask, comp, hint, exclude } => {
-                let latest = PendingClicks { photo, mask, comp, hint, exclude };
+            Tag::Clicks { photo, mask, comp, hint, exclude, rect } => {
+                let latest = PendingClicks { photo, mask, comp, hint, exclude, rect };
                 if self.segmenter.pending.as_ref() != Some(&latest) {
                     return; // newer clicks are on their way
                 }
@@ -795,8 +935,26 @@ impl Session {
                 let Some(d) = self.develop_of(photo) else { return };
                 let mut d = (*d).clone();
                 let Some(c) = d.masks.iter_mut().find(|m| m.id == mask).and_then(|m| m.components.get_mut(comp)) else { return };
-                let MaskShape::Object { edge, .. } = c.shape else { return };
-                c.shape = MaskShape::Object { hint: latest.hint, exclude: latest.exclude, seg: Some(seg), detail: vec![], edge };
+                let MaskShape::Object { edge, feather, seg: ref before, .. } = c.shape else { return };
+                // the first answer for what was drawn selects nothing: the empty selection goes (its mask too, when it
+                // was the only part) and the user is told, as Lightroom says when no object is found
+                if before.is_none() && seg.logits().is_some_and(|l| !l.iter().any(|v| *v > 0.0)) {
+                    let Some(mi) = d.masks.iter().position(|m| m.id == mask) else { return };
+                    d.masks[mi].components.remove(comp);
+                    if d.masks[mi].components.is_empty() {
+                        d.masks.remove(mi);
+                        if self.active_mask == Some(mask) {
+                            self.active_mask = None;
+                        }
+                    }
+                    polled.messages.push("No object was found there. Brush over the object, or drag a box round it.".into());
+                    match self.set_develop(photo, d, "Object Mask") {
+                        Ok(()) => polled.changed = true,
+                        Err(e) => polled.messages.push(e.to_string()),
+                    }
+                    return;
+                }
+                c.shape = MaskShape::Object { hint: latest.hint, exclude: latest.exclude, seg: Some(seg), detail: vec![], edge, rect: latest.rect, feather };
                 match self.set_develop(photo, d, "Object Mask") {
                     Ok(()) => {
                         polled.changed = true;
@@ -847,16 +1005,16 @@ impl Session {
                 let mut d = (*d).clone();
                 let Some(c) = d.masks.iter_mut().find(|m| m.id == mask).and_then(|m| m.components.get_mut(comp)) else { return };
                 // still the Object waiting for it (not clicked or replaced meanwhile)
-                let MaskShape::Object { hint, seg: None, edge, .. } = &c.shape else { return };
+                let MaskShape::Object { hint, seg: None, edge, feather, .. } = &c.shape else { return };
                 if !hint.is_empty() {
                     return;
                 }
-                let edge = *edge;
+                let (edge, feather) = (*edge, *feather);
                 let seg = match found {
                     Some(seg) => seg,
                     // neither a person nor an animal: the object at the point
                     None if self.segmenter.background => {
-                        if let Err(e) = self.segment_clicks_later(photo, mask, comp, vec![point], Vec::new()) {
+                        if let Err(e) = self.segment_clicks_later(photo, mask, comp, vec![point], Vec::new(), None) {
                             polled.messages.push(e);
                         }
                         return;
@@ -864,7 +1022,7 @@ impl Session {
                     None => {
                         match self.segment_clicks(photo, &clicks_of(&[point], &[])) {
                             Ok(seg) => {
-                                c.shape = MaskShape::Object { hint: vec![point], exclude: Vec::new(), seg: Some(seg), detail: Vec::new(), edge }
+                                c.shape = MaskShape::Object { hint: vec![point], exclude: Vec::new(), seg: Some(seg), detail: Vec::new(), edge, rect: None, feather }
                             }
                             Err(e) => return polled.messages.push(e),
                         }
@@ -934,7 +1092,7 @@ mod tests {
         let mut s = Session::with_demo();
         s.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-no-sam3-subject-{}", std::process::id())));
         let id = s.active().unwrap();
-        let waiting = || MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+        let waiting = || MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0, rect: None, feather: 0.0 };
         let mut d = (*s.develop_of(id).unwrap()).clone();
         d.masks.push(Mask {
             id: 3,

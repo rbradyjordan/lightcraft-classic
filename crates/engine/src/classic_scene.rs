@@ -149,13 +149,36 @@ fn model() -> Result<std::sync::Arc<lightcraft_segment::segformer::SegFormer>, S
 impl Session {
     /// The scene selections `kinds` of photo `id`, one model run for all of them; `None` for one the photo has none of.
     pub fn scene_segs(&mut self, id: PhotoId, kinds: &[SceneKind]) -> Result<Vec<Option<crate::classic_vision::Selection>>, String> {
+        self.scene_job(id, kinds.to_vec())?()
+    }
+
+    /// [`Session::scene_segs`] in two halves: the photo's render job is taken now; the render and the model run (and
+    /// loading the model the first time) are the returned work, for another thread.
+    pub fn scene_job(&mut self, id: PhotoId, kinds: Vec<SceneKind>) -> Result<SceneWork, String> {
         #[cfg(feature = "sam")]
         {
-            let model = model()?;
             let (_, d) = self.segment_key(id).ok_or("no such photo")?;
             // (the model reads the picture at its own size; the finer picture is what the edges are fitted to)
             let fine = crate::classic_vision::FINE_EDGE;
             let job = self.preview_job(id, fine, fine, false, &d).ok_or("no such photo")?;
+            Ok(Box::new(move || scene_work(job, &kinds)))
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = (id, kinds);
+            Err("this build has no scene model".into())
+        }
+    }
+}
+
+/// The part of the scene selections that needs no session ([`Session::scene_job`]).
+pub type SceneWork = Box<dyn FnOnce() -> Result<Vec<Option<crate::classic_vision::Selection>>, String> + Send>;
+
+#[cfg(feature = "sam")]
+fn scene_work(job: crate::media::RenderJob, kinds: &[SceneKind]) -> Result<Vec<Option<crate::classic_vision::Selection>>, String> {
+    {
+        {
+            let model = model()?;
             let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for the scene masks: {e}"))?.image;
             let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             let wanted: Vec<_> = kinds.iter().map(|k| k.scene()).collect();
@@ -177,13 +200,10 @@ impl Session {
                 })
                 .collect())
         }
-        #[cfg(not(feature = "sam"))]
-        {
-            let _ = (id, kinds);
-            Err("this build has no scene model".into())
-        }
     }
+}
 
+impl Session {
     /// The depth map of photo `id` (nearest = 1), stored like a selection: a `side × side` grid over the whole photo.
     pub fn depth_map(&mut self, id: PhotoId) -> Result<SegMask, String> {
         let model = depth_model().filter(|_| depth_installed()).ok_or("the depth model isn't installed (Help ▸ Setup Assistant…)")?;

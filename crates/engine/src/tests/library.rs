@@ -942,3 +942,56 @@ fn an_album_sorted_by_capture_date_follows_capture_dates_not_the_order_added() {
         assert_ne!(shown, added, "ascending={ascending}: not the order they were added");
     }
 }
+
+/// LightCraft Classic's Quick Collection: Show Quick Collection makes it (empty) without an undo step, the first B
+/// is one step, and Save Quick Collection copies it into a new collection and empties it in one step.
+#[test]
+fn quick_collection_show_save_and_first_toggle() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let undo = s.undo.len();
+    let r = s.execute("album.showQuick", &serde_json::json!({})).unwrap();
+    let quick = s.catalog.quick_collection().expect("made");
+    assert_eq!((r["id"].as_u64(), r["count"].as_u64()), (Some(quick.0), Some(0)));
+    assert_eq!(s.source, crate::LibrarySource::Album(quick));
+    assert_eq!(s.undo.len(), undo, "making the Quick Collection is no undo step");
+    assert!(s.execute("album.saveQuick", &serde_json::json!({"name": "Empty"})).is_err(), "nothing to save");
+
+    let mut fresh = crate::Session::with_demo();
+    let undo = fresh.undo.len();
+    fresh.execute("album.toggleTarget", &serde_json::json!({"ids": [ids[0]]})).unwrap();
+    assert_eq!(fresh.undo.len(), undo + 1, "the first B is one step");
+    fresh.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(fresh.catalog.quick_collection().is_some(), "undo keeps the Quick Collection itself");
+
+    s.execute("album.toggleTarget", &serde_json::json!({"ids": ids})).unwrap();
+    let undo = s.undo.len();
+    let r = s.execute("album.saveQuick", &serde_json::json!({"name": "Keepers"})).unwrap();
+    let saved = lightcraft_catalog::AlbumId(r["album"].as_u64().unwrap());
+    assert_eq!(r["count"], 2);
+    assert_eq!(s.catalog.album_count(saved), 2);
+    assert_eq!(s.catalog.album(saved).unwrap().name, "Keepers");
+    assert!(!s.catalog.album(saved).unwrap().quick);
+    assert_eq!(s.catalog.album_count(quick), 0, "cleared after saving");
+    assert_eq!(s.undo.len(), undo + 1);
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(s.catalog.album_count(quick), 2, "one undo puts it back");
+    assert!(s.catalog.album(saved).is_none());
+    // `clear: false` keeps the Quick Collection as it is
+    s.execute("album.saveQuick", &serde_json::json!({"name": "Copy", "clear": false})).unwrap();
+    assert_eq!(s.catalog.album_count(quick), 2);
+}
+
+#[test]
+fn making_the_quick_collection_keeps_the_undo_and_redo_history() {
+    let mut s = crate::Session::with_demo();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (undo, redo) = (s.undo.len(), s.redo.len());
+    assert_eq!(redo, 1);
+    // (the first Show Quick Collection makes the collection)
+    s.execute("album.showQuick", &json!({})).unwrap();
+    assert!(s.catalog.quick_collection().is_some());
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+    s.execute("edit.redo", &json!({})).unwrap();
+}

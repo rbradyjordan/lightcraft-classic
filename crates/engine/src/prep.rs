@@ -333,6 +333,143 @@ impl Drop for TestHold {
     }
 }
 
+/// LightCraft Classic: how hard the background preparation may work right now, as the app judges from what the user
+/// is doing (as the face scan's pace): Lightroom renders its previews when the machine is otherwise idle, never in the
+/// way of a slider drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Pace {
+    /// Start no new photo: the user is dragging, typing or scrolling, or an export runs.
+    Pause = 0,
+    /// One photo at a time on two threads: the user is around.
+    Light = 1,
+    /// Two photos on half the machine: the user is idle (upstream's background build).
+    Normal = 2,
+    /// Most of the machine: the user is watching the progress.
+    Full = 3,
+}
+
+impl Pace {
+    pub fn parse(name: &str) -> Option<Pace> {
+        match name {
+            "pause" => Some(Pace::Pause),
+            "light" => Some(Pace::Light),
+            "normal" => Some(Pace::Normal),
+            "full" => Some(Pace::Full),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Pace::Pause => "pause",
+            Pace::Light => "light",
+            Pace::Normal => "normal",
+            Pace::Full => "full",
+        }
+    }
+
+    fn from_u8(n: u8) -> Pace {
+        match n {
+            0 => Pace::Pause,
+            1 => Pace::Light,
+            3 => Pace::Full,
+            _ => Pace::Normal,
+        }
+    }
+}
+
+/// The pace the app last set ([`set_pace`]); upstream's window never sets it, so it stays [`Pace::Normal`].
+static PACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Pace::Normal as u8);
+/// Other work of the user's is running (an export): paced builds start no new photo meanwhile.
+static HELD_FOR_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Set how hard paced background builds may work (the Classic window, every frame).
+pub fn set_pace(p: Pace) {
+    PACE.store(p as u8, Ordering::Relaxed);
+}
+
+/// The pace paced background builds go at now: [`Pace::Pause`] while other work of the user's runs.
+pub fn pace() -> Pace {
+    if HELD_FOR_WORK.load(Ordering::Relaxed) { Pace::Pause } else { Pace::from_u8(PACE.load(Ordering::Relaxed)) }
+}
+
+/// Lanes (photos side by side) a paced build may run at `pace`: none when paused.
+pub(crate) fn paced_lanes(pace: Pace) -> usize {
+    match pace {
+        Pace::Pause => 0,
+        Pace::Light => 1,
+        Pace::Normal => background_lanes(),
+        Pace::Full => background_lanes() + 1,
+    }
+}
+
+/// Threads a paced build's photos render on at `pace` (their decode and develop run in parallel on them): two when
+/// light, half the machine when normal, four fifths when watched. As the face scan's [`crate::faces_worker`] pools.
+fn paced_pool_threads(cores: usize, pace: Pace) -> usize {
+    match pace {
+        Pace::Pause | Pace::Light => 2,
+        Pace::Normal => cores / 2,
+        Pace::Full => cores * 4 / 5,
+    }
+    .clamp(2, 32)
+}
+
+/// The threads a paced build's photo renders on at `pace`: one pool per size, made when first needed; the light pool's
+/// threads at the background thread hook's priority ([`set_background_thread_hook`]: utility on macOS), the others at
+/// the normal priority. rayon's global pool serves
+/// the loupe, sliders and exports and has no priorities, so a background render queued there made a slider drag wait
+/// behind it. The renders take their memory as interactive ones do (`acquire_urgent`), never waiting at the gate inside
+/// the pool (the face scan's deadlock note).
+pub(crate) fn paced_pool(pace: Pace) -> Option<&'static rayon::ThreadPool> {
+    static LIGHT: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    static NORMAL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    static FULL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let (cell, pace) = match pace {
+        Pace::Pause | Pace::Light => (&LIGHT, Pace::Light),
+        Pace::Normal => (&NORMAL, Pace::Normal),
+        Pace::Full => (&FULL, Pace::Full),
+    };
+    cell.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(paced_pool_threads(cores, pace))
+            .thread_name(move |i| format!("lc-prep-{}-{i}", pace.name()))
+            // utility QoS only for the light pool (the user is around): while they are idle or watching, the build
+            // runs at the normal priority on its own threads, as Lightroom builds previews at full speed when idle
+            // (utility everywhere made a 30-photo idle build take 3.7× the time on slower cores)
+            .start_handler(move |_| {
+                if pace == Pace::Light {
+                    run_background_hook();
+                }
+            })
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Wait while a paced build may not start a photo on lane `lane` (0 = the build's own thread): the pace allows fewer
+/// lanes, or the photo on screen is being made. `true`: stop, `cancel` was set meanwhile or `nothing_left` says the
+/// other lanes took every photo.
+pub(crate) fn wait_for_turn(lane: usize, cancel: &AtomicBool, nothing_left: &dyn Fn() -> bool) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    loop {
+        if cancel.load(Ordering::Relaxed) || nothing_left() {
+            return true;
+        }
+        if lane < paced_lanes(pace()) && !foreground_busy() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = lane;
+        cancel.load(Ordering::Relaxed) || nothing_left()
+    }
+}
+
 /// Wait while the photo on screen is being made. `true`: `cancel` was set meanwhile.
 pub fn wait_for_foreground(cancel: &AtomicBool) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -345,10 +482,36 @@ pub fn wait_for_foreground(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Relaxed)
 }
 
+/// What a background build's threads run first (the app installs [`set_background_thread_hook`]: on macOS a lower
+/// quality of service). LightCraft Classic only.
+static BACKGROUND_THREAD_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Install what a background preview build's threads run before their work (once per process).
+pub fn set_background_thread_hook(f: fn()) {
+    let _ = BACKGROUND_THREAD_HOOK.set(f);
+}
+
+/// Called on a background build's own thread: under the Classic shell, the hook installed (the thread then gives way
+/// to the user's work).
+pub(crate) fn background_thread() {
+    if crate::classic_defaults::classic_on() {
+        run_background_hook();
+    }
+}
+
+/// The hook installed, if any (a paced build's threads: [`paced_pool`], its lanes).
+pub(crate) fn run_background_hook() {
+    if let Some(f) = BACKGROUND_THREAD_HOOK.get() {
+        f();
+    }
+}
+
 /// Photos the background build renders side by side: each render spreads over the cores already,
 /// so two keep the machine busy while leaving room for the photo on screen.
 pub fn background_lanes() -> usize {
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    // (asked often by a paced build's lanes waiting their turn: the cores are counted once)
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get()));
     if cores >= 8 { 2 } else { 1 }
 }
 
@@ -405,6 +568,7 @@ thread_local! {
 /// cache that was pruned or cleared since starts the build again.
 fn still_prepared(s: &mut Session, ids: &[u64], at: Option<PhotoId>) -> bool {
     let edge = Some(crate::cmd::previews::standard_edge(s));
+    let paced = s.preview_policy().is_some();
     let step = ids.len().div_ceil(SPOT_CHECKS).max(1);
     let spread: Vec<u64> = ids.iter().copied().step_by(step).collect();
     let on_screen = at.map(|a| a.0).filter(|a| ids.contains(a) && !spread.contains(a));
@@ -413,8 +577,12 @@ fn still_prepared(s: &mut Session, ids: &[u64], at: Option<PhotoId>) -> bool {
         #[cfg(test)]
         SPOT_CHECKED.with(|c| c.borrow_mut().push(id));
         let jobs = crate::cmd::previews::jobs_for(s, PhotoId(id), edge);
-        // (a photo that has nothing to build says nothing)
-        jobs.is_empty() || crate::cmd::previews::already_built(&jobs)
+        // (a photo that has nothing to build says nothing; LightCraft Classic: nor one the build leaves alone, whose
+        // original is missing or online only: with most originals of a library on a drive not connected, the check
+        // failed at every launch and the build came back each time)
+        jobs.is_empty()
+            || crate::cmd::previews::already_built(&jobs)
+            || (paced && (crate::cmd::previews::original_missing(&jobs) || crate::cmd::previews::online_only(&jobs)))
     })
 }
 
@@ -465,11 +633,24 @@ impl Session {
     /// `at`: the photo in the loupe (`None` in the grid), `backward`: stepping back.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {
         self.prep.index_wait = false;
+        // LightCraft Classic: a paced background build (this preparation's, or one an import queued) starts no photo
+        // while an export or AI Denoise the user asked for runs
+        let paced_running = self.preview_build.as_ref().is_some_and(|b| b.paced && b.running());
+        let held = paced_running && self.activity.list().iter().any(|t| !t.waiting && matches!(t.kind, "export" | "denoise"));
+        HELD_FOR_WORK.store(held, Ordering::Relaxed);
+        // (the cache's preview quality, and 1:1 previews unused for long discarded once per library: under a policy)
+        self.sync_preview_quality();
+        self.preview_housekeeping();
         let settings = self.prep.settings();
         let want = settings.mode(mode);
         // the whole view's build follows its own row (Culling, or Library also while editing): its
         // switch and its "which photos"; the Editing row's scope is for the photos kept ready ahead
         let wanted = want.previews && want.scope != Scope::OnScreen;
+        // LightCraft Classic: as Lightroom, no whole-view build while editing (Develop keeps the next photos ready,
+        // `develop.ahead`), and none started on a drive that is nearly full; previews are made at import, by Build
+        // Previews and as photos are looked at
+        let classic = crate::classic_defaults::classic_on();
+        let wanted = wanted && !(classic && mode == Mode::Develop);
         // the running build: re-aimed at the user, stopped when switched off
         if let Some(b) = self.prep.build.clone() {
             if b.running() {
@@ -549,6 +730,7 @@ impl Session {
             || self.prep.declined_for == Some(sig)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)
+            || (classic && self.disk_alert.raised)
         {
             return;
         }
@@ -642,6 +824,7 @@ impl Session {
             "settings": self.prep.settings(),
             "own": self.prep.library.is_some(),
             "building": self.prep.build.as_ref().filter(|b| b.running()).map(|b| b.json()),
+            "pace": pace().name(),
         })
     }
 }

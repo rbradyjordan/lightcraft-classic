@@ -28,7 +28,7 @@ fn png(p: &Path, seed: u8) {
 }
 
 /// A library on disk with `n` photos (600 × 400 PNGs) imported, in name order.
-fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
+pub(super) fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
     let root = temp_dir(tag);
     let paths: Vec<String> = (0..n)
         .map(|i| {
@@ -49,7 +49,7 @@ fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
 
 /// The library of [`library`] opened again in a new session, as the app opens it: its denoised
 /// pictures indexed by the first frames' pump.
-fn reopen(root: &Path) -> Session {
+pub(super) fn reopen(root: &Path) -> Session {
     let mut s = Session::new().with_fs();
     s.open_library(root.join("lib"), false).unwrap();
     s.denoise_pump(crate::denoise::Pace::Pause);
@@ -526,7 +526,7 @@ fn marking_a_photo_prepares_it_in_the_marked_scope() {
 }
 
 /// Waits (up to 30 s) for a build's workers to finish.
-fn wait_finished(b: &crate::cmd::previews::PreviewBuild) -> bool {
+pub(super) fn wait_finished(b: &crate::cmd::previews::PreviewBuild) -> bool {
     for _ in 0..1500 {
         if b.finished.load(Ordering::Relaxed) {
             return true;

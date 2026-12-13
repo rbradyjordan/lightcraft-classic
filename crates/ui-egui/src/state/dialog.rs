@@ -351,6 +351,10 @@ pub enum Dialog {
     ConfirmDelete {
         count: usize,
     },
+    /// LightCraft Classic's Delete Rejected Photos: Remove (to Recently Deleted) or Delete from Disk (to the Trash).
+    DeleteRejected {
+        ids: Vec<u64>,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {

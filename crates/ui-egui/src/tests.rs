@@ -1,6 +1,7 @@
 mod activity;
 mod aidefringe;
 mod album_picker;
+mod classic_shell;
 mod album_remove;
 mod alt_preview;
 mod appearance;

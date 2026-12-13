@@ -40,16 +40,27 @@ pub struct SegMask {
 
 impl SegMask {
     /// From `side × side` logits over the whole image.
+    ///
+    /// Cells deep inside or outside the selection (sure, |logit| > [`SNAP_LOGIT`], and so is everything within
+    /// [`SNAP_REACH`] cells) are stored as the surest value: the model's noise there changes nothing the mask shows
+    /// (its alpha is over 98 % or under 2 % either way) but makes the stored grid larger (up to 4× for a boxed object). The band
+    /// along the contour, which the render's sampling and edge filter read, is stored as it came.
     pub fn from_logits(side: usize, logits: &[f32]) -> SegMask {
-        let q: Vec<u8> = logits.iter().take(side * side).map(|l| ((l * SCALE).round().clamp(-127.0, 127.0) as i8) as u8).collect();
-        let z = miniz_oxide::deflate::compress_to_vec(&q, 8);
+        let mut q = quantize(side, logits);
+        snap_sure_cells(&mut q, side);
+        SegMask::from_quantized(side, &q)
+    }
+
+    fn from_quantized(side: usize, q: &[u8]) -> SegMask {
+        let z = miniz_oxide::deflate::compress_to_vec(q, 8);
         SegMask { side: side as u32, data: base64_encode(&z), rect: None, grid: None }
     }
 
-    /// LightCraft Classic: a depth map (`side × side` over the whole image, 0 far .. 1 near) stored like a selection.
+    /// LightCraft Classic: a depth map (`side × side` over the whole image, 0 far .. 1 near) stored like a selection
+    /// (every value kept: a depth map has no inside to simplify).
     pub fn from_depth(side: usize, depth: &[f32]) -> SegMask {
         let logits: Vec<f32> = depth.iter().map(|d| (d.clamp(0.0, 1.0) * 2.0 - 1.0) * 127.0 / SCALE).collect();
-        SegMask::from_logits(side, &logits)
+        SegMask::from_quantized(side, &quantize(side, &logits))
     }
 
     /// The depth map [`SegMask::from_depth`] stored (0 far .. 1 near), or `None` when damaged.
@@ -77,6 +88,52 @@ impl SegMask {
         let z = base64_decode(&self.data)?;
         let q = miniz_oxide::inflate::decompress_to_vec_with_limit(&z, side * side).ok()?;
         (q.len() == side * side).then(|| q.iter().map(|b| f32::from(*b as i8) / SCALE).collect())
+    }
+}
+
+/// Logits beyond this are sure (sigmoid over 98 %): [`SegMask::from_logits`] may store them as ±127 / [`SCALE`].
+const SNAP_LOGIT: f32 = 4.0;
+/// How far (cells, each way) around a cell must be as sure as it for it to be stored as the surest value: beyond the
+/// reach of the render's bilinear sampling and its edge filter (a Gaussian of 1.5 cells) from the contour band.
+const SNAP_REACH: usize = 4;
+
+/// `side × side` logits as stored: × [`SCALE`], rounded, as i8.
+fn quantize(side: usize, logits: &[f32]) -> Vec<u8> {
+    logits.iter().take(side * side).map(|l| ((l * SCALE).round().clamp(-127.0, 127.0) as i8) as u8).collect()
+}
+
+/// [`SegMask::from_logits`]'s snapping: each cell whose whole neighbourhood ([`SNAP_REACH`]) is sure the same way
+/// becomes ±127.
+fn snap_sure_cells(q: &mut [u8], side: usize) {
+    if side == 0 || q.len() != side * side {
+        return;
+    }
+    let sure = (SNAP_LOGIT * SCALE) as i16;
+    // +1 sure in, −1 sure out, 0 neither
+    let sign: Vec<i8> = q.iter().map(|b| i16::from(*b as i8)).map(|v| if v > sure { 1 } else if v < -sure { -1 } else { 0 }).collect();
+    // the least and greatest sign over a (2·REACH+1)² box, by rows then columns
+    let pass = |src: &[i8], pick: fn(i8, i8) -> i8, rows: bool| -> Vec<i8> {
+        let mut out = src.to_vec();
+        for a in 0..side {
+            for b in 0..side {
+                let (lo, hi) = (b.saturating_sub(SNAP_REACH), (b + SNAP_REACH).min(side - 1));
+                let at = |k: usize| if rows { a * side + k } else { k * side + a };
+                let v = (lo..=hi).map(|k| src.get(at(k)).copied().unwrap_or(0)).reduce(pick).unwrap_or(0);
+                if let Some(o) = out.get_mut(at(b)) {
+                    *o = v;
+                }
+            }
+        }
+        out
+    };
+    let lo = pass(&pass(&sign, i8::min, true), i8::min, false);
+    let hi = pass(&pass(&sign, i8::max, true), i8::max, false);
+    for (i, b) in q.iter_mut().enumerate() {
+        match (lo.get(i), hi.get(i)) {
+            (Some(1), Some(1)) => *b = 127i8 as u8,
+            (Some(-1), Some(-1)) => *b = (-127i8) as u8,
+            _ => {}
+        }
     }
 }
 
@@ -213,6 +270,46 @@ mod tests {
         assert!(base64_decode("Zm9vY").is_none());
         assert!(base64_decode("Zg==!!!not-base64").is_none());
         assert_eq!(base64_decode("Zg==\n").unwrap(), b"f");
+    }
+
+    /// The sure inside and outside are stored as the surest values (a smaller grid), while the band along the
+    /// contour is kept as it came and what the mask shows elsewhere moves by under 2 %.
+    #[test]
+    fn sure_cells_are_snapped_and_the_contour_is_kept() {
+        let side = 288;
+        let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+        // a disc with a soft rim, and the model's noise everywhere
+        let mut seed = 7u32;
+        let l: Vec<f32> = (0..side * side)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 8) % 1000) as f32 / 1000.0 * 6.0 - 3.0;
+                let (x, y) = ((i % side) as f32 - 144.0, (i / side) as f32 - 144.0);
+                (80.0 - (x * x + y * y).sqrt()) * 0.8 + noise
+            })
+            .collect();
+        let plain = SegMask::from_quantized(side, &quantize(side, &l));
+        let snapped = SegMask::from_logits(side, &l);
+        assert!(snapped.data.len() * 3 < plain.data.len() * 2, "{} vs {}", snapped.data.len(), plain.data.len());
+        let (a, b) = (plain.logits().unwrap(), snapped.logits().unwrap());
+        let mut changed = 0;
+        for (i, (p, s)) in a.iter().zip(&b).enumerate() {
+            if p != s {
+                changed += 1;
+                // only sure cells changed, and not what they show
+                assert!(p.abs() > SNAP_LOGIT && p.signum() == s.signum(), "cell {i}: {p} → {s}");
+                assert!((sig(*p) - sig(*s)).abs() < 0.02);
+                // and none near the contour (radius 80)
+                let (x, y) = ((i % side) as f32 - 144.0, (i / side) as f32 - 144.0);
+                assert!(((x * x + y * y).sqrt() - 80.0).abs() > SNAP_REACH as f32);
+            }
+        }
+        let surest = b.iter().filter(|v| v.abs() >= 127.0 / SCALE - 1e-6).count();
+        assert!(changed > 0 && surest > side * side / 2, "{changed} changed, {surest} surest");
+        // a depth map keeps every value
+        let depth: Vec<f32> = (0..64).map(|i| i as f32 / 63.0).collect();
+        let back = SegMask::from_depth(8, &depth).depth().unwrap();
+        assert!(depth.iter().zip(&back).all(|(a, b)| (a - b).abs() < 0.01));
     }
 
     #[test]

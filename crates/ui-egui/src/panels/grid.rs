@@ -876,6 +876,10 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     if let Some(resp) = &resp {
         cell_interaction(app, ui, resp, id, &photo, badge);
     }
+    // LightCraft Classic: the Quick Collection circle at the cell's top right
+    if classic.is_some() && resp.is_some() {
+        crate::classic::keys::quick_badge(app, ui, r, id, hovered);
+    }
 }
 
 pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::Photo) -> String {

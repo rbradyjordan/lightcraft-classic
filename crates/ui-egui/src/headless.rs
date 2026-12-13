@@ -452,6 +452,11 @@ impl Headless {
             || !self.app.synthetic.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
+            // AI masks at work in the background (an Object selection, its detail pass, or one due)
+            || self.app.session.segmenter.busy()
+            || self.app.session.segmenter.detail_busy()
+            || self.app.session.segmenter.vision_busy()
+            || self.app.ui.detail_due.is_some()
     }
 
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in

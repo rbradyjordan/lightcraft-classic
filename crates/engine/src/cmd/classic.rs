@@ -131,6 +131,15 @@ pub fn specs() -> Vec<CommandSpec> {
             let ids = s.add_presets_each(vec![preset]);
             Ok(json!({"id": ids.into_iter().next().flatten(), "name": name}))
         }),
+        cmd!("classic.resetControls", "Reset Group", [], None,
+            "{controls: [control id], label?}: those controls of the active photo back to where Reset would take them (the camera default under the Classic shell, else the import look or the built-in defaults), as one History step labelled `label` (\"Reset Tone\"); a wb.* control brings the whole white balance back → {changed}",
+            super::has_active, crate::classic_defaults::reset_controls),
+        cmd!("classic.cameraDefault", "Set Default Develop Settings", [], None,
+            "{id?, action: get|update|restore}: update makes the photo's current settings the default for its camera (a preset \"<camera> Default\" in Camera Defaults, used for new imports and, under the Classic shell, by Reset); restore takes the camera's default away → {camera, preset: id|null}",
+            super::has_active, crate::classic_defaults::camera_default),
+        cmd!(read "classic.history", "History With Amounts", [], None,
+            "{id?} → {steps: [{label, delta?, value?}], cursor}: the photo's History oldest first; a step that moved one slider says by how much and where it ended (\"Exposure\", \"+0.35\", \"0.35\")",
+            super::has_active, crate::classic_history::command),
         cmd!(query "classic.status", "LightCraft Classic Status", [], None,
             "{} → {models: [{id, title, bytes, state: installed|notInstalled|downloading|failed, progress?}], masks: {subjectPeopleBackground, skyAndLandscape, landscapeClasses}, lensBlurDepth, disk: {appBytes, modelBytes}, photos}: which intelligent features work here; everything runs on this computer",
             always, status),

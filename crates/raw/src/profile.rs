@@ -443,8 +443,18 @@ impl ProfileTables {
     /// linear Rec.2020 D65 in, linear Rec.2020 D65 out.
     #[inline]
     pub fn apply(&self, rgb: [f32; 3], gain: f32) -> [f32; 3] {
+        self.apply_with(rgb, gain, None)
+    }
+
+    /// [`Self::apply`] with `pre`, a 3×3 matrix on linear ProPhoto RGB (D50, row-major), applied first, as Camera
+    /// Raw applies its Calibration primaries: on the camera's colour, before the hue/saturation map.
+    #[inline]
+    pub fn apply_with(&self, rgb: [f32; 3], gain: f32, pre: Option<&[[f32; 3]; 3]>) -> [f32; 3] {
         let m = &self.to_prophoto;
         let mut p: [f32; 3] = std::array::from_fn(|i| m[i][0] * rgb[0] + m[i][1] * rgb[1] + m[i][2] * rgb[2]);
+        if let Some(m) = pre {
+            p = std::array::from_fn(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2]);
+        }
         if let Some(t) = &self.hue_sat {
             p = t.apply(p);
         }
@@ -457,6 +467,24 @@ impl ProfileTables {
         }
         let m = &self.from_prophoto;
         std::array::from_fn(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2])
+    }
+
+    /// A number that differs between tables that differ (their entries and shapes), for telling sources apart.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in [&self.hue_sat, &self.look, &self.extra] {
+            match t {
+                Some(t) => {
+                    (t.hue_divisions, t.sat_divisions, t.val_divisions, t.srgb_value).hash(&mut h);
+                    for e in &t.data {
+                        e.map(f32::to_bits).hash(&mut h);
+                    }
+                }
+                None => 0u8.hash(&mut h),
+            }
+        }
+        h.finish()
     }
 }
 

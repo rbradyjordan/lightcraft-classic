@@ -86,7 +86,12 @@ pub fn shortcut_of<'a>(keymap: &'a Keymap, id: &str) -> Option<&'a str> {
 /// Engine commands that intentionally share a key and are disambiguated by context in [`handle`]:
 /// the X pair by the Crop panel, A by whether it is open (Visualize Spots everywhere, the aspect
 /// lock under the Crop panel).
-pub const CONTEXTUAL: &[(&str, &str)] = &[("photo.reject", "crop.rotateAspect"), ("view.visualizeSpots", "crop.lockAspect")];
+pub const CONTEXTUAL: &[(&str, &str)] = &[
+    ("photo.reject", "crop.rotateAspect"),
+    ("view.visualizeSpots", "crop.lockAspect"),
+    // LightCraft Classic: ⌘N is New Snapshot in Develop, New Collection in Library
+    ("dialog.newAlbum", "classic.newSnapshot"),
+];
 
 /// Commands other than `id` whose shortcut is the key `sc` (contextual partners excepted).
 pub fn conflicts(keymap: &Keymap, id: &str, sc: &str) -> Vec<&'static str> {
@@ -475,7 +480,7 @@ pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {
     let native = |sc: &str| app.native_shortcuts.contains(sc);
     let keymap = &app.ui.settings.keymap;
     let assigned = bindable().iter().filter_map(|b| binding(keymap, b.id, b.default));
-    let aliases = ALIASES.iter().map(|(sc, _, _)| *sc);
+    let aliases = ALIASES.iter().chain(crate::classic::aliases()).map(|(sc, _, _)| *sc);
     assigned.chain(aliases).any(|sc| !native(sc) && parse(sc).is_some_and(|(m, k)| key_matches(key, Some(key), mods, m, k)))
 }
 
@@ -800,7 +805,7 @@ fn pressed_in(
                 }
             }
         }
-        for (sc, id, params) in ALIASES {
+        for (sc, id, params) in ALIASES.iter().chain(crate::classic::aliases()) {
             if let Some((m, k)) = parse(sc).filter(|_| !native(sc))
                 && !(k == Key::Escape && popup_open)
                 && !(k == Key::Space && space_repeat)
@@ -867,7 +872,8 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
     compare::target_active(app, &mut params);
     let was = app.session.active();
     let ok = app.run(id, params).is_ok();
-    if ok && (advance || app.ui.auto_advance) {
+    // (LightCraft Classic: Caps Lock on advances too, as in Lightroom)
+    if ok && (advance || app.ui.auto_advance || crate::classic::keys::caps_lock(app)) {
         compare::advance(app, was);
     }
 }
@@ -896,6 +902,13 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
     // over a tool on the photo, held Space is the view's hand; a tap toggles on its release
     if id == "view.zoomToggle" && crate::space_hand::begin(app, ctx) {
         return;
+    }
+    // LightCraft Classic: in Develop `+` / `-` (Shift: further) move the chosen Basic setting
+    if matches!(id, "view.thumbSizeUp" | "view.thumbSizeDown") {
+        let big = params.get("classicBig").and_then(serde_json::Value::as_bool).unwrap_or(false) || ctx.input(|i| i.modifiers.shift);
+        if crate::classic::keys::nudge_setting(app, id == "view.thumbSizeUp", big) {
+            return;
+        }
     }
     // flag/rate aliases (Shift+X…) go through the culling path: active photo in Compare/Survey,
     // `advance` moves to the next candidate there
@@ -943,6 +956,13 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         return;
     }
     if (f == "photo.delete" && delete_key(app, ctx)) || (f == "tool.brush" && brush_key(app, ctx)) || context_key_skipped(app, f, rotate_fires) {
+        return;
+    }
+    // LightCraft Classic: B (Quick Collection) everywhere, ⌘N by module, `=` / `-` in Develop
+    if (f == "album.toggleTarget" && crate::classic::keys::quick_key(app, ctx))
+        || crate::classic::keys::cmd_n_skipped(app, f)
+        || (matches!(f, "view.thumbSizeUp" | "view.thumbSizeDown") && crate::classic::keys::nudge_setting(app, f == "view.thumbSizeUp", false))
+    {
         return;
     }
     if matches!(f, "library.up" | "library.down") {

@@ -23,6 +23,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+pub(crate) use masks::forget_object_stroke;
 mod retouch;
 mod window;
 
@@ -1570,7 +1571,7 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
             // lens and perspective correction to the pixel shown under the pointer
             let n = map.photo_point(q);
             let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
-            app.ui.tool.clear();
+            if !crate::classic::shell::wb_keep_after_pick(ui.ctx(), app) { app.ui.tool.clear(); }
         }
         return;
     }

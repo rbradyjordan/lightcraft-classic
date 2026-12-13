@@ -290,6 +290,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         proraw: f.proraw.map(Arc::new),
+        // (a smart preview keeps the decoded colour only: its Calibration primaries are a matrix after it)
+        decode_tables: None,
         native_long: None,
     });
     Ok((img, tone, info))

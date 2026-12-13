@@ -77,6 +77,7 @@ impl LightcraftApp {
             session,
             ui: UiState::default(),
             services,
+            classic_keys: Default::default(),
             renderer: render::Renderer::default(),
             perf: Perf::default(),
             caches: Caches::default(),
@@ -665,6 +666,9 @@ impl LightcraftApp {
         let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
         let at = if loupe { self.session.active() } else { None };
         let backward = self.look_ahead.backward();
+        // LightCraft Classic: background preview builds go at the user's pace (paused while they drag, type or scroll)
+        let pace = if crate::classic::layout::on(self) { panels::denoise::window_pace(self, ctx, self.tick_now(), false) } else { "normal" };
+        lightcraft_engine::prep::set_pace(lightcraft_engine::prep::Pace::parse(pace).unwrap_or(lightcraft_engine::prep::Pace::Normal));
         self.session.prep_tick(mode, at, backward);
         if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -688,6 +692,8 @@ impl LightcraftApp {
     /// show their errors; start a zoomed-in detail pass once the clicking stops
     /// (`ui.detail_due`); watch the model download. Never waits for the model.
     fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
+        // LightCraft Classic: Select Objects waiting for its stroke goes with its tool, photo or mask
+        crate::panels::masking::forget_stale_object(self);
         let polled = self.session.segment_poll();
         if polled.changed {
             ctx.request_repaint();
@@ -701,7 +707,7 @@ impl LightcraftApp {
             self.ai_error(ctx, e, None);
         }
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if seg.busy() || seg.pending_clicks().is_some() || seg.vision_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();

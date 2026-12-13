@@ -567,6 +567,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             }
         });
     }
+    crate::classic::import::file_handling(app, ui);
     field(ui, "Keywords", |ui| {
         controls::text(ui, "field:importKeywords", "Keywords", &mut d.keywords, "comma, separated", f32::INFINITY);
     });

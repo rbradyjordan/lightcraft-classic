@@ -142,6 +142,15 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         system_reduce_motion: Some(Box::new(reduce_motion::system)),
         #[cfg(not(target_os = "macos"))]
         system_reduce_motion: None,
+        // LightCraft Classic: Caps Lock's auto advance, and Delete from Disk (to the Trash, never deleted outright)
+        #[cfg(target_os = "macos")]
+        caps_lock: Some(Box::new(trash::caps_lock)),
+        #[cfg(not(target_os = "macos"))]
+        caps_lock: None,
+        #[cfg(target_os = "macos")]
+        trash: Some(std::sync::Arc::new(|paths: &[String]| paths.iter().map(|p| trash::to_trash(p)).collect())),
+        #[cfg(not(target_os = "macos"))]
+        trash: None,
         // Linux: the profile the desktop assigns in colord, read off the UI thread
         #[cfg(target_os = "linux")]
         screen_profile: Some(colord::service()),

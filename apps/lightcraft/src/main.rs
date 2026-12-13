@@ -46,6 +46,8 @@ mod profile_file;
 #[cfg(target_os = "macos")]
 mod reduce_motion;
 #[cfg(target_os = "macos")]
+mod trash;
+#[cfg(target_os = "macos")]
 mod screen_profile;
 #[cfg(windows)]
 mod win_screen_profile;
@@ -506,6 +508,8 @@ fn main() -> eframe::Result {
     // First, so every start-up record is kept for the log file (`logging`).
     let logger = logging::install();
     alloc_release::install();
+    // (LightCraft Classic: background preview builds run at utility quality of service)
+    lightcraft_engine::prep::set_background_thread_hook(lightcraft_sysmem::utility_qos);
     let nightly = launch_profile::current().is_nightly();
     // Nightly has no control server: an inherited port variable or flag must not open a socket the
     // Launcher did not agree to (the options are still accepted and ignored, so the CLI help stays true).

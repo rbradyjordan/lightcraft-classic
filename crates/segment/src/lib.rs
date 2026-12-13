@@ -598,7 +598,13 @@ impl Sam3 {
 
     /// Segment one object from clicks (positions normalized to the image, 0..1).
     pub fn segment_clicks(&mut self, enc: &mut Encoded, clicks: &[Click]) -> Result<Prediction> {
-        if clicks.is_empty() {
+        self.segment_prompt(enc, clicks, None)
+    }
+
+    /// Segment one object from clicks and a box round it (`rect`: [x0, y0, x1, y1], 0..1; positions normalized to
+    /// the image). With a box SAM's single mask is taken, and pieces of it well outside the box are dropped.
+    pub fn segment_prompt(&mut self, enc: &mut Encoded, clicks: &[Click], rect: Option<[f32; 4]>) -> Result<Prediction> {
+        if clicks.is_empty() && rect.is_none() {
             return Err(Error::Model("no clicks".into()));
         }
         // the prompt grows with every click: the editor takes at most this many (the engine's `MAX_CLICKS`)
@@ -608,8 +614,8 @@ impl Sam3 {
         self.tracker_features(enc)?;
         let tracker = self.tracker()?;
         let f = enc.tracker.as_ref().ok_or_else(|| Error::Model("tracker features".into()))?;
-        // one click: SAM's three alternatives, best by predicted IoU; more: the single mask
-        let p = tracker.predict(f, clicks, clicks.len() == 1)?;
+        // one click: SAM's three alternatives, best by predicted IoU; more, or a box: the single mask
+        let p = tracker.predict(f, clicks, rect, clicks.len() == 1 && rect.is_none())?;
         // SAM 2's masks are 256 per side: everything after this reads SAM 3's 288
         let side = hiera::GRID * 4;
         let logits = if self.sam2.is_some() && p.logits.len() == side * side { hiera::resize_logits(&p.logits, side, MASK_SIDE) } else { p.logits };
@@ -618,6 +624,9 @@ impl Sam3 {
         if logits.len() == MASK_SIDE * MASK_SIDE {
             let keep: Vec<(f32, f32)> = clicks.iter().filter(|c| c.positive).map(|c| (c.x, c.y)).collect();
             mask::despeckle(&mut logits, MASK_SIDE, &keep, 12);
+            if let Some(rect) = rect {
+                mask::keep_in_box(&mut logits, MASK_SIDE, rect, 0.1);
+            }
         }
         Ok(Prediction { logits, score: p.iou * sigmoid(p.object_score) })
     }

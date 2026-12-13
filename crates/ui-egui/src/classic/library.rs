@@ -168,7 +168,9 @@ pub(super) fn left_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         }
         let top = ui.cursor().min;
         let open = header(app, ui, t, c, "collections", "Collections", true);
-        new_collection(app, ui, Rect::from_min_size(top, vec2(ui.available_width(), HEADER_H)));
+        if shown(ui.ctx(), "collections") {
+            new_collection(app, ui, Rect::from_min_size(top, vec2(ui.available_width(), HEADER_H)));
+        }
         if open {
             list_box(ui, c, |ui| collections(app, ui, t));
         }
@@ -178,7 +180,7 @@ pub(super) fn left_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
 }
 
 /// A list's box: Lightroom's panel body with the rows edge to edge in it.
-fn list_box(ui: &mut egui::Ui, c: &Chrome, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn list_box(ui: &mut egui::Ui, c: &Chrome, add: impl FnOnce(&mut egui::Ui)) {
     let made = egui::Frame::NONE.fill(c.box_fill).stroke(Stroke::new(1.0, c.box_edge)).inner_margin(egui::Margin { left: 1, right: 1, top: 3, bottom: 4 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -189,7 +191,7 @@ fn list_box(ui: &mut egui::Ui, c: &Chrome, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// The "+" on the Collections header.
-fn new_collection(app: &mut LightcraftApp, ui: &mut egui::Ui, hr: Rect) {
+pub(super) fn new_collection(app: &mut LightcraftApp, ui: &mut egui::Ui, hr: Rect) {
     let r = Rect::from_center_size(pos2(hr.right() - 16.0, hr.center().y), vec2(20.0, 20.0));
     let resp = ui.interact(r, egui::Id::unique("classic-new-collection"), Sense::click()).on_hover_text(crate::i18n::tr("New Collection"));
     register(ui, "classic:new-collection", r);
@@ -219,9 +221,10 @@ fn catalog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     };
     line(ui, "all", "All Photographs", Some(counts.total), src == LibrarySource::All, json!({"kind": "all"}));
-    if let Some(q) = quick {
-        line(ui, "quick", "Quick Collection +", quick_n, src == LibrarySource::Album(q), json!({"kind": "album", "id": q.0}));
-    }
+    // always there, as Lightroom's is (made when first shown); "+" while it is the target collection
+    let quick_target = app.session.target_album.is_none_or(|t| Some(t) == quick);
+    let quick_name = if quick_target { "Quick Collection +" } else { "Quick Collection" };
+    line(ui, "quick", quick_name, Some(quick_n.unwrap_or(0)), quick.is_some_and(|q| src == LibrarySource::Album(q)), json!({"showQuick": true}));
     line(ui, "previous", "Previous Import", None, src == LibrarySource::RecentlyAdded, json!({"kind": "recentlyAdded"}));
     line(ui, "picks", "Picks", Some(counts.picks), src == LibrarySource::Picks, json!({"kind": "picks"}));
     if src == LibrarySource::Missing {
@@ -231,7 +234,7 @@ fn catalog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         line(ui, "deleted", "Recently Deleted", Some(counts.deleted), src == LibrarySource::RecentlyDeleted, json!({"kind": "recentlyDeleted"}));
     }
     if let Some(to) = pick {
-        let _ = app.run("library.source", to);
+        let _ = if to["showQuick"] == true { app.run("album.showQuick", json!({})) } else { app.run("library.source", to) };
     }
 }
 
@@ -319,7 +322,7 @@ struct AlbumRow {
     smart: bool,
 }
 
-fn collections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+pub(super) fn collections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let now = (app.session.clock)();
     let counts = app.caches.album_counts(&app.session.catalog, app.session.library_generation(), &now, ui.ctx());
     let all: Vec<AlbumRow> = app

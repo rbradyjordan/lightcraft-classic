@@ -103,7 +103,7 @@ pub(super) fn open(app: &mut LightcraftApp, ctx: &egui::Context, op: Option<&str
     ctx.data_mut(|d| d.insert_temp(key(), pick));
 }
 
-fn italic(ui: &egui::Ui, text: &str, t: &Tokens, ink: Color32) -> Arc<egui::Galley> {
+pub(super) fn italic(ui: &egui::Ui, text: &str, t: &Tokens, ink: Color32) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::default();
     job.append(text, 0.0, egui::text::TextFormat { font_id: t.font(11.0), color: ink, italics: true, ..Default::default() });
     ui.painter().layout_job(job)
@@ -246,10 +246,10 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bo
         ui.add_space(8.0);
         let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         // choosing someone grows the list: keep Cancel and Create Mask in reach
-        if reveal || ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("classic-people-reveal")).unwrap_or(false)) {
+        if reveal || ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("classic-people-reveal")).unwrap_or(false)) {
             ui.scroll_to_rect(br.expand(6.0), Some(egui::Align::BOTTOM));
         }
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("classic-people-reveal"), reveal));
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("classic-people-reveal"), reveal));
         let w = (br.width() - 26.0) / 2.0;
         let ready = any && pick.parts.iter().any(|p| *p);
         for (i, (id, label, enabled)) in [("peopleCancel", "Cancel", true), ("peopleCreate", "Create Mask", ready)].into_iter().enumerate() {

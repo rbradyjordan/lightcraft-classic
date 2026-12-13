@@ -1123,7 +1123,7 @@ pub fn titles() -> &'static [&'static str] {
 pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
     let bar = stock_bar(app);
     match crate::classic::menu_titles() {
-        Some(titles) if crate::classic::layout::on(app) => classic_bar(bar, titles),
+        Some(titles) if crate::classic::layout::on(app) => classic_bar(app, bar, titles),
         _ => bar,
     }
 }
@@ -1153,7 +1153,16 @@ fn lift(bar: &mut [(String, Vec<MenuNode>)], from: &str, ids: &[&str]) -> Vec<Me
 
 /// The stock bar's items under Lightroom Classic's menus (`titles`): the same commands, moved to where Lightroom
 /// keeps theirs.
-fn classic_bar(mut bar: Vec<(String, Vec<MenuNode>)>, titles: &[&str]) -> Vec<(String, Vec<MenuNode>)> {
+fn classic_bar(app: &LightcraftApp, mut bar: Vec<(String, Vec<MenuNode>)>, titles: &[&str]) -> Vec<(String, Vec<MenuNode>)> {
+    // Paste Settings shows Lightroom's ⇧⌘V, and plain ⌘V pastes too (`classic::ALIASES`): an Edit ▸ Paste row owns ⌘V
+    // in the native menu bar, which otherwise has nothing on ⌘V and the key would only reach the window when the
+    // clipboard holds text (it yields to a focused text field like every text-edit key)
+    // (only when no row has ⌘V already: with upstream's keymap Paste Settings keeps it itself)
+    let cmd_v = bar.iter().flat_map(|(_, v)| v).any(|n| matches!(n, MenuNode::Item { shortcut: Some(sc), .. } if sc == "Cmd+V"));
+    let paste_on = bar.iter().flat_map(|(_, v)| v).find_map(|n| match n {
+        MenuNode::Item { id, enabled, .. } if id == "develop.paste" && !cmd_v => Some(*enabled),
+        _ => None,
+    });
     let mut made: Vec<(&str, Vec<MenuNode>)> = Vec::new();
     if titles.contains(&"Develop") {
         let mut develop = lift(&mut bar, "Photo", &["dialog.createPreset", "version.create", "photo.virtualCopy", "---"]);
@@ -1184,16 +1193,92 @@ fn classic_bar(mut bar: Vec<(String, Vec<MenuNode>)>, titles: &[&str]) -> Vec<(S
         metadata.extend(lift(&mut bar, "Window", &["---", "panel.info", "panel.keywords"]));
         made.push(("Metadata", metadata));
     }
+    let develop = titles.contains(&"Develop");
     titles
         .iter()
         .map(|title| {
-            let items = match made.iter().position(|(t, _)| t == title) {
+            let mut items = match made.iter().position(|(t, _)| t == title) {
                 Some(i) => std::mem::take(&mut made[i].1),
                 None => bar.iter_mut().find(|(t, _)| t == title).map(|(_, v)| std::mem::take(v)).unwrap_or_default(),
             };
-            (title.to_string(), tidy(items.into_iter().map(classic_name).collect()))
+            classic_items(app, title, develop, &mut items);
+            let mut items = tidy(items.into_iter().map(classic_name).collect());
+            if *title == "Edit"
+                && let Some(enabled) = paste_on
+            {
+                // (after Classic's names: this row is Lightroom's Edit ▸ Paste, not a second Paste Settings; its own
+                // params keep it a row of its own in the native menu, so Paste Settings keeps ⇧⌘V)
+                let at = items.iter().position(|n| matches!(n, MenuNode::Item { id, .. } if id == "edit.redo")).map_or(0, |i| i + 1);
+                items.insert(at, item("develop.paste", serde_json::json!({"via": "editPaste"}), crate::i18n::tr("Paste"), Some("Cmd+V"), enabled, None));
+            }
+            (title.to_string(), items)
         })
         .collect()
+}
+
+/// Lightroom Classic's items that LightCraft's menus have no place for: the Quick Collection (File, Photo), New
+/// Snapshot on ⌘N (Develop; New Collection keeps ⌘N in Library), Delete Rejected Photos (Photo).
+fn classic_items(app: &LightcraftApp, title: &str, develop: bool, items: &mut Vec<MenuNode>) {
+    let keymap = &app.ui.settings.keymap;
+    let key = |id: &str| crate::shortcuts::shortcut_of(keymap, id);
+    let quick_n = app.session.catalog.quick_collection().map_or(0, |q| app.session.catalog.album_count(q));
+    match title {
+        "File" => {
+            for n in items.iter_mut() {
+                if let MenuNode::Item { id, shortcut, .. } = n
+                    && id == "dialog.newAlbum"
+                    && develop
+                {
+                    *shortcut = None;
+                }
+            }
+            let at = items.iter().position(|n| *n == MenuNode::Separator).unwrap_or(items.len());
+            let quick = vec![
+                MenuNode::Separator,
+                item("album.showQuick", Value::Null, crate::i18n::tr("Show Quick Collection"), key("album.showQuick"), true, None),
+                item("classic.saveQuick", Value::Null, crate::i18n::tr("Save Quick Collection…"), key("classic.saveQuick"), quick_n > 0, None),
+                item("album.clearQuick", Value::Null, crate::i18n::tr("Clear Quick Collection"), key("album.clearQuick"), quick_n > 0, None),
+            ];
+            items.splice(at..at, quick);
+        }
+        "Develop" => {
+            for n in items.iter_mut() {
+                if let MenuNode::Item { id, label, shortcut, .. } = n
+                    && id == "version.create"
+                {
+                    *id = "classic.newSnapshot".into();
+                    *label = crate::i18n::tr("New Snapshot…").to_string();
+                    *shortcut = key("classic.newSnapshot").map(str::to_string);
+                }
+            }
+        }
+        "Photo" => {
+            let s = &app.session;
+            let target = s.target_album.filter(|t| s.catalog.album(*t).is_some_and(|a| !a.is_smart() && !a.folder)).or_else(|| s.catalog.quick_collection());
+            let held = s.active().is_some_and(|a| target.and_then(|t| s.catalog.album(t)).is_some_and(|al| al.photos.contains(&a)));
+            let named = target.is_some() && target != s.catalog.quick_collection();
+            let label = match (named, held) {
+                (false, false) => "Add to Quick Collection",
+                (false, true) => "Remove from Quick Collection",
+                (true, false) => "Add to Target Collection",
+                (true, true) => "Remove from Target Collection",
+            };
+            let enabled = s.active().is_some();
+            let at = items.iter().position(|n| *n == MenuNode::Separator).map_or(0, |i| i + 1);
+            items.splice(at..at, [item("album.toggleTarget", Value::Null, crate::i18n::tr(label), key("album.toggleTarget"), enabled, None), MenuNode::Separator]);
+            items.push(MenuNode::Separator);
+            items.push(item(
+                "classic.deleteRejected",
+                Value::Null,
+                crate::i18n::tr("Delete Rejected Photos…"),
+                key("classic.deleteRejected"),
+                // (always on, as Lightroom's: with none rejected it says so)
+                true,
+                None,
+            ));
+        }
+        _ => {}
+    }
 }
 
 /// Lightroom Classic's name for a command that has one there.
@@ -1206,6 +1291,8 @@ fn classic_name(node: MenuNode) -> MenuNode {
                 "develop.reset" => Some("Reset All Settings"),
                 "develop.copy" => Some("Copy Settings"),
                 "dialog.copySettings" => Some("Copy Settings…"),
+                "dialog.newAlbum" => Some("New Collection…"),
+                "develop.pastePrevious" => Some("Paste Settings from Previous"),
                 "develop.paste" => Some("Paste Settings"),
                 "develop.sync" => Some("Sync Settings…"),
                 "develop.auto" => Some("Auto Settings"),
@@ -1293,6 +1380,10 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
+    }
+    // LightCraft Classic: Add to Quick Collection acts as B does, and says so
+    if id == "album.toggleTarget" && crate::classic::layout::on(app) {
+        return crate::classic::keys::quick_item(app);
     }
     // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
     if id == "photo.label"

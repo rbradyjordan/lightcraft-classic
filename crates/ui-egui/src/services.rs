@@ -70,6 +70,9 @@ pub type HostAction = Box<dyn FnMut(&mut Session) -> Result<Value, String>>;
 pub type SystemThemeFn = Box<dyn Fn(&egui::Context) -> Option<egui::Theme>>;
 
 /// Platform services injected by the host app (desktop or web).
+/// Moves files to the system Trash, one result per path; called on a worker thread.
+pub type TrashFn = std::sync::Arc<dyn Fn(&[String]) -> Vec<Result<(), String>> + Send + Sync>;
+
 #[derive(Default)]
 pub struct Services {
     /// Local's built-in places as (label, path). None uses the host's home folder.
@@ -98,6 +101,11 @@ pub struct Services {
     /// has not been changed by the user; read at most once a second, on frames the app draws (an idle
     /// window notices on its next input), as people switch it while the app runs.
     pub system_reduce_motion: Option<SystemReduceMotionFn>,
+    /// Whether Caps Lock is on (LightCraft Classic's auto advance). `None`: never.
+    pub caps_lock: Option<Box<dyn FnMut() -> bool>>,
+    /// Move files to the system Trash, one result per path (LightCraft Classic's Delete from Disk). `None`: the
+    /// host has no Trash, and the photos can only be removed from the library.
+    pub trash: Option<TrashFn>,
     /// Save dialog for an exported `.lcpreset` file.
     pub save_preset_file: Option<SaveFile>,
     /// Open dialog for a keyword list file (`.txt`, Photo Supreme's `.utf8`; File ▸ Import Keywords…).

@@ -257,6 +257,19 @@ impl PixelFormat {
     }
 }
 
+/// LightCraft Classic: Select Objects waiting for its brush stroke or box (`UiState::pending_object`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingObject {
+    /// The photo it is for: it goes when another photo is shown.
+    pub photo: lightcraft_catalog::PhotoId,
+    /// `None`: a new mask; else how the selection joins the selected mask (`add` | `subtract` | `intersect`).
+    pub op: Option<String>,
+    /// The mask it joins (`op` set).
+    pub mask: Option<u32>,
+    /// What is being drawn, on the photo (0..1): the brush stroke's points, or the box's two corners.
+    pub stroke: Vec<[f64; 2]>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -708,6 +721,20 @@ pub struct UiState {
     /// LightCraft Classic: the gradient (`linear` | `radial`) the next drag on the photo draws (`panels::masking`).
     #[serde(skip)]
     pub pending_gradient: Option<String>,
+    /// LightCraft Classic: Select Objects chosen and nothing drawn yet: the placeholder "New Mask" / "New Objects" the
+    /// next brush stroke (or box) on the photo turns into an Object selection (`panels::masking`, `detail::masks`).
+    #[serde(skip)]
+    pub pending_object: Option<PendingObject>,
+    /// Select Objects' Mode: a brush stroke over the object (`false`) or a box drawn round it (`true`).
+    pub object_rect: bool,
+    /// Select Objects' Size (1..100, Lightroom's 21 to start with): the brush that is drawn over the object.
+    pub object_size: f32,
+    /// Select Objects' Feather (0..100) and Edge (−100..100), applied to the selection when it is made.
+    pub object_feather: f32,
+    pub object_edge: f32,
+    /// Select Objects' Invert, applied to the selection when it is made.
+    #[serde(skip)]
+    pub object_invert: bool,
     /// LightCraft Classic's setup, while it fills the window (`crate::classic::setup`).
     #[serde(skip)]
     pub classic_setup: Option<crate::classic::setup::Setup>,
@@ -1012,6 +1039,12 @@ impl Default for UiState {
             lens_download_checked: false,
             classic_setup: None,
             pending_gradient: None,
+            pending_object: None,
+            object_rect: false,
+            object_size: 21.0,
+            object_feather: 0.0,
+            object_edge: 0.0,
+            object_invert: false,
             classic_copy: None,
             classic_about: None,
             classic_about_stock: false,
@@ -1154,6 +1187,9 @@ impl UiState {
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
         self.brush_size = self.brush_size.clamp(0.002, 0.5);
+        self.object_size = if self.object_size.is_finite() { self.object_size.clamp(1.0, 100.0) } else { 21.0 };
+        self.object_feather = if self.object_feather.is_finite() { self.object_feather.clamp(0.0, 100.0) } else { 0.0 };
+        self.object_edge = if self.object_edge.is_finite() { self.object_edge.clamp(-100.0, 100.0) } else { 0.0 };
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));

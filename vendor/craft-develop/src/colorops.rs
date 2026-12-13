@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use craft_color::srgb_to_linear;
 use craft_color_transform::oklab::{OkLab, lab_to_lch, lch_to_lab};
-use craft_color_transform::{Mat3, REC2020, SRGB};
+use craft_color_transform::{Mat3, PROPHOTO, REC2020, SRGB};
 use craft_develop_model::{Calibration, DevelopSettings, MAX_POINT_COLORS, MIXER_HUES, PointColor, Treatment, Wheel};
 
 fn oklab_2020() -> &'static OkLab {
@@ -502,74 +502,120 @@ impl ColorOps {
     }
 }
 
-/// LightCraft Classic: what each Calibration slider does at 60, measured from Camera Raw renders of four
-/// photos — the change to a linear Rec.2020 colour (row-major, added to the identity; every row sums to
-/// zero so neutral stays neutral). Order: hue + R G B, hue − R G B, saturation + R G B, saturation − R G B.
-pub const CALIB_D: [[[f32; 3]; 3]; 12] = [
-    [[-0.0100, 0.0808, -0.0708], [0.1522, -0.1353, -0.0169], [-0.0376, -0.1328, 0.1704]],
-    [[0.1411, -0.2241, 0.0830], [-0.0014, -0.0319, 0.0333], [-0.0042, 0.1323, -0.1281]],
-    [[-0.2240, 0.0626, 0.1614], [-0.0116, 0.3410, -0.3294], [0.0169, -0.0251, 0.0082]],
-    [[-0.0080, -0.0400, 0.0480], [-0.0695, 0.0461, 0.0234], [0.0924, 0.0186, -0.1110]],
-    [[-0.1697, 0.2663, -0.0966], [0.0085, 0.0319, -0.0404], [0.0153, -0.1597, 0.1444]],
-    [[0.1790, 0.0735, -0.2525], [0.0223, -0.3061, 0.2838], [0.0028, -0.0289, 0.0261]],
-    [[0.0817, -0.0144, -0.0673], [-0.1079, 0.1477, -0.0398], [-0.0394, -0.1704, 0.2098]],
-    [[0.1975, -0.1709, -0.0266], [-0.0105, 0.0381, -0.0276], [0.0111, -0.1892, 0.1781]],
-    [[0.2024, 0.0005, -0.2029], [-0.0122, 0.1979, -0.1857], [-0.0023, -0.0673, 0.0696]],
-    [[-0.0962, 0.0428, 0.0534], [0.1313, -0.1799, 0.0486], [0.1117, 0.0706, -0.1823]],
-    [[-0.2102, 0.1806, 0.0296], [0.0280, -0.0607, 0.0327], [0.0239, 0.1695, -0.1934]],
-    [[-0.2213, 0.0383, 0.1830], [0.0190, -0.1986, 0.1796], [0.0133, 0.0619, -0.0752]],
+/// LightCraft Classic: Camera Raw's Calibration primaries, measured from its renders of eight Canon raws (Dec 13
+/// 2026). Each slider moves its own primary: one column of a white-preserving matrix on linear ProPhoto RGB (D50),
+/// which Camera Raw applies before the camera profile's hue/saturation map and look tables
+/// (`lightcraft_pipeline::calib_pre`). The numbers are the offsets of the column's two other components (red: green,
+/// blue; green: red, blue; blue: red, green) at 25, 60 and 100, linear in between and from 0. Order: hue red, green,
+/// blue, saturation red, green, blue; then + and −.
+pub const CALIB_COL: [[[[f32; 2]; 3]; 2]; 6] = CALIB_COL_FIT;
+
+/// The fitted values of [`CALIB_COL`].
+#[rustfmt::skip]
+const CALIB_COL_FIT: [[[[f32; 2]; 3]; 2]; 6] = [
+    [[[0.0729, -0.0796], [0.1787, -0.1991], [0.3297, -0.3414]], [[-0.0549, 0.0813], [-0.1317, 0.1952], [-0.2458, 0.3478]]], // rh
+    [[[-0.0484, 0.0763], [-0.1226, 0.1973], [-0.2221, 0.3351]], [[0.0774, -0.0791], [0.1911, -0.1977], [0.3529, -0.3367]]], // gh
+    [[[0.0881, -0.0732], [0.2114, -0.1757], [0.3523, -0.2928]], [[-0.0799, 0.0810], [-0.1918, 0.1944], [-0.3166, 0.3408]]], // bh
+    [[[-0.0820, -0.0889], [-0.2687, -0.2415], [-0.3986, -0.3990]], [[0.1074, 0.1052], [0.2529, 0.2489], [0.4356, 0.4157]]], // rs
+    [[[-0.0302, -0.0962], [-0.2056, -0.2402], [-0.4066, -0.4074]], [[0.0986, 0.1061], [0.2326, 0.2476], [0.4277, 0.4111]]], // gs
+    [[[-0.0674, -0.0666], [-0.2320, -0.2373], [-0.3689, -0.3730]], [[0.0965, 0.0937], [0.2403, 0.2394], [0.4100, 0.4127]]], // bs
 ];
 
-/// The calibration panel's primaries as a white-preserving 3×3 matrix on linear Rec.2020 (row-major):
-/// the sliders' measured changes ([`CALIB_D`]), each in proportion to its slider, applied one after
-/// another (hues first). `None` when neutral.
-pub fn calibration_matrix(c: &Calibration) -> Option<[[f32; 3]; 3]> {
+/// The column offset of one slider at `v` (−100..100): [`CALIB_COL`] interpolated in `|v|`.
+fn calib_offset(slider: usize, v: f32) -> [f64; 2] {
+    let knots = [0.0f32, 25.0, 60.0, 100.0];
+    let table = &CALIB_COL[slider][usize::from(v < 0.0)];
+    let a = v.abs().min(100.0);
+    let k = (1..4).find(|&k| a <= knots[k]).unwrap_or(3);
+    let at = |k: usize| if k == 0 { [0.0f32; 2] } else { table[k - 1] };
+    let (lo, hi) = (at(k - 1), at(k));
+    let t = (a - knots[k - 1]) / (knots[k] - knots[k - 1]);
+    std::array::from_fn(|i| f64::from(lo[i] + (hi[i] - lo[i]) * t))
+}
+
+/// The calibration panel's primaries as a white-preserving 3×3 matrix on linear ProPhoto RGB (D50, row-major), as
+/// Camera Raw applies them ahead of the profile's tables. A primary's Hue and Saturation move its column
+/// ([`CALIB_COL`], the two added) and every column is then scaled so that white stays white. Several sliders combine
+/// as Camera Raw's renders do (measured on combined settings, Dec 13 2026): each primary with a Saturation is its own
+/// matrix (red, then green, then blue), and the Hue of the primaries without one move together in one matrix after
+/// them. `None` when neutral.
+pub fn calibration_prophoto(c: &Calibration) -> Option<[[f32; 3]; 3]> {
     let prim = c.primaries();
-    if prim.iter().all(|(h, s)| *h == 0.0 && *s == 0.0) {
+    let live = |v: f64| v != 0.0 && v.is_finite();
+    if !prim.iter().any(|(h, s)| live(*h) || live(*s)) {
         return None;
     }
+    // one white-preserving matrix from the columns of `sliders` ((primary, slider, value))
+    let matrix = |sliders: &[(usize, usize, f64)]| -> Option<Mat3> {
+        let mut p = Mat3::IDENTITY;
+        for &(i, slider, v) in sliders {
+            let others = [[1usize, 2], [0, 2], [0, 1]][i];
+            let d = calib_offset(slider, v.clamp(-100.0, 100.0) as f32);
+            p.0[others[0]][i] += d[0];
+            p.0[others[1]][i] += d[1];
+        }
+        // M = P · diag(P⁻¹ · 1): the primaries moved, white kept
+        let g = p.inverse()?.apply([1.0; 3]);
+        Some(p.mul(&Mat3::diag(g[0], g[1], g[2])))
+    };
     let mut m = Mat3::IDENTITY;
-    for sat in [false, true] {
-        for (i, (hue, s)) in prim.iter().enumerate() {
-            let v = (if sat { *s } else { *hue }).clamp(-100.0, 100.0);
-            if v == 0.0 {
-                continue;
-            }
-            let ix = usize::from(sat) * 6 + usize::from(v < 0.0) * 3 + i;
-            let w = v.abs() / 60.0;
-            let step = Mat3(std::array::from_fn(|r| std::array::from_fn(|col| f64::from(u8::from(r == col)) + w * f64::from(CALIB_D[ix][r][col]))));
-            m = step.mul(&m);
+    let mut hues = Vec::new();
+    for (i, (hue, sat)) in prim.iter().enumerate() {
+        let hue = live(*hue).then_some((i, i, *hue));
+        if live(*sat) {
+            let own: Vec<_> = hue.into_iter().chain([(i, 3 + i, *sat)]).collect();
+            m = matrix(&own)?.mul(&m);
+        } else {
+            hues.extend(hue);
         }
     }
+    if !hues.is_empty() {
+        m = matrix(&hues)?.mul(&m);
+    }
+    Some(m.to_f32())
+}
+
+/// [`calibration_prophoto`] on linear Rec.2020 (D65), for a render whose colour has no profile tables to apply the
+/// primaries ahead of: the same matrix, at the scene-linear colour step.
+pub fn calibration_matrix(c: &Calibration) -> Option<[[f32; 3]; 3]> {
+    let m = calibration_prophoto(c)?;
+    let to = REC2020.to_space(&PROPHOTO);
+    let from = to.inverse()?;
+    let m = Mat3(m.map(|r| r.map(f64::from)));
+    let out = from.mul(&m).mul(&to).0;
     // the rows are renormalised so that rounding never tints neutral
     Some(std::array::from_fn(|r| {
-        let sum: f64 = m.0[r].iter().sum();
-        std::array::from_fn(|col| (m.0[r][col] / if sum.abs() > 1e-9 { sum } else { 1.0 }) as f32)
+        let sum: f64 = out[r].iter().sum();
+        std::array::from_fn(|col| (out[r][col] / if sum.abs() > 1e-9 { sum } else { 1.0 }) as f32)
     }))
 }
 
-/// Shadows tint, as Camera Raw's behaves (fitted to its renders at ±60): towards magenta (+) green is lowered,
-/// towards green (−) red and blue are, each channel by `K · amount / (1 + value / C)` of itself — a fixed share
-/// in the shadows that fades as the channel gets brighter; brightness is not put back. `[K+, C+, K−, C−]`.
-pub const SHADOW_TINT: [f32; 4] = [0.388, 0.0306, 0.511, 0.0164];
+/// Shadows tint, as Camera Raw's behaves (fitted to its renders): each channel is lowered by
+/// `K · amount / (1 + value / C)` of itself, a fixed share in the shadows that fades as the channel gets brighter;
+/// brightness is not put back. `[KR, KG, KB, C]` towards magenta (+), then towards green (−).
+pub const SHADOW_TINT: [[f32; 4]; 2] = [[0.0, 0.388, 0.0, 0.0306], [0.511, 0.0, 0.511, 0.0164]];
 
 /// Calibration in scene-linear light (before tone mapping): the primaries matrix, then the shadows
 /// tint ([`SHADOW_TINT`]). Channels at or below zero are left alone.
 #[inline]
 pub fn calibrate(c: [f32; 3], m: Option<&[[f32; 3]; 3]>, shadow_tint: f32) -> [f32; 3] {
+    calibrate_with(c, m, shadow_tint, &SHADOW_TINT)
+}
+
+/// [`calibrate`] with the shadows tint's numbers given (`st`, as [`SHADOW_TINT`]).
+#[inline]
+pub fn calibrate_with(c: [f32; 3], m: Option<&[[f32; 3]; 3]>, shadow_tint: f32, st: &[[f32; 4]; 2]) -> [f32; 3] {
     let mut c = c;
     if let Some(m) = m {
         c = std::array::from_fn(|r| (m[r][0] * c[0] + m[r][1] * c[1] + m[r][2] * c[2]).max(0.0));
     }
     if shadow_tint != 0.0 {
-        let k = SHADOW_TINT;
+        let k = &st[usize::from(shadow_tint < 0.0)];
         let a = shadow_tint.abs().min(1.0);
-        let dim = |v: f32, k: f32, c0: f32| if v > 0.0 { v * (1.0 - k * a / (1.0 + v / c0)).max(0.0) } else { v };
-        if shadow_tint > 0.0 {
-            c[1] = dim(c[1], k[0], k[1]);
-        } else {
-            c[0] = dim(c[0], k[2], k[3]);
-            c[2] = dim(c[2], k[2], k[3]);
+        for (ch, v) in c.iter_mut().enumerate() {
+            if *v > 0.0 && k[ch] != 0.0 {
+                *v *= (1.0 - k[ch] * a / (1.0 + *v / k[3])).max(0.0);
+            }
         }
     }
     c

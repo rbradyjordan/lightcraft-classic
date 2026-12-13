@@ -74,6 +74,10 @@ pub mod originals;
 mod pdf;
 pub mod prep;
 pub mod classic_copy;
+pub mod classic_defaults;
+pub mod classic_history;
+pub mod classic_probe;
+pub mod classic_previews;
 pub mod classic_agents;
 pub mod classic_connect;
 pub mod classic_import;
@@ -533,6 +537,10 @@ pub struct Session {
     /// The long edge (px) the loupe renders at on this screen, as the frontend last said
     /// (0: not known). Standard previews are built at least this big, so the loupe can use them.
     pub loupe_edge: usize,
+    /// The long edge (px) of the screen the window is on, as the frontend last said (0: not known). LightCraft
+    /// Classic's Auto standard preview size follows it, as Lightroom's Auto follows the display, so folding panels
+    /// or going full screen doesn't make every preview again ([`Session::preview_display_edge`]).
+    pub screen_edge: usize,
     /// Builds that ended and were replaced by the next one before a frontend announced them
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
@@ -540,6 +548,8 @@ pub struct Session {
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
     pub cache_mb: u32,
+    /// LightCraft Classic: the library's preview settings (Catalog Settings ▸ File Handling; [`classic_previews`]).
+    pub classic_previews: classic_previews::PreviewPolicyState,
     /// The once-per-session alert for a drive running low under the preview cache ([`disk_space`]).
     pub(crate) disk_alert: disk_space::DiskAlertState,
     /// Slideshow playback settings (`slideshow.playback`; persisted in prefs.json).
@@ -695,10 +705,12 @@ impl Session {
             preview_build: None,
             prep: Default::default(),
             loupe_edge: 0,
+            screen_edge: 0,
             unreported_builds: Vec::new(),
             slideshow_export: None,
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
+            classic_previews: Default::default(),
             disk_alert: Default::default(),
             slideshow: slideshow::PlaybackSettings::default(),
             slide_layout: slide::SlideSettings::default(),

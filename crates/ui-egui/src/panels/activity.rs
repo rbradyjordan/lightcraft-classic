@@ -70,6 +70,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     if craft::ui::runtime::measure::active(ctx) {
         return;
     }
+    // (LightCraft Classic: the identity plate shows the tasks while the top bar is up)
+    if crate::classic::shell::plate_took_tasks(ctx) {
+        return;
+    }
     // Waiting tasks have no visible progress yet; automation still sees them in activity.list.
     let all: Vec<TaskInfo> = app.session.activity.list().into_iter().filter(|t| !t.waiting).collect();
     if all.is_empty() {

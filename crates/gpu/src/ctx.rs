@@ -447,7 +447,20 @@ fn constants() -> String {
     use lightcraft_pipeline::masks::{AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     let st = lightcraft_pipeline::colorops::SHADOW_TINT;
-    s += &format!("const ST_KP: f32 = {:?};\nconst ST_CP: f32 = {:?};\nconst ST_KN: f32 = {:?};\nconst ST_CN: f32 = {:?};\n", st[0], st[1], st[2], st[3]);
+    s += &format!(
+        "const ST_KP = vec3<f32>({:?}, {:?}, {:?});\nconst ST_CP: f32 = {:?};\nconst ST_KN = vec3<f32>({:?}, {:?}, {:?});\nconst ST_CN: f32 = {:?};\n",
+        st[0][0], st[0][1], st[0][2], st[0][3], st[1][0], st[1][1], st[1][2], st[1][3]
+    );
+    {
+        use lightcraft_pipeline::calib_pre::{CALT_H, CALT_S, CALT_V};
+        let (to, from) = lightcraft_pipeline::light_v3::prophoto_matrices();
+        s += &format!("const CALT_H: u32 = {CALT_H}u;\nconst CALT_S: u32 = {CALT_S}u;\nconst CALT_V: u32 = {CALT_V}u;\n");
+        for (name, m) in [("CALT_TO", to), ("CALT_FROM", from)] {
+            for (r, row) in m.iter().enumerate() {
+                s += &format!("const {name}{r} = vec3<f32>({:?}, {:?}, {:?});\n", row[0], row[1], row[2]);
+            }
+        }
+    }
     {
         use lightcraft_pipeline::colorops::{MIX_CENTRES, MIX_CURVE, MIX_HUE, MIX_LUM, MIX_SAT};
         let arr = |name: &str, v: &[f32]| format!("const {name} = array<f32, {}>({});\n", v.len(), v.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(", "));

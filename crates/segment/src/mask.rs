@@ -167,6 +167,71 @@ mod tests {
     }
 }
 
+/// The 4-connected pieces of a square map's inside (logit > 0; `inside` false: of its outside), each as its cells.
+fn pieces(logits: &[f32], side: usize, inside: bool) -> Vec<Vec<usize>> {
+    let mut seen = vec![false; logits.len()];
+    let mut out = Vec::new();
+    for start in 0..logits.len() {
+        if seen.get(start).copied().unwrap_or(true) || (logits.get(start).copied().unwrap_or(0.0) > 0.0) != inside {
+            continue;
+        }
+        let mut cells = vec![start];
+        if let Some(s) = seen.get_mut(start) {
+            *s = true;
+        }
+        let mut i = 0;
+        while let Some(&c) = cells.get(i) {
+            i += 1;
+            let (x, y) = (c % side, c / side);
+            let mut visit = |n: usize| {
+                if !seen.get(n).copied().unwrap_or(true) && (logits.get(n).copied().unwrap_or(0.0) > 0.0) == inside {
+                    if let Some(s) = seen.get_mut(n) {
+                        *s = true;
+                    }
+                    cells.push(n);
+                }
+            };
+            if x > 0 {
+                visit(c - 1);
+            }
+            if x + 1 < side {
+                visit(c + 1);
+            }
+            if y > 0 {
+                visit(c - side);
+            }
+            if y + 1 < side {
+                visit(c + side);
+            }
+        }
+        out.push(cells);
+    }
+    out
+}
+
+/// Drops the pieces of a square map's selection whose centre lies outside `rect` ([x0, y0, x1, y1], 0..1) grown by
+/// `grow` of its size on each side: what a box prompt selected beyond the box (Select Objects' box or brush bounds).
+pub fn keep_in_box(logits: &mut [f32], side: usize, rect: [f32; 4], grow: f32) {
+    if side == 0 || logits.len() != side * side {
+        return;
+    }
+    let (gw, gh) = ((rect[2] - rect[0]).abs() * grow, (rect[3] - rect[1]).abs() * grow);
+    let (x0, y0, x1, y1) = (rect[0].min(rect[2]) - gw, rect[1].min(rect[3]) - gh, rect[0].max(rect[2]) + gw, rect[1].max(rect[3]) + gh);
+    let last = (side - 1).max(1) as f32;
+    for piece in pieces(logits, side, true) {
+        let n = piece.len() as f32;
+        let (sx, sy) = piece.iter().fold((0.0f32, 0.0f32), |(sx, sy), &c| (sx + (c % side) as f32, sy + (c / side) as f32));
+        let (cx, cy) = (sx / n / last, sy / n / last);
+        if cx < x0 || cx > x1 || cy < y0 || cy > y1 {
+            for c in piece {
+                if let Some(v) = logits.get_mut(c) {
+                    *v = -v.abs() - 1.0;
+                }
+            }
+        }
+    }
+}
+
 /// Cleans a square map of logits so the selection is one solid shape and not a scatter: islands much smaller than
 /// the largest piece are dropped and small holes inside the selection are filled (LightCraft Classic). `keep`: points
 /// (0..1) whose pieces stay whatever their size (where the person clicked); `ratio`: an island under 1/`ratio` of the largest piece goes.
@@ -174,49 +239,8 @@ pub fn despeckle(logits: &mut [f32], side: usize, keep: &[(f32, f32)], ratio: us
     if side == 0 || logits.len() != side * side {
         return;
     }
-    // label 4-connected pieces of `inside` (or of the outside), returning each piece's cells
-    let pieces = |logits: &[f32], inside: bool| -> Vec<Vec<usize>> {
-        let mut seen = vec![false; logits.len()];
-        let mut out = Vec::new();
-        for start in 0..logits.len() {
-            if seen.get(start).copied().unwrap_or(true) || (logits.get(start).copied().unwrap_or(0.0) > 0.0) != inside {
-                continue;
-            }
-            let mut cells = vec![start];
-            if let Some(s) = seen.get_mut(start) {
-                *s = true;
-            }
-            let mut i = 0;
-            while let Some(&c) = cells.get(i) {
-                i += 1;
-                let (x, y) = (c % side, c / side);
-                let mut visit = |n: usize| {
-                    if !seen.get(n).copied().unwrap_or(true) && (logits.get(n).copied().unwrap_or(0.0) > 0.0) == inside {
-                        if let Some(s) = seen.get_mut(n) {
-                            *s = true;
-                        }
-                        cells.push(n);
-                    }
-                };
-                if x > 0 {
-                    visit(c - 1);
-                }
-                if x + 1 < side {
-                    visit(c + 1);
-                }
-                if y > 0 {
-                    visit(c - side);
-                }
-                if y + 1 < side {
-                    visit(c + side);
-                }
-            }
-            out.push(cells);
-        }
-        out
-    };
     let kept: Vec<usize> = keep.iter().map(|(x, y)| ((y.clamp(0.0, 1.0) * (side - 1) as f32).round() as usize) * side + (x.clamp(0.0, 1.0) * (side - 1) as f32).round() as usize).collect();
-    let islands = pieces(logits, true);
+    let islands = pieces(logits, side, true);
     let largest = islands.iter().map(Vec::len).max().unwrap_or(0);
     for island in &islands {
         if island.len() * ratio < largest && !kept.iter().any(|k| island.contains(k)) {
@@ -228,7 +252,7 @@ pub fn despeckle(logits: &mut [f32], side: usize, keep: &[(f32, f32)], ratio: us
         }
     }
     let area = logits.iter().filter(|v| **v > 0.0).count();
-    for hole in pieces(logits, false) {
+    for hole in pieces(logits, side, false) {
         let edge = hole.iter().any(|&c| c % side == 0 || c % side == side - 1 || c / side == 0 || c / side == side - 1);
         if !edge && hole.len() * 40 < area {
             for c in hole {
@@ -259,5 +283,20 @@ mod despeckle_tests {
         assert!(m[35 * side + 35] < 0.0);
         assert!(m[2 * side + 37] > 0.0);
         assert!(m[0] < 0.0);
+    }
+
+    #[test]
+    fn a_box_keeps_what_is_in_it() {
+        let side = 40;
+        let mut m = vec![-5.0f32; side * side];
+        for y in 5..15 {
+            for x in 5..15 {
+                m[y * side + x] = 5.0; // in the box
+                m[(y + 22) * side + x + 22] = 5.0; // beyond it
+            }
+        }
+        super::keep_in_box(&mut m, side, [0.1, 0.1, 0.4, 0.4], 0.1);
+        assert!(m[10 * side + 10] > 0.0);
+        assert!(m[30 * side + 30] < 0.0);
     }
 }

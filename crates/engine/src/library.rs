@@ -405,6 +405,9 @@ struct PrefsFile {
     /// `PrepState::prepared`). Read leniently, like `prep`.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
     prepared_previews: Vec<crate::prep::Prepared>,
+    /// LightCraft Classic: the library's preview settings (`None`: none saved). Read leniently, like `prep`.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::classic_previews::lenient")]
+    preview_settings: Option<crate::classic_previews::PreviewSettings>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -971,6 +974,7 @@ impl Session {
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
         self.prep.prepared = prefs.prepared_previews;
+        self.classic_previews.settings = prefs.preview_settings;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -1055,6 +1059,8 @@ impl Session {
         self.media.clear_sources();
         if on_disk {
             self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), disk_gate(folder.as_ref()));
+            // (LightCraft Classic: the library's Preview Quality from the start, not from the first preparation pass)
+            self.sync_preview_quality();
             self.tidy_thumbnail_cache();
         }
         let view_written = self.view_json();
@@ -1525,6 +1531,7 @@ impl Session {
             cache_mb: self.cache_mb,
             prep: self.prep.library,
             prepared_previews: self.prep.prepared.clone(),
+            preview_settings: self.classic_previews.settings,
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1584,7 +1591,9 @@ impl Session {
     /// The thumbnail disk cache budget in bytes ([`Session::cache_mb`], else the default, which
     /// grows with the library: [`crate::media::default_disk_cache_bytes`]).
     pub fn cache_bytes(&self) -> u64 {
-        if self.cache_mb == 0 { crate::media::default_disk_cache_bytes(self.catalog.len()) } else { u64::from(self.cache_mb) << 20 }
+        // (LightCraft Classic: under a preview policy, room for about twice what a photo's previews take)
+        let per_photo = if self.preview_policy().is_some() { crate::classic_previews::DISK_CACHE_PER_PHOTO } else { crate::media::DISK_CACHE_PER_PHOTO };
+        if self.cache_mb == 0 { crate::media::DISK_CACHE_BYTES.max((self.catalog.len() as u64).saturating_mul(per_photo)) } else { u64::from(self.cache_mb) << 20 }
     }
 
     /// Bring the disk cache's budget up to date with the library (photos were added since it was

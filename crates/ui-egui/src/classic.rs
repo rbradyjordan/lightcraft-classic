@@ -13,8 +13,11 @@ use egui::Color32;
 
 pub mod layout;
 pub mod lrc;
+pub mod mask_icons;
 pub mod about;
 pub mod copy;
+pub mod import;
+pub mod keys;
 pub mod setup;
 pub mod shell;
 
@@ -40,6 +43,8 @@ pub(crate) fn shell_on() -> bool {
 
 pub(crate) fn set_shell_on(on: bool, develop: bool) {
     SHELL_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    // (the engine's Classic behaviours: Reset to the camera default, no whole-view preview build while editing)
+    lightcraft_engine::classic_defaults::CLASSIC_SHELL.store(on, std::sync::atomic::Ordering::Relaxed);
     DEVELOP.store(develop, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -246,6 +251,9 @@ pub(crate) fn shape(theme: &mut craft::theme::ThemeDef) {
         (C::StateSelected, g(0xcc)),
         (C::StateSelectedHover, g(0xd6)),
         (C::TextOnSelected, g(0x10)),
+        // the highlighted row of a menu is the accent (Classic's near-white) under dark text, as Lightroom's light
+        // menu bar: never light text on it
+        (C::TextOnAccent, g(0x10)),
     ] {
         theme.pins.dark.colors.insert(token, color);
     }
@@ -325,19 +333,49 @@ pub const KEYS: &[(&str, &str)] = &[
     ("view.lightsOut", "L"),
     ("view.infoOverlay", "I"),
     ("classic.toolbar", "T"),
-    // B adds to the Quick Collection (the target collection)
+    // B adds to the Quick Collection (the target collection); ⌘B shows it, ⌥⌘B saves it, ⇧⌘B empties it
     ("album.toggleTarget", "B"),
+    ("album.showQuick", "Cmd+B"),
+    ("classic.saveQuick", "Cmd+Alt+B"),
+    ("album.clearQuick", "Cmd+Shift+B"),
     // develop and file
     ("develop.auto", "Cmd+U"),
-    // Copy opens the Copy Settings dialog, as Lightroom's does; the plain copy keeps a key of its own
+    // Copy opens the Copy Settings dialog, as Lightroom's does (⇧⌘C too, see `ALIASES`); the plain copy keeps a key
+    // of its own
     ("dialog.copySettings", "Cmd+C"),
     ("develop.copy", "Cmd+Alt+C"),
+    // Paste is ⇧⌘V (⌘V too), Paste from Previous ⌥⌘V; Lightroom has no paste dialog key
+    ("develop.paste", "Cmd+Shift+V"),
+    ("develop.pastePrevious", "Cmd+Alt+V"),
+    ("dialog.pasteSettings", ""),
+    // ⌘N: New Snapshot in Develop, New Collection in Library (`shortcuts::CONTEXTUAL`)
+    ("classic.newSnapshot", "Cmd+N"),
+    // Develop: `.` / `,` choose the next / previous Basic setting (`=` / `-` move it)
+    ("classic.nextSetting", "Period"),
+    ("classic.previousSetting", "Comma"),
+    // Photo ▸ Delete Rejected Photos…
+    ("classic.deleteRejected", "Cmd+Delete"),
     ("dialog.export", "Cmd+Shift+E"),
     // Classic has no key for these; their LightCraft keys now belong to the rows above
     ("panel.info", ""),
     ("panel.keywords", ""),
     ("photo.editInPhotoCraft", ""),
 ];
+
+/// Second keys Lightroom Classic has, on while the Classic shell is on (`shortcuts` reads them with its own
+/// `ALIASES`): ⇧⌘C is Copy Settings…, as Lightroom's menu says, while ⌘C (Brady's choice) stays its main key; ⌘V
+/// keeps pasting now that Paste shows Lightroom's ⇧⌘V; ⇧= and ⇧- move a Develop setting five steps.
+pub const ALIASES: &[(&str, &str, &str)] = &[
+    ("Cmd+Shift+C", "dialog.copySettings", "{}"),
+    ("Cmd+V", "develop.paste", "{}"),
+    ("Shift+=", "view.thumbSizeUp", r#"{"classicBig": true}"#),
+    ("Shift+-", "view.thumbSizeDown", r#"{"classicBig": true}"#),
+];
+
+/// [`ALIASES`] while the Classic shell is on, else none.
+pub(crate) fn aliases() -> &'static [(&'static str, &'static str, &'static str)] {
+    if shell_on() { ALIASES } else { &[] }
+}
 
 /// A keymap holding [`KEYS`]: what a new settings file starts with.
 pub fn keymap() -> Keymap {
@@ -396,6 +434,37 @@ mod tests {
                 assert!(conflicts(&keymap, b.id, sc).is_empty(), "{}: {sc} also fires {:?}", b.id, conflicts(&keymap, b.id, sc));
             }
         }
+    }
+
+    /// No Classic alias is the key of another command, so an alias never fires a second command.
+    #[test]
+    fn classic_aliases_do_not_collide() {
+        let keymap = keymap();
+        for (sc, id, _) in ALIASES {
+            assert!(find_bindable(id).is_some(), "unknown command {id}");
+            let key = parse(sc).unwrap_or_else(|| panic!("{sc} is not a key"));
+            for b in bindable() {
+                if b.id != *id {
+                    assert_ne!(shortcut_of(&keymap, b.id).and_then(parse), Some(key), "{sc} ({id}) is also {}'s key", b.id);
+                }
+            }
+            assert!(!crate::shortcuts::ALIASES.iter().any(|(other, _, _)| parse(other) == Some(key)), "{sc} is an alias already");
+        }
+    }
+
+    /// Lightroom's paste keys: ⇧⌘V pastes, ⌥⌘V pastes from the previous photo, and nothing opens a paste dialog.
+    #[test]
+    fn pastes_like_lightroom() {
+        let keymap = keymap();
+        assert_eq!(shortcut_of(&keymap, "develop.paste"), Some("Cmd+Shift+V"));
+        assert_eq!(shortcut_of(&keymap, "develop.pastePrevious"), Some("Cmd+Alt+V"));
+        assert_eq!(shortcut_of(&keymap, "dialog.pasteSettings"), None);
+        assert_eq!(shortcut_of(&keymap, "dialog.copySettings"), Some("Cmd+C"));
+        assert_eq!(shortcut_of(&keymap, "album.toggleTarget"), Some("B"));
+        assert_eq!(shortcut_of(&keymap, "tool.brush"), Some("K"));
+        // ⌘N is both, told apart by the module
+        assert_eq!(shortcut_of(&keymap, "classic.newSnapshot"), Some("Cmd+N"));
+        assert_eq!(shortcut_of(&keymap, "dialog.newAlbum"), Some("Cmd+N"));
     }
 
     /// Seeding leaves a keymap the user has touched alone.

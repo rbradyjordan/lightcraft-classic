@@ -26,6 +26,7 @@
 
 pub mod auto;
 pub mod blemish;
+pub mod calib_pre;
 mod bridge;
 pub mod colorops;
 pub mod crystal;
@@ -133,6 +134,10 @@ pub struct SourceInfo {
     /// Apple ProRAW's profile tone curve and the file facts Lightroom's tone chain needs: the one
     /// camera that chain was measured on, so the only source that takes it ([`proraw::active`]).
     pub proraw: Option<Arc<proraw::ProRawTone>>,
+    /// LightCraft Classic: the camera profile's tables the decode applied (a raw developed as Camera Raw develops
+    /// it), so the Calibration primaries can go ahead of them as in Camera Raw ([`calib_pre`]). `None`: the
+    /// primaries are a matrix at the scene-linear colour step.
+    pub decode_tables: Option<Arc<calib_pre::DecodeTables>>,
     /// Long edge (px) of the original photo, when the source handed to the renderer is a smaller
     /// copy of it (the app's thumbnail and preview levels); `None`: the source is the original.
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
@@ -154,6 +159,7 @@ impl Default for SourceInfo {
             mattes: None,
             local_tone: None,
             proraw: None,
+            decode_tables: None,
             native_long: None,
         }
     }

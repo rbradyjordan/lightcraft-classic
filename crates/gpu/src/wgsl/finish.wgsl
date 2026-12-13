@@ -582,7 +582,14 @@ fn color_ops(rgb_in: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     return oklab_inv(lab);
 }
 
-// `colorops::calibrate`: primaries matrix, then the shadows tint (luminance kept).
+// `colorops::calibrate`: primaries matrix, then the shadows tint (each channel lowered in the shadows).
+fn st_dim(v: f32, k: f32, c0: f32, a: f32) -> f32 {
+    if (v > 0.0 && k != 0.0) {
+        return v * max(1.0 - k * a / (1.0 + v / c0), 0.0);
+    }
+    return v;
+}
+
 fn calibrate(c0: vec3<f32>) -> vec3<f32> {
     var c = c0;
     if (pu(F_CALIB) != 0u) {
@@ -595,16 +602,80 @@ fn calibrate(c0: vec3<f32>) -> vec3<f32> {
     }
     let st = pf(F_SHADOW_TINT);
     if (st != 0.0) {
-        // `colorops::calibrate`: green down towards magenta, red and blue down towards green
         let a = min(abs(st), 1.0);
-        if (st > 0.0) {
-            if (c.y > 0.0) { c.y *= max(1.0 - ST_KP * a / (1.0 + c.y / ST_CP), 0.0); }
-        } else {
-            if (c.x > 0.0) { c.x *= max(1.0 - ST_KN * a / (1.0 + c.x / ST_CN), 0.0); }
-            if (c.z > 0.0) { c.z *= max(1.0 - ST_KN * a / (1.0 + c.z / ST_CN), 0.0); }
+        var k = ST_KP;
+        var c0 = ST_CP;
+        if (st < 0.0) {
+            k = ST_KN;
+            c0 = ST_CN;
         }
+        c = vec3<f32>(st_dim(c.x, k.x, c0, a), st_dim(c.y, k.y, c0, a), st_dim(c.z, k.z, c0, a));
     }
     return c;
+}
+
+// `calib_pre::CalibTable::apply`: the Calibration primaries ahead of the decode's tables, as a hue / saturation /
+// value table over the decoded colour's HSV in linear ProPhoto (in `aux` at CALT_OFF).
+fn calt_at(vi: u32, hi: u32, si: u32) -> vec3<f32> {
+    let o = pu(F_CALT_OFF) + 3u * ((vi * CALT_H + hi) * CALT_S + si);
+    return vec3<f32>(aux[o], aux[o + 1u], aux[o + 2u]);
+}
+
+fn calt_hsv_rgb(h: f32, s: f32, v: f32) -> vec3<f32> {
+    let hw = h - 360.0 * floor(h / 360.0);
+    let h6 = min(hw / 60.0, 5.999999);
+    let i = floor(h6);
+    let f = h6 - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    switch (u32(i)) {
+        case 0u: { return vec3<f32>(v, t, p); }
+        case 1u: { return vec3<f32>(q, v, p); }
+        case 2u: { return vec3<f32>(p, v, t); }
+        case 3u: { return vec3<f32>(p, q, v); }
+        case 4u: { return vec3<f32>(t, p, v); }
+        default: { return vec3<f32>(v, p, q); }
+    }
+}
+
+fn calt_apply(c: vec3<f32>) -> vec3<f32> {
+    let p = vec3<f32>(dot(CALT_TO0, c), dot(CALT_TO1, c), dot(CALT_TO2, c));
+    let mx = max(p.x, max(p.y, p.z));
+    if (!(mx > 0.0)) {
+        return c;
+    }
+    let mn = min(p.x, min(p.y, p.z));
+    let d = mx - mn;
+    var h = 0.0;
+    var s = 0.0;
+    if (d > 0.0) {
+        if (mx == p.x) {
+            h = (p.y - p.z) / d;
+        } else if (mx == p.y) {
+            h = (p.z - p.x) / d + 2.0;
+        } else {
+            h = (p.x - p.y) / d + 4.0;
+        }
+        h = h * 60.0;
+        h = h - 360.0 * floor(h / 360.0);
+        s = d / mx;
+    }
+    let hf = h / 360.0 * f32(CALT_H);
+    let h0 = min(u32(floor(hf)), CALT_H - 1u);
+    let th = clamp(hf - f32(h0), 0.0, 1.0);
+    let h1 = (h0 + 1u) % CALT_H;
+    let sf = min(s, 1.0) * f32(CALT_S - 1u);
+    let s0 = min(u32(floor(sf)), CALT_S - 2u);
+    let ts = clamp(sf - f32(s0), 0.0, 1.0);
+    let vf = sqrt(min(mx, 1.0)) * f32(CALT_V - 1u);
+    let v0 = min(u32(floor(vf)), CALT_V - 2u);
+    let tv = clamp(vf - f32(v0), 0.0, 1.0);
+    let a0 = mix(mix(calt_at(v0, h0, s0), calt_at(v0, h0, s0 + 1u), ts), mix(calt_at(v0, h1, s0), calt_at(v0, h1, s0 + 1u), ts), th);
+    let a1 = mix(mix(calt_at(v0 + 1u, h0, s0), calt_at(v0 + 1u, h0, s0 + 1u), ts), mix(calt_at(v0 + 1u, h1, s0), calt_at(v0 + 1u, h1, s0 + 1u), ts), th);
+    let k = mix(a0, a1, tv);
+    let q = calt_hsv_rgb(h + k.x, s * k.y, mx * k.z);
+    return vec3<f32>(dot(CALT_FROM0, q), dot(CALT_FROM1, q), dot(CALT_FROM2, q));
 }
 
 // `finish::refine_saturation`.
@@ -848,7 +919,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let peak = pf(F_PEAK);
     let hdr = peak > 1.0;
     let deep = pu(F_DEEP) != 0u;
-    var c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
+    var src = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
+    if (pu(F_CALT) != 0u) {
+        src = calt_apply(src);
+    }
+    var c = src;
     if (gain != 1.0) {
         c = c * gain;
     }
@@ -884,7 +959,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- local Moiré (and the colour part of Noise): chromaticity towards its blur
     let mt = clamp(lt[15] + 0.5 * max(l_noise, 0.0), -1.0, 1.0);
     if (mt != 0.0 && pu(F_HAS_CHROMA) != 0u) {
-        let raw = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
+        let raw = src;
         let y = lum2020(c);
         let ch0 = raw / max(lum2020(raw), 1e-6);
         let o = nm * n + 3u * i;

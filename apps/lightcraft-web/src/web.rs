@@ -256,6 +256,8 @@ fn services(
         pick_display_profile: None,
         screen_profile: None,
         system_reduce_motion: None,
+        caps_lock: None,
+        trash: None,
         backup_library: Some(Box::new(move |session: &mut Session| {
             let Some(b) = backup_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };
             if let Some(why) = crate::backup::unsaved_refusal(session.unsaved()) {

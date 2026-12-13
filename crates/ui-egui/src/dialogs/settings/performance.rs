@@ -67,6 +67,10 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
         ),
     );
     preview_cache_section(app, ui, t);
+    // LightCraft Classic: Lightroom's Catalog Settings ▸ File Handling for previews
+    if crate::classic::layout::on(app) {
+        classic_previews_section(app, ui, t);
+    }
     background_prep(app, ui, t);
     heading(ui, t, "Local folders");
     row(ui, t, crate::i18n::tr("Forget unchanged photos"), |ui| {
@@ -368,6 +372,91 @@ fn clear_preview_cache_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 #[path = "clear_preview_cache_port_tests.rs"]
 mod clear_preview_cache_port_tests;
+
+/// LightCraft Classic: Lightroom's Catalog Settings ▸ File Handling for previews (`library.previewSettings`), and what
+/// the cache holds (`library.previewCacheInfo`, counted on a worker).
+fn classic_previews_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    heading(ui, t, "Preview Cache (Catalog Settings)");
+    // (reads, asked each frame: straight to the session, not through the UI's command path)
+    let Ok(v) = app.session.execute("library.previewSettings", &json!({})) else { return };
+    let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+    let set = |app: &mut LightcraftApp, ui: &egui::Ui, changed: bool, patch: Value| {
+        if changed && ui.is_enabled() && !measuring {
+            let _ = app.run("library.setPreviewSettings", patch);
+        }
+    };
+    let lib_open = app.session.library.is_some();
+    ui.add_enabled_ui(lib_open, |ui| {
+        row(ui, t, crate::i18n::tr("Standard Preview Size"), |ui| {
+            let effective = v["settings"]["effectiveEdge"].as_u64().unwrap_or(2048);
+            let auto = format!("{} ({effective} px)", crate::i18n::tr("Auto"));
+            let labels: Vec<(u32, String)> =
+                lightcraft_engine::classic_previews::PREVIEW_SIZES.iter().map(|e| (*e, format!("{e}"))).chain([(0u32, auto)]).collect();
+            let opts: Vec<(u32, &str)> = labels.iter().map(|(e, l)| (*e, l.as_str())).collect();
+            let mut e = v["settings"]["standardEdge"].as_u64().unwrap_or(0) as u32;
+            let changed = choices(ui, "classicPreviewSize", &opts, &mut e);
+            set(app, ui, changed, json!({"standardEdge": e}));
+        });
+        row(ui, t, crate::i18n::tr("Preview Quality"), |ui| {
+            let opts = [("low", "Low"), ("medium", "Medium"), ("high", "High")];
+            let mut q = match v["settings"]["quality"].as_str() {
+                Some("low") => "low",
+                Some("high") => "high",
+                _ => "medium",
+            };
+            let changed = choices(ui, "classicPreviewQuality", &opts, &mut q);
+            set(app, ui, changed, json!({"quality": q}));
+        });
+        row(ui, t, crate::i18n::tr("Automatically Discard 1:1 Previews"), |ui| {
+            let opts = [(1u32, "After One Day"), (7, "After One Week"), (30, "After 30 Days"), (0, "Never")];
+            let mut d = v["settings"]["discardFullAfterDays"].as_u64().unwrap_or(30) as u32;
+            let changed = choices(ui, "classicPreviewDiscard", &opts, &mut d);
+            set(app, ui, changed, json!({"discardFullAfterDays": d}));
+        });
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "As in Lightroom: standard previews are made at this size (Auto: 2048 px, or the next size up when the loupe is larger), Medium quality takes about a third less room than High, and a 1:1 preview not looked at for the time chosen goes back to the standard size. Previews made in the background wait while you drag, type, export or denoise.",
+        ),
+    );
+    if lib_open && let Ok(info) = app.session.execute("library.previewCacheInfo", &json!({"maxAgeSeconds": 20})) {
+        let mb = |b: &Value| match b.as_u64() {
+            None => "…".to_string(),
+            Some(b) if b < 1_000_000 => format!("{} KB", b.div_ceil(1000)),
+            Some(b) => format!("{:.0} MB", b as f64 / 1e6),
+        };
+        let line = if info.get("files").is_some() {
+            format!(
+                "Thumbnails {} · Standard {} · 1:1 {} ({} files, about {} KB a photo)",
+                mb(&info["thumbnails"]["bytes"]),
+                mb(&info["standardPreviews"]["bytes"]),
+                mb(&info["fullPreviews"]["bytes"]),
+                info["files"].as_u64().unwrap_or(0),
+                info["bytesPerPhoto"].as_u64().unwrap_or(0) / 1000
+            )
+        } else {
+            crate::i18n::tr("Counting…").to_string()
+        };
+        row(ui, t, crate::i18n::tr("Cache holds"), |ui| {
+            ui.label(RichText::new(line).size(11.0).color(t.text));
+        });
+        if info["counting"].as_bool() == Some(true) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        row(ui, t, "", |ui| {
+            use craft::ui::contract::{Props as _, Show as _};
+            let out = craft::ui::buttons::Button::new(crate::i18n::tr("Discard 1:1 Previews Now")).id_salt("classicDiscardFull").show(ui);
+            if !measuring {
+                crate::widgets::register_response("button:classicDiscardFull", out.response.rect, &out.response);
+            }
+            if !measuring && ui.is_enabled() && out.clicked() {
+                let _ = app.run("library.discardFullPreviews", json!({"olderThanDays": 0}));
+            }
+        });
+    }
+}
 
 /// The Preview cache subsection. Showing it alone does not probe GPU availability or local folders.
 fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {

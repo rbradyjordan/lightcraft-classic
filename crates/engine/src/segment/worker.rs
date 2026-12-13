@@ -49,7 +49,8 @@ pub const IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
 pub enum Kind {
     /// Load the model and encode the photo (so the first click is fast).
     Prepare,
-    Clicks(Vec<lightcraft_segment::Click>),
+    /// Clicks, and a box round the object ([x0, y0, x1, y1], 0..1) when one was drawn.
+    Clicks(Vec<lightcraft_segment::Click>, Option<[f32; 4]>),
     Text(String),
     /// The photo's subject among its people and animals (`Sam3::segment_subject`); `focus`: where
     /// the camera focused (normalized), when the file records it. No result: the subject is
@@ -599,7 +600,8 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
         Kind::Prepare => Operation::Prepare,
         Kind::Text(text) => Operation::Text(text),
         Kind::Subject { focus } => Operation::Subject(focus.map(|(x, y)| [x, y])),
-        Kind::Clicks(clicks) => Operation::Clicks(clicks.iter().map(|c| [c.x, c.y, if c.positive { 1.0 } else { 0.0 }]).collect()),
+        // (the remote protocol has no box: a remote worker gets the clicks alone)
+        Kind::Clicks(clicks, _) => Operation::Clicks(clicks.iter().map(|c| [c.x, c.y, if c.positive { 1.0 } else { 0.0 }]).collect()),
         Kind::Detail { prompt, region: r } => {
             region = Some(r);
             let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
@@ -608,7 +610,7 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
             }
             match prompt {
                 Prompt::Text(text) => Operation::Text(text),
-                Prompt::Clicks(clicks) => {
+                Prompt::Clicks(clicks, _) => {
                     let inside: Vec<_> = clicks
                         .iter()
                         .map(|c| [((c.at.x - r[0]) / rw) as f32, ((c.at.y - r[1]) / rh) as f32, if c.include { 1.0 } else { 0.0 }])
@@ -650,9 +652,9 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
             encoded(state, shared, job, failed)?;
             Ok(None)
         }
-        Kind::Clicks(clicks) => {
+        Kind::Clicks(clicks, rect) => {
             let (m, enc) = encoded(state, shared, job, failed)?;
-            let p = m.segment_clicks(enc, &clicks)?;
+            let p = m.segment_prompt(enc, &clicks, rect)?;
             Ok(Some(SegMask::from_logits(side, &p.logits)))
         }
         Kind::Text(text) => {
@@ -692,17 +694,22 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
                 return Ok(None);
             }
             let logits = match prompt {
-                Prompt::Clicks(clicks) => {
+                Prompt::Clicks(clicks, rect) => {
                     let inside: Vec<lightcraft_segment::Click> = clicks
                         .iter()
                         .map(|c| ((c.at.x - region[0]) / rw, (c.at.y - region[1]) / rh, c.include))
                         .filter(|(x, y, _)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y))
                         .map(|(x, y, positive)| lightcraft_segment::Click { x: x as f32, y: y as f32, positive })
                         .collect();
-                    if !inside.iter().any(|c| c.positive) {
+                    // the box in the region's coordinates (what of it is in the region)
+                    let rect = rect.map(|b| {
+                        let f = |v: f64, o: f64, l: f64| (((v - o) / l).clamp(0.0, 1.0)) as f32;
+                        [f(b[0], region[0], rw), f(b[1], region[1], rh), f(b[2], region[0], rw), f(b[3], region[1], rh)]
+                    });
+                    if !inside.iter().any(|c| c.positive) && rect.is_none() {
                         return Ok(None);
                     }
-                    Some(m.segment_clicks(&mut enc, &inside)?.logits)
+                    Some(m.segment_prompt(&mut enc, &inside, rect)?.logits)
                 }
                 Prompt::Text(text) => text_logits(m, &mut enc, &text)?,
             };
@@ -771,6 +778,7 @@ mod tests {
             comp: 0,
             hint: vec![lightcraft_geom::Point::new(0.5, 0.5); n],
             exclude: vec![],
+            rect: None,
         };
         for n in 1..=3 {
             jtx.send(job(clicks(n), &tx)).unwrap();

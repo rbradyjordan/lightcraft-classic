@@ -421,7 +421,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                 .filter_map(|(id, _d)| {
                     // back to the photo's import defaults when a default preset gave it its look
-                    let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
+                    // (LightCraft Classic: the camera's default, when one is set, as Lightroom's Reset)
+                    let look = crate::classic_defaults::reset_look(s, id).map(std::sync::Arc::new).or_else(|| s.catalog.photo(id).and_then(|p| p.import_look.clone()));
                     let fresh = match look {
                         Some(l) => (*l).clone(),
                         None => {

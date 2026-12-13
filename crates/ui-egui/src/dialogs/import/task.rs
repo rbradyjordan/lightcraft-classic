@@ -36,6 +36,8 @@ pub struct ImportTask {
     pub warnings: Vec<ImportWarning>,
     undo0: usize,
     first: Option<u64>,
+    /// Every photo the import brought in (LightCraft Classic builds their previews after it).
+    ids: Vec<u64>,
     /// Reading a folder for the Local view: the photos stay out of the library, and nothing is
     /// selected or announced as added.
     pub(super) browse: bool,
@@ -401,6 +403,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             if task.first.is_none() {
                 task.first = ["imported", "restored"].iter().find_map(|k| v[*k].as_array().and_then(|a| a.first()).and_then(Value::as_u64));
             }
+            task.ids.extend(["imported", "restored"].iter().flat_map(|k| v[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)));
         }
         Err(e) => {
             log::warn!("import: {e}");
@@ -484,6 +487,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         quiet_finish(app, ctx, &task);
         return;
     }
+    crate::classic::import::after(app, &task.ids);
     // LightCraft Classic: as Lightroom does, show the import on its own (Previous Import) in the grid
     if crate::classic::layout::on(app) && task.first.is_some() && !task.moved_on && task.imported > 0 {
         let _ = app.run("library.source", json!({"kind": "recentlyAdded"}));

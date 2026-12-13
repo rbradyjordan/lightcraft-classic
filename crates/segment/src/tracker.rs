@@ -34,6 +34,32 @@ pub struct Click {
     pub positive: bool,
 }
 
+/// The prompt's points as SAM 2 orders them: a box's top-left and bottom-right corners first (labels 2 and 3), then
+/// the clicks (1 include, 0 exclude). Positions are 0..1 of the image.
+pub(crate) fn prompt_points(clicks: &[Click], rect: Option<[f32; 4]>) -> Vec<(f32, f32, usize)> {
+    let mut out = Vec::with_capacity(clicks.len() + 2);
+    if let Some([x0, y0, x1, y1]) = rect {
+        out.push((x0.min(x1), y0.min(y1), 2));
+        out.push((x0.max(x1), y0.max(y1), 3));
+    }
+    out.extend(clicks.iter().map(|c| (c.x, c.y, usize::from(c.positive))));
+    out
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::{Click, prompt_points};
+
+    #[test]
+    fn a_box_goes_before_the_clicks() {
+        let clicks = [Click { x: 0.5, y: 0.5, positive: true }, Click { x: 0.2, y: 0.3, positive: false }];
+        let p = prompt_points(&clicks, Some([0.8, 0.9, 0.1, 0.2]));
+        assert_eq!(p, vec![(0.1, 0.2, 2), (0.8, 0.9, 3), (0.5, 0.5, 1), (0.2, 0.3, 0)]);
+        assert_eq!(prompt_points(&clicks, None).len(), 2);
+        assert_eq!(prompt_points(&[], Some([0.1, 0.1, 0.2, 0.2])).len(), 2);
+    }
+}
+
 /// A predicted mask: 288 × 288 logits over the (squared) model input, and its quality.
 pub struct Prediction {
     pub logits: Vec<f32>,
@@ -203,27 +229,28 @@ impl Tracker {
         Ok(Features { image: l2.clone(), s0: self.conv_s0.forward(l0)?, s1: self.conv_s1.forward(l1)? })
     }
 
-    /// Sparse prompt embeddings `[1, n + 1, 256]` (a padding point closes the list).
-    fn embed_clicks(&self, clicks: &[Click]) -> Result<Tensor> {
+    /// Sparse prompt embeddings `[1, n + 1, 256]` for [`prompt_points`] (a padding point closes the list).
+    fn embed_clicks(&self, clicks: &[Click], rect: Option<[f32; 4]>) -> Result<Tensor> {
         let point_embed = to_vec(&self.point_embed)?;
         let not_a_point = to_vec(&self.not_a_point)?;
-        let mut rows = Vec::with_capacity((clicks.len() + 1) * HIDDEN);
-        for c in clicks {
+        let points = prompt_points(clicks, rect);
+        let mut rows = Vec::with_capacity((points.len() + 1) * HIDDEN);
+        for (px, py, label) in &points {
             // the reference shifts pixel coordinates (in the 1008² input) by half a pixel
             let side = self.image as f32;
-            let (x, y) = ((c.x * side + 0.5) / side, (c.y * side + 0.5) / side);
+            let (x, y) = ((px * side + 0.5) / side, (py * side + 0.5) / side);
             let e = self.point_pe.encode(x, y);
-            let label = usize::from(c.positive);
             rows.extend(e.iter().enumerate().map(|(i, v)| v + point_embed.get(label * HIDDEN + i).copied().unwrap_or(0.0)));
         }
         rows.extend_from_slice(&not_a_point);
-        Ok(Tensor::from_vec(rows, (1, clicks.len() + 1, HIDDEN), &self.device)?)
+        Ok(Tensor::from_vec(rows, (1, points.len() + 1, HIDDEN), &self.device)?)
     }
 
     /// Predict masks for `clicks`. `multimask`: the three alternatives (best by predicted IoU is
     /// returned), else the single-mask output with SAM 2's stability fallback.
-    pub fn predict(&self, f: &Features, clicks: &[Click], multimask: bool) -> Result<Prediction> {
-        let sparse = self.embed_clicks(clicks)?;
+    /// `rect`: a box prompt ([x0, y0, x1, y1], 0..1) besides the clicks.
+    pub fn predict(&self, f: &Features, clicks: &[Click], rect: Option<[f32; 4]>, multimask: bool) -> Result<Prediction> {
+        let sparse = self.embed_clicks(clicks, rect)?;
         let tokens = Tensor::cat(&[self.output_tokens.unsqueeze(0)?, sparse], 1)?; // [1, T, 256]
         let image = f.image.broadcast_add(&self.no_mask)?; // dense prompt: "no mask"
         let (b, c, h, w) = image.dims4()?;

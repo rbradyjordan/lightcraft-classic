@@ -126,6 +126,16 @@ impl LightcraftApp {
         // after the poll: a lookup that just finished is cleared, so photos queued meanwhile are looked up now
         crate::lens_db::tick(self);
         updates_ui::tick(self, ctx);
+        // the screen's long edge in pixels: what LightCraft Classic's Auto preview size follows
+        if let Some(m) = ctx.input(|i| i.viewport().monitor_size)
+            && m.x.is_finite()
+            && m.y.is_finite()
+        {
+            let edge = (m.x.max(m.y) * ctx.pixels_per_point()).round() as usize;
+            if edge > 0 {
+                self.session.screen_edge = edge;
+            }
+        }
         self.tick_preview_builds(ctx);
         self.save_status(ctx);
         self.ai_mask_detail(ctx, now);

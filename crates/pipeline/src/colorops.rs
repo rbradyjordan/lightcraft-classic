@@ -6,7 +6,7 @@ use lightcraft_color::Mat3;
 use lightcraft_develop::{Calibration, ChannelMixer, DevelopSettings, MixRow, Process};
 
 pub use craft_develop::colorops::{
-    CALIB_D, MIX_CENTRES, MIX_CURVE, MIX_HUE, MIX_LUM, MIX_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
+    CALIB_COL, MIX_CENTRES, MIX_CURVE, MIX_HUE, MIX_LUM, MIX_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
 };
 
 /// The colour tools' parameters, resolved once per render (fields are read by the GPU kernel).
@@ -56,6 +56,12 @@ pub fn calibration_matrix(c: &Calibration) -> Option<[[f32; 3]; 3]> {
     craft_develop::colorops::calibration_matrix(&crate::bridge::to_craft_calibration(c))
 }
 
+/// The calibration panel's primaries as Camera Raw applies them, ahead of the profile's tables: a white-preserving
+/// 3×3 matrix on linear ProPhoto RGB ([`crate::calib_pre`]).
+pub fn calibration_prophoto(c: &Calibration) -> Option<[[f32; 3]; 3]> {
+    craft_develop::colorops::calibration_prophoto(&crate::bridge::to_craft_calibration(c))
+}
+
 /// The channel mixer as a 3×3 matrix on linear Rec.2020 (row-major: output channel × input channel, the percentages
 /// over 100). `None` for the identity, or when a value isn't finite.
 pub fn channel_mixer_matrix(m: &ChannelMixer) -> Option<[[f32; 3]; 3]> {
@@ -75,6 +81,12 @@ pub fn scene_colour_matrix(s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
         (Some(c), Some(m)) => Some(std::array::from_fn(|r| std::array::from_fn(|col| (0..3).map(|k| c[r][k] * m[k][col]).sum()))),
         (c, m) => c.or(m),
     }
+}
+
+/// [`scene_colour_matrix`] without the calibration primaries (they go ahead of the decode's tables,
+/// [`crate::calib_pre`]): the channel mixer alone, when its section is on.
+pub fn scene_colour_matrix_without_calibration(s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
+    if s.section_enabled("channelMixer") { channel_mixer_matrix(&s.channel_mixer) } else { None }
 }
 
 /// What the spot-dependent refusals of [`mixer_neutral`] say: one message the UI can translate and
@@ -368,7 +380,7 @@ mod tests {
     fn mixer_neutral_targets_the_calibrated_luminance() {
         use lightcraft_develop::Calibration;
         let apply = |m: &lightcraft_develop::ChannelMixer, c: [f64; 3]| Mat3(m.rows().map(|r| r.map(|v| v / 100.0))).apply(c);
-        let calib = calibration_matrix(&Calibration { red_hue: 40.0, red_sat: 30.0, ..Default::default() })
+        let calib = calibration_matrix(&Calibration { red_hue: 80.0, red_sat: 100.0, ..Default::default() })
             .map(|m| m.map(|r| r.map(f64::from)))
             .expect("an invertible calibration");
         let spot = [0.4, 0.2, 0.15];
