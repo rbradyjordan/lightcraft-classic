@@ -2,6 +2,8 @@
 // Background, the People parts (face skin, teeth, eyes, lips, eyebrows, hair) and the adaptive presets.
 //
 // usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>
+//        lcc-vision serve   (the same requests one per line on stdin, the models kept loaded: see `serving`; mode
+//                            `warm` loads Vision's models on a small picture and answers 2)
 //   mode: subject | people | persons | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | body | depth
 // body: four planes of side*side bytes one after the other, for Body Skin and Clothes (worked out by the engine,
 // crates/engine/src/classic_body.rs): the face skin, the face outlines (eyes, brows, mouth and teeth inside them), the
@@ -18,18 +20,30 @@ import CoreImage
 import CoreGraphics
 import CoreML
 
-func fail(_ s: String, _ code: Int32) -> Never { FileHandle.standardError.write((s + "\n").data(using: .utf8)!); exit(code) }
-let a = CommandLine.arguments
-let w = a.count == 7 ? (Int(a[3]) ?? 0) : 0
-let h = a.count == 7 ? (Int(a[4]) ?? 0) : 0
-let side = a.count == 7 ? (Int(a[6]) ?? 0) : 0
-guard a.count == 7, w > 0, h > 0, side > 0, side <= 2048 else {
-    fail("usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>", 64)
+/// `lcc-vision serve`: requests one per line on stdin, each the six arguments above (and the depth model's path, or
+/// nothing) separated by tabs, each answered with a line on stdout: 0 (written) or 2 (nothing found). Vision's models
+/// stay loaded from one request to the next. A failure answers its code and message (`70\tmessage`) and ends the helper.
+let serving = CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "serve"
+
+func fail(_ s: String, _ code: Int32) -> Never {
+    if serving {
+        print("\(code)\t\(s.replacingOccurrences(of: "\n", with: " "))")
+        fflush(stdout)
+    } else {
+        FileHandle.standardError.write((s + "\n").data(using: .utf8)!)
+    }
+    exit(code)
 }
-let mode = a[1]
-guard let rgbData = FileManager.default.contents(atPath: a[2]), rgbData.count == w * h * 3 else { fail("lcc-vision: bad input", 66) }
+/// The request's arguments (`begin`).
+var a = CommandLine.arguments
+var w = 0
+var h = 0
+var side = 0
+var mode = ""
+/// The depth model's `.mlpackage` (`$LCC_DEPTH_MODEL`, or the request's).
+var depthModelPath = ProcessInfo.processInfo.environment["LCC_DEPTH_MODEL"]
 /// The picture the face parts are worked out on: the one given, or its lifted copy (`liftForFaces`).
-var rgb = [UInt8](rgbData)
+var rgb: [UInt8] = []
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 func image(_ px: [UInt8]) -> CGImage? {
     var rgba = [UInt8](repeating: 255, count: w * h * 4)
@@ -39,9 +53,8 @@ func image(_ px: [UInt8]) -> CGImage? {
                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
                    shouldInterpolate: false, intent: .defaultIntent)
 }
-guard let given = image(rgb) else { fail("lcc-vision: bad image", 66) }
-var cg = given
-var handler = VNImageRequestHandler(cgImage: cg, options: [:])
+var cg: CGImage!
+var handler: VNImageRequestHandler!
 let ctx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
 
 /// A dark picture with its tones spread out, for Vision's face finder, which misses faces in a low-key frame: the 1st
@@ -184,7 +197,7 @@ func peopleReport() throws -> [UInt8]? {
     var faces = rects.results ?? []
     // (no face in a dark frame: the faces, their landmarks and their crops from its lifted copy; the whole frame's
     // instances, segmentation and poses still from the picture as it is)
-    var (faceHandler, faceCG) = (handler, cg)
+    var (faceHandler, faceCG): (VNImageRequestHandler, CGImage) = (handler, cg)
     if faces.isEmpty, let up = lifted(rgb), let c = image(up) {
         let hh = VNImageRequestHandler(cgImage: c, options: [:])
         let again = VNDetectFaceRectanglesRequest()
@@ -463,9 +476,9 @@ func textMask() throws -> [UInt8]? {
     return cov.contains(255) ? cov : nil
 }
 
-/// The `body` mode's other planes, filled by `faceFeature` (photo-sized, 255 = in).
-var bodyFace = [UInt8](repeating: 0, count: mode == "body" ? w * h : 0)
-var bodyHair = [UInt8](repeating: 0, count: mode == "body" ? w * h : 0)
+/// The `body` mode's other planes, filled by `faceFeature` (photo-sized, 255 = in; set for each request by `begin`).
+var bodyFace: [UInt8] = []
+var bodyHair: [UInt8] = []
 
 /// A photo-sized plane with a pixel of feather, stretched to `side` x `side` (the small parts keep smooth edges).
 func feathered(_ cov: [UInt8]) -> [UInt8]? {
@@ -681,7 +694,7 @@ func faceFeature() throws -> [UInt8]? {
 
 /// The depth map of the photo, nearest = 255, from the Core ML model the environment names.
 func depthMap() throws -> [UInt8] {
-    guard let path = ProcessInfo.processInfo.environment["LCC_DEPTH_MODEL"], FileManager.default.fileExists(atPath: path) else {
+    guard let path = depthModelPath, FileManager.default.fileExists(atPath: path) else {
         fail("lcc-vision: the depth model isn't installed", 69)
     }
     let pack = URL(fileURLWithPath: path)
@@ -723,69 +736,123 @@ func depthMap() throws -> [UInt8] {
     return d
 }
 
-var out: [UInt8]
-do {
-    switch mode {
-    case "depth":
-        out = try depthMap()
-    case "people":
-        // the `people` report (a binary layout of its own, not a coverage grid)
-        guard let report = try peopleReport() else { exit(2) }
-        do { try Data(report).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
-        exit(0)
-    case "persons":
-        // every person, one after the other: `side` x `side` bytes each, then four bytes each for their face
-        let people = try personInstances()
-        guard !people.isEmpty else { exit(2) }
-        out = []
-        for m in people { out += bytes(m, side, side) }
-        for b in try faceBoxes(people) { out += b }
-    case "person":
-        guard let m = try personMask() else { exit(2) }
-        out = bytes(m, side, side)
-    case "subject":
-        // the foreground of the photo; where Vision sees no foreground (or fails on this photo), the people in it
-        let r = VNGenerateForegroundInstanceMaskRequest()
-        var subject: CIImage? = nil
-        do {
-            try handler.perform([r])
-            if let o = r.results?.first, !o.allInstances.isEmpty {
-                subject = CIImage(cvPixelBuffer: try o.generateScaledMaskForImage(forInstances: o.allInstances, from: handler))
+/// Takes the request `args` (the command line's: `lcc-vision mode in.rgb width height out.gray side`) and reads its
+/// picture; fails on a bad one.
+func begin(_ args: [String]) {
+    a = args
+    w = a.count == 7 ? (Int(a[3]) ?? 0) : 0
+    h = a.count == 7 ? (Int(a[4]) ?? 0) : 0
+    side = a.count == 7 ? (Int(a[6]) ?? 0) : 0
+    guard a.count == 7, w > 0, h > 0, side > 0, side <= 2048 else {
+        fail("usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>", 64)
+    }
+    mode = a[1]
+    guard let rgbData = FileManager.default.contents(atPath: a[2]), rgbData.count == w * h * 3 else { fail("lcc-vision: bad input", 66) }
+    rgb = [UInt8](rgbData)
+    guard let given = image(rgb) else { fail("lcc-vision: bad image", 66) }
+    cg = given
+    handler = VNImageRequestHandler(cgImage: cg, options: [:])
+    personMade = nil
+    bodyFace = [UInt8](repeating: 0, count: mode == "body" ? w * h : 0)
+    bodyHair = [UInt8](repeating: 0, count: mode == "body" ? w * h : 0)
+}
+
+/// The answer to the request `begin` took: 0 when the selection is written, 2 when there is nothing to select (fails on
+/// an error).
+func answer() -> Int32 {
+    var out: [UInt8]
+    do {
+        switch mode {
+        case "warm":
+            // (serve: Vision's models loaded ahead of the first selection, on any small picture; nothing is written)
+            let seg = VNGeneratePersonSegmentationRequest()
+            seg.qualityLevel = .accurate
+            seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            for r in [VNGenerateForegroundInstanceMaskRequest(), seg, VNGeneratePersonInstanceMaskRequest(), VNDetectFaceRectanglesRequest(),
+                      VNDetectFaceLandmarksRequest(), VNDetectHumanBodyPoseRequest()] as [VNRequest] {
+                _ = try? handler.perform([r])
             }
-        } catch { subject = nil }
-        if let subject {
-            out = bytes(subject, side, side)
-            if !out.contains(where: { $0 >= 128 }), let m = try personMask() { out = bytes(m, side, side) }
-        } else {
-            guard let m = try personMask() else { exit(2) }
+            return 2
+        case "depth":
+            out = try depthMap()
+        case "people":
+            // the `people` report (a binary layout of its own, not a coverage grid)
+            guard let report = try peopleReport() else { return 2 }
+            do { try Data(report).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
+            return 0
+        case "persons":
+            // every person, one after the other: `side` x `side` bytes each, then four bytes each for their face
+            let people = try personInstances()
+            guard !people.isEmpty else { return 2 }
+            out = []
+            for m in people { out += bytes(m, side, side) }
+            for b in try faceBoxes(people) { out += b }
+        case "person":
+            guard let m = try personMask() else { return 2 }
             out = bytes(m, side, side)
+        case "subject":
+            // the foreground of the photo; where Vision sees no foreground (or fails on this photo), the people in it
+            let r = VNGenerateForegroundInstanceMaskRequest()
+            var subject: CIImage? = nil
+            do {
+                try handler.perform([r])
+                if let o = r.results?.first, !o.allInstances.isEmpty {
+                    subject = CIImage(cvPixelBuffer: try o.generateScaledMaskForImage(forInstances: o.allInstances, from: handler))
+                }
+            } catch { subject = nil }
+            if let subject {
+                out = bytes(subject, side, side)
+                if !out.contains(where: { $0 >= 128 }), let m = try personMask() { out = bytes(m, side, side) }
+            } else {
+                guard let m = try personMask() else { return 2 }
+                out = bytes(m, side, side)
+            }
+        case "body":
+            // the face parts (none when Vision finds no face: Body Skin and Clothes still have the person), then the person
+            let skin = try faceFeature() ?? [UInt8](repeating: 0, count: w * h)
+            let person = try personMask().map { bytes($0, side, side) } ?? [UInt8](repeating: 0, count: side * side)
+            guard skin.contains(where: { $0 >= 64 }) || person.contains(where: { $0 >= 64 }) else { return 2 }
+            guard let s = feathered(skin), let f = feathered(bodyFace), let hr = feathered(bodyHair) else { return 2 }
+            do { try Data(s + f + hr + person).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
+            return 0
+        default:
+            guard let cov = try (mode == "text" ? textMask() : faceFeature()) else { return 2 }
+            // a pixel of feather, so small parts keep smooth edges on the stored grid
+            guard let soft = feathered(cov) else { return 2 }
+            out = soft
         }
-    case "body":
-        // the face parts (none when Vision finds no face: Body Skin and Clothes still have the person), then the person
-        let skin = try faceFeature() ?? [UInt8](repeating: 0, count: w * h)
-        let person = try personMask().map { bytes($0, side, side) } ?? [UInt8](repeating: 0, count: side * side)
-        guard skin.contains(where: { $0 >= 64 }) || person.contains(where: { $0 >= 64 }) else { exit(2) }
-        guard let s = feathered(skin), let f = feathered(bodyFace), let hr = feathered(bodyHair) else { exit(2) }
-        do { try Data(s + f + hr + person).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
-        exit(0)
-    default:
-        guard let cov = try (mode == "text" ? textMask() : faceFeature()) else { exit(2) }
-        // a pixel of feather, so small parts keep smooth edges on the stored grid
-        guard let soft = feathered(cov) else { exit(2) }
-        out = soft
-    }
-    // LCC_PERSON=n: only person n of the photo (1 = the leftmost): themselves, or that part of them
-    if let n = ProcessInfo.processInfo.environment["LCC_PERSON"].flatMap({ Int($0) }), mode != "persons", mode != "people", mode != "depth", mode != "subject", mode != "text" {
-        let people = try personInstances()
-        guard n >= 1, n <= people.count else { exit(2) }
-        let own = bytes(people[n - 1], side, side)
-        if mode == "person" {
-            out = own
-        } else {
-            for i in 0..<out.count { out[i] = UInt8(Int(out[i]) * min(255, Int(own[i]) * 2) / 255) }
+        // LCC_PERSON=n: only person n of the photo (1 = the leftmost): themselves, or that part of them
+        if let n = ProcessInfo.processInfo.environment["LCC_PERSON"].flatMap({ Int($0) }), mode != "persons", mode != "people", mode != "depth", mode != "subject", mode != "text" {
+            let people = try personInstances()
+            guard n >= 1, n <= people.count else { return 2 }
+            let own = bytes(people[n - 1], side, side)
+            if mode == "person" {
+                out = own
+            } else {
+                for i in 0..<out.count { out[i] = UInt8(Int(out[i]) * min(255, Int(own[i]) * 2) / 255) }
+            }
         }
+    } catch { fail("lcc-vision: \(error.localizedDescription)", 70) }
+    // (a weak selection, a face deep in shadow, is still one: the engine keeps anything at a quarter and up)
+    guard out.contains(where: { $0 >= 64 }) else { return 2 }
+    do { try Data(out).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
+    return 0
+}
+
+if serving {
+    print("lcc-vision serve 1")
+    fflush(stdout)
+    while let line = readLine() {
+        let f = line.components(separatedBy: "\t")
+        depthModelPath = f.count > 6 && !f[6].isEmpty ? f[6] : nil
+        let code: Int32 = autoreleasepool {
+            begin(["lcc-vision"] + Array(f.prefix(6)))
+            return answer()
+        }
+        print(code)
+        fflush(stdout)
     }
-} catch { fail("lcc-vision: \(error.localizedDescription)", 70) }
-// (a weak selection, a face deep in shadow, is still one: the engine keeps anything at a quarter and up)
-guard out.contains(where: { $0 >= 64 }) else { exit(2) }
-do { try Data(out).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
+    exit(0)
+}
+begin(CommandLine.arguments)
+exit(answer())

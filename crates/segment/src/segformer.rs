@@ -273,60 +273,126 @@ impl Scene {
 }
 
 /// The mean of `v` (`w × h`) over a (2r+1)-sided box around each cell (edges: the cells there are).
+///
+/// From a summed-area table in `f64`, built and read on every core with the very additions, in the very order, of the
+/// one-thread table (`box_mean_one_thread` in the tests): each row's running sum from its first cell, each column's
+/// running sum of those from the top. The table is kept in column stripes ([`Stripes`]) so the stripes are summed down
+/// side by side; a stripe starts its rows from their running sum at its first column, found first.
 fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let mut sum = vec![0f64; (w + 1) * (h + 1)];
-    for y in 0..h {
+    use rayon::prelude::*;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let t = Stripes::new(w, h);
+    // each row's running sum where each stripe starts
+    let mut starts = vec![0f64; h * t.count];
+    starts.par_chunks_mut(t.count).enumerate().for_each(|(y, s)| {
         let mut row = 0f64;
-        for x in 0..w {
-            row += f64::from(v[y * w + x]);
-            sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+        for (k, x) in v[y * w..(y + 1) * w].iter().enumerate() {
+            if k % STRIPE == 0 {
+                s[k / STRIPE] = row;
+            }
+            row += f64::from(*x);
         }
-    }
+    });
+    // the table, stripe by stripe: (h + 1) rows of the stripe's columns, the first row 0
+    let mut table = vec![0f64; (h + 1) * w];
+    table.par_chunks_mut((h + 1) * STRIPE).enumerate().for_each(|(k, block)| {
+        let (x0, sw) = (k * STRIPE, t.width(k));
+        for y in 0..h {
+            let mut row = starts[y * t.count + k];
+            let (above, here) = block[y * sw..(y + 2) * sw].split_at_mut(sw);
+            for (j, x) in v[y * w + x0..y * w + x0 + sw].iter().enumerate() {
+                row += f64::from(*x);
+                here[j] = above[j] + row;
+            }
+        }
+    });
+    let sum = |y: usize, x: usize| t.at(&table, y, x);
     let mut out = vec![0f32; w * h];
-    for y in 0..h {
+    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
         let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
-        for x in 0..w {
+        for (x, o) in o.iter_mut().enumerate() {
             let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
-            let s = sum[y1 * (w + 1) + x1] - sum[y0 * (w + 1) + x1] - sum[y1 * (w + 1) + x0] + sum[y0 * (w + 1) + x0];
-            out[y * w + x] = (s / ((y1 - y0) * (x1 - x0)) as f64) as f32;
+            let s = sum(y1, x1) - sum(y0, x1) - sum(y1, x0) + sum(y0, x0);
+            *o = (s / ((y1 - y0) * (x1 - x0)) as f64) as f32;
         }
-    }
+    });
     out
 }
 
+/// Columns per stripe of [`box_mean`]'s table.
+const STRIPE: usize = 64;
+
+/// Where [`box_mean`]'s summed-area table keeps each value: the `w` columns in stripes of [`STRIPE`] (the last one
+/// narrower), each stripe's `h + 1` rows one after the other. Column 0 of the table (nothing summed yet) is not kept.
+struct Stripes {
+    w: usize,
+    h: usize,
+    count: usize,
+}
+
+impl Stripes {
+    fn new(w: usize, h: usize) -> Stripes {
+        Stripes { w, h, count: w.div_ceil(STRIPE) }
+    }
+
+    /// Columns of stripe `k`.
+    fn width(&self, k: usize) -> usize {
+        STRIPE.min(self.w - k * STRIPE)
+    }
+
+    /// The table's value at row `y` (0..=h) and column `x` (0..=w): the sum of the cells above and left of it.
+    fn at(&self, table: &[f64], y: usize, x: usize) -> f64 {
+        if x == 0 {
+            return 0.0;
+        }
+        let (k, j) = ((x - 1) / STRIPE, (x - 1) % STRIPE);
+        table[k * STRIPE * (self.h + 1) + y * self.width(k) + j]
+    }
+}
+
 /// A guided filter with a colour guide: `p` smoothed so its edges fall where the picture's do (He, Sun and Tang
-/// 2010). `guide`: three `w × h` planes (0..1).
+/// 2010). `guide`: three `w × h` planes (0..1). Every cell on every core, each worked out as the one-thread filter
+/// does (`guided_one_thread` in the tests), so the result is the same to the bit.
 fn guided(guide: &[Vec<f32>; 3], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
+    use rayon::prelude::*;
     let n = w * h;
+    // (rows of cells per task in the per-cell passes)
+    let chunk = w.max(1) * 16;
     let bm = |v: &[f32]| box_mean(v, w, h, r);
     let mean: Vec<Vec<f32>> = guide.iter().map(|g| bm(g)).collect();
     let mean_p = bm(p);
-    let prod = |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(x, y)| x * y).collect() };
+    let prod = |a: &[f32], b: &[f32]| -> Vec<f32> { a.par_iter().zip(b).map(|(x, y)| x * y).collect() };
     let cov_p: Vec<Vec<f32>> = (0..3).map(|c| bm(&prod(&guide[c], p))).collect();
     // the guide's covariance in each window: rr rg rb gg gb bb
     let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
     let var: Vec<Vec<f32>> = pairs.iter().map(|(a, b)| bm(&prod(&guide[*a], &guide[*b]))).collect();
-    let mut a = [vec![0f32; n], vec![0f32; n], vec![0f32; n]];
+    let [mut a0, mut a1, mut a2] = [vec![0f32; n], vec![0f32; n], vec![0f32; n]];
     let mut b = vec![0f32; n];
-    for i in 0..n {
-        let m = [mean[0][i], mean[1][i], mean[2][i]];
-        let s = |k: usize| var[k][i] - m[pairs[k].0] * m[pairs[k].1];
-        let (rr, rg, rb, gg, gb, bb) = (s(0) + eps, s(1), s(2), s(3) + eps, s(4), s(5) + eps);
-        let c = [cov_p[0][i] - m[0] * mean_p[i], cov_p[1][i] - m[1] * mean_p[i], cov_p[2][i] - m[2] * mean_p[i]];
-        // the inverse of the symmetric 3 × 3
-        let (i00, i01, i02) = (gg * bb - gb * gb, rb * gb - rg * bb, rg * gb - rb * gg);
-        let (i11, i12, i22) = (rr * bb - rb * rb, rb * rg - rr * gb, rr * gg - rg * rg);
-        let det = rr * i00 + rg * i01 + rb * i02;
-        let d = if det.abs() > 1e-20 { 1.0 / det } else { 0.0 };
-        let v = [(i00 * c[0] + i01 * c[1] + i02 * c[2]) * d, (i01 * c[0] + i11 * c[1] + i12 * c[2]) * d, (i02 * c[0] + i12 * c[1] + i22 * c[2]) * d];
-        b[i] = mean_p[i] - v[0] * m[0] - v[1] * m[1] - v[2] * m[2];
-        for k in 0..3 {
-            a[k][i] = v[k];
-        }
-    }
-    let ma: Vec<Vec<f32>> = a.iter().map(|v| bm(v)).collect();
+    a0.par_chunks_mut(chunk).zip(a1.par_chunks_mut(chunk)).zip(a2.par_chunks_mut(chunk)).zip(b.par_chunks_mut(chunk)).enumerate().for_each(
+        |(ci, (((a0, a1), a2), b))| {
+            for j in 0..b.len() {
+                let i = ci * chunk + j;
+                let m = [mean[0][i], mean[1][i], mean[2][i]];
+                let s = |k: usize| var[k][i] - m[pairs[k].0] * m[pairs[k].1];
+                let (rr, rg, rb, gg, gb, bb) = (s(0) + eps, s(1), s(2), s(3) + eps, s(4), s(5) + eps);
+                let c = [cov_p[0][i] - m[0] * mean_p[i], cov_p[1][i] - m[1] * mean_p[i], cov_p[2][i] - m[2] * mean_p[i]];
+                // the inverse of the symmetric 3 × 3
+                let (i00, i01, i02) = (gg * bb - gb * gb, rb * gb - rg * bb, rg * gb - rb * gg);
+                let (i11, i12, i22) = (rr * bb - rb * rb, rb * rg - rr * gb, rr * gg - rg * rg);
+                let det = rr * i00 + rg * i01 + rb * i02;
+                let d = if det.abs() > 1e-20 { 1.0 / det } else { 0.0 };
+                let v = [(i00 * c[0] + i01 * c[1] + i02 * c[2]) * d, (i01 * c[0] + i11 * c[1] + i12 * c[2]) * d, (i02 * c[0] + i12 * c[1] + i22 * c[2]) * d];
+                b[j] = mean_p[i] - v[0] * m[0] - v[1] * m[1] - v[2] * m[2];
+                (a0[j], a1[j], a2[j]) = (v[0], v[1], v[2]);
+            }
+        },
+    );
+    drop((mean_p, cov_p, var));
+    let ma: Vec<Vec<f32>> = [a0, a1, a2].iter().map(|v| bm(v)).collect();
     let mb = bm(&b);
-    (0..n).map(|i| (ma[0][i] * guide[0][i] + ma[1][i] * guide[1][i] + ma[2][i] * guide[2][i] + mb[i]).clamp(0.0, 1.0)).collect()
+    (0..n).into_par_iter().map(|i| (ma[0][i] * guide[0][i] + ma[1][i] * guide[1][i] + ma[2][i] * guide[2][i] + mb[i]).clamp(0.0, 1.0)).collect()
 }
 
 /// A model's soft coverage (`side × side`, 0..1, over the picture stretched to a square) with its edge fitted to the
@@ -339,7 +405,8 @@ pub fn fit_edges(rgb: &[u8], w: usize, h: usize, cov: &[f32], side: usize, steep
     }
     let guide = guide_of(rgb, w, h, side);
     let fitted = guided(&guide, cov, side, side, (side / 170).max(2), 1e-4);
-    fitted.iter().map(|v| ((v - 0.5) * steep + 0.5).clamp(0.0, 1.0)).collect()
+    use rayon::prelude::*;
+    fitted.par_iter().map(|v| ((v - 0.5) * steep + 0.5).clamp(0.0, 1.0)).collect()
 }
 
 /// [`fit_edges`] for a person's matte, which is weak where they are in shadow: give it a gentle `steep` (1.25) and a
@@ -351,8 +418,9 @@ pub fn fit_person_edges(rgb: &[u8], w: usize, h: usize, cov: &[f32], side: usize
     }
     let guide = guide_of(rgb, w, h, side);
     let fitted = guided(&guide, cov, side, side, (side / 170).max(2), 1e-4);
+    use rayon::prelude::*;
     fitted
-        .iter()
+        .par_iter()
         .zip(cov)
         .map(|(v, c)| {
             let v = ((v - 0.5) * steep + 0.5).clamp(0.0, 1.0);
@@ -363,18 +431,19 @@ pub fn fit_person_edges(rgb: &[u8], w: usize, h: usize, cov: &[f32], side: usize
 
 /// The picture's colours on a `side × side` grid: what edges are fitted to.
 fn guide_of(rgb: &[u8], w: usize, h: usize, side: usize) -> [Vec<f32>; 3] {
-    let mut guide = [vec![0f32; side * side], vec![0f32; side * side], vec![0f32; side * side]];
-    for y in 0..side {
-        let sy = ((y as f32 + 0.5) * h as f32 / side as f32) as usize;
-        for x in 0..side {
-            let sx = ((x as f32 + 0.5) * w as f32 / side as f32) as usize;
-            let i = (sy.min(h - 1) * w + sx.min(w - 1)) * 3;
-            for c in 0..3 {
-                guide[c][y * side + x] = f32::from(rgb[i + c]) / 255.0;
+    use rayon::prelude::*;
+    let plane = |c: usize| -> Vec<f32> {
+        let mut out = vec![0f32; side * side];
+        out.par_chunks_mut(side.max(1)).enumerate().for_each(|(y, row)| {
+            let sy = ((y as f32 + 0.5) * h as f32 / side as f32) as usize;
+            for (x, o) in row.iter_mut().enumerate() {
+                let sx = ((x as f32 + 0.5) * w as f32 / side as f32) as usize;
+                *o = f32::from(rgb[(sy.min(h - 1) * w + sx.min(w - 1)) * 3 + c]) / 255.0;
             }
-        }
-    }
-    guide
+        });
+        out
+    };
+    [plane(0), plane(1), plane(2)]
 }
 
 impl SegFormer {
@@ -457,5 +526,144 @@ mod person_edge_tests {
         // the sure middle is never made less sure than the model had it, and outside stays out
         assert!(at(&gentle, 32, 32) >= 0.9, "middle: {}", at(&gentle, 32, 32));
         assert!(at(&gentle, 1, 1) < 0.05, "outside: {}", at(&gentle, 1, 1));
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    /// The summed-area box mean as it was before it ran on every core: the reference the parallel one must equal.
+    fn box_mean_one_thread(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+        let mut sum = vec![0f64; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let mut row = 0f64;
+            for x in 0..w {
+                row += f64::from(v[y * w + x]);
+                sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+            }
+        }
+        let mut out = vec![0f32; w * h];
+        for y in 0..h {
+            let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+            for x in 0..w {
+                let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+                let s = sum[y1 * (w + 1) + x1] - sum[y0 * (w + 1) + x1] - sum[y1 * (w + 1) + x0] + sum[y0 * (w + 1) + x0];
+                out[y * w + x] = (s / ((y1 - y0) * (x1 - x0)) as f64) as f32;
+            }
+        }
+        out
+    }
+
+    /// The guided filter as it was before it ran on every core (on [`box_mean_one_thread`]).
+    fn guided_one_thread(guide: &[Vec<f32>; 3], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
+        let n = w * h;
+        let bm = |v: &[f32]| box_mean_one_thread(v, w, h, r);
+        let mean: Vec<Vec<f32>> = guide.iter().map(|g| bm(g)).collect();
+        let mean_p = bm(p);
+        let prod = |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(x, y)| x * y).collect() };
+        let cov_p: Vec<Vec<f32>> = (0..3).map(|c| bm(&prod(&guide[c], p))).collect();
+        let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
+        let var: Vec<Vec<f32>> = pairs.iter().map(|(a, b)| bm(&prod(&guide[*a], &guide[*b]))).collect();
+        let mut a = [vec![0f32; n], vec![0f32; n], vec![0f32; n]];
+        let mut b = vec![0f32; n];
+        for i in 0..n {
+            let m = [mean[0][i], mean[1][i], mean[2][i]];
+            let s = |k: usize| var[k][i] - m[pairs[k].0] * m[pairs[k].1];
+            let (rr, rg, rb, gg, gb, bb) = (s(0) + eps, s(1), s(2), s(3) + eps, s(4), s(5) + eps);
+            let c = [cov_p[0][i] - m[0] * mean_p[i], cov_p[1][i] - m[1] * mean_p[i], cov_p[2][i] - m[2] * mean_p[i]];
+            let (i00, i01, i02) = (gg * bb - gb * gb, rb * gb - rg * bb, rg * gb - rb * gg);
+            let (i11, i12, i22) = (rr * bb - rb * rb, rb * rg - rr * gb, rr * gg - rg * rg);
+            let det = rr * i00 + rg * i01 + rb * i02;
+            let d = if det.abs() > 1e-20 { 1.0 / det } else { 0.0 };
+            let v = [(i00 * c[0] + i01 * c[1] + i02 * c[2]) * d, (i01 * c[0] + i11 * c[1] + i12 * c[2]) * d, (i02 * c[0] + i12 * c[1] + i22 * c[2]) * d];
+            b[i] = mean_p[i] - v[0] * m[0] - v[1] * m[1] - v[2] * m[2];
+            for k in 0..3 {
+                a[k][i] = v[k];
+            }
+        }
+        let ma: Vec<Vec<f32>> = a.iter().map(|v| bm(v)).collect();
+        let mb = bm(&b);
+        (0..n).map(|i| (ma[0][i] * guide[0][i] + ma[1][i] * guide[1][i] + ma[2][i] * guide[2][i] + mb[i]).clamp(0.0, 1.0)).collect()
+    }
+
+    /// The guide as it was sampled before ([`guide_of`] on one thread).
+    fn guide_of_one_thread(rgb: &[u8], w: usize, h: usize, side: usize) -> [Vec<f32>; 3] {
+        let mut guide = [vec![0f32; side * side], vec![0f32; side * side], vec![0f32; side * side]];
+        for y in 0..side {
+            let sy = ((y as f32 + 0.5) * h as f32 / side as f32) as usize;
+            for x in 0..side {
+                let sx = ((x as f32 + 0.5) * w as f32 / side as f32) as usize;
+                let i = (sy.min(h - 1) * w + sx.min(w - 1)) * 3;
+                for c in 0..3 {
+                    guide[c][y * side + x] = f32::from(rgb[i + c]) / 255.0;
+                }
+            }
+        }
+        guide
+    }
+
+    /// A small deterministic noise source (xorshift).
+    fn noise(seed: u64) -> impl FnMut() -> f32 {
+        let mut s = seed | 1;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn the_box_mean_on_every_core_is_the_one_thread_s_to_the_bit() {
+        // widths on, under and over a stripe's, a stripe and a bit, several stripes and a ragged last one; tall and
+        // flat; boxes wider than the picture; values of both signs, large and tiny (the sums' rounding shows)
+        for (w, h) in [(1, 1), (3, 2), (63, 5), (64, 7), (65, 9), (130, 3), (200, 41), (257, 64), (12, 300)] {
+            for r in [0, 1, 2, 12, 400] {
+                let mut n = noise((w * 1000 + h * 7 + r) as u64);
+                let v: Vec<f32> = (0..w * h).map(|i| (n() - 0.4) * if i % 7 == 0 { 3.0e4 } else { 1.0e-3 }).collect();
+                assert_eq!(bits(&box_mean(&v, w, h, r)), bits(&box_mean_one_thread(&v, w, h, r)), "{w}x{h} r {r}");
+            }
+        }
+        assert!(box_mean(&[], 0, 5, 2).is_empty());
+    }
+
+    #[test]
+    fn the_edge_fit_on_every_core_is_the_one_thread_s_to_the_bit() {
+        // pictures of other sizes than the grid (a portrait and a landscape one) under a soft matte with a hard edge
+        for (w, h, side) in [(90, 135, 150), (211, 140, 130), (64, 64, 64)] {
+            let mut n = noise((w * h + side) as u64);
+            let rgb: Vec<u8> = (0..w * h * 3).map(|i| if (i / 3) % w < w / 2 { (n() * 255.0) as u8 } else { 200 + (n() * 40.0) as u8 }).collect();
+            let cov: Vec<f32> = (0..side * side)
+                .map(|i| {
+                    let (x, y) = (i % side, i / side);
+                    let d = ((x as f32 - side as f32 / 2.0).powi(2) + (y as f32 - side as f32 / 2.0).powi(2)).sqrt() / side as f32;
+                    ((0.35 - d) * 6.0 + 0.5 + (n() - 0.5) * 0.1).clamp(0.0, 1.0)
+                })
+                .collect();
+            let guide = guide_of(&rgb, w, h, side);
+            let one = guide_of_one_thread(&rgb, w, h, side);
+            for c in 0..3 {
+                assert_eq!(bits(&guide[c]), bits(&one[c]), "guide {c} of {w}x{h}");
+            }
+            let r = (side / 170).max(2);
+            let fitted = guided(&guide, &cov, side, side, r, 1e-4);
+            assert_eq!(bits(&fitted), bits(&guided_one_thread(&one, &cov, side, side, r, 1e-4)), "{w}x{h} on {side}");
+            let subject: Vec<f32> = guided_one_thread(&one, &cov, side, side, r, 1e-4).iter().map(|v| ((v - 0.5) * 2.5 + 0.5).clamp(0.0, 1.0)).collect();
+            assert_eq!(bits(&fit_edges(&rgb, w, h, &cov, side, 2.5)), bits(&subject));
+            let person: Vec<f32> = guided_one_thread(&one, &cov, side, side, r, 1e-4)
+                .iter()
+                .zip(&cov)
+                .map(|(v, c)| {
+                    let v = ((v - 0.5) * 1.25 + 0.5).clamp(0.0, 1.0);
+                    if *c >= 0.5 { v.max(*c) } else { v }
+                })
+                .collect();
+            assert_eq!(bits(&fit_person_edges(&rgb, w, h, &cov, side, 1.25)), bits(&person));
+        }
     }
 }

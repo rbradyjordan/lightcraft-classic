@@ -20,6 +20,7 @@ mod fs;
 mod load;
 mod preview;
 mod probe;
+mod shared;
 
 pub use colour::bin_factor;
 pub(crate) use colour::clipped_white;
@@ -70,27 +71,36 @@ impl CameraColourModel<'_> {
     /// White balance, matrix, tables and baseline exposure, in place.
     pub fn apply(&self, img: &mut Rgb32f) {
         let (wb, m, gain) = (self.wb, self.matrix.to_f32(), self.gain);
-        if let (None, Some(hue_sat)) = (self.tables, self.hue_sat) {
-            // a fitted camera look: `pixel`, `LANES` pixels at a time so the table step vectorises (same bits)
-            const LANES: usize = 16;
-            lightcraft_raster::par_rows(&mut img.data, img.width, |_, row| {
-                for chunk in row.chunks_mut(LANES) {
-                    let mut rgb = [[0.0f32; LANES]; 3];
-                    for (l, p) in chunk.iter().enumerate() {
-                        let c = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
-                        for (i, rgb) in rgb.iter_mut().enumerate() {
-                            rgb[l] = (m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2]) * gain;
-                        }
-                    }
-                    let out = hue_sat.apply_lanes(rgb);
-                    for (l, p) in chunk.iter_mut().enumerate() {
-                        *p = finite([out[0][l], out[1][l], out[2][l]]);
-                    }
-                }
-            });
+        if self.tables.is_none() && self.hue_sat.is_none() {
+            // white balance, matrix and gain only: nothing to vectorise past what the compiler already does
+            img.map_in_place(|p| self.pixel(&m, p));
             return;
         }
-        img.map_in_place(|p| self.pixel(&m, p));
+        // a DNG profile's tables and/or a fitted camera look: `pixel`, `LANES` pixels at a time so the table steps
+        // vectorise (same bits; the last chunk of a row is padded with black, which the tables leave alone)
+        const LANES: usize = 16;
+        lightcraft_raster::par_rows(&mut img.data, img.width, |_, row| {
+            for chunk in row.chunks_mut(LANES) {
+                let mut rgb = [[0.0f32; LANES]; 3];
+                for (l, p) in chunk.iter().enumerate() {
+                    let c = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
+                    for (i, rgb) in rgb.iter_mut().enumerate() {
+                        rgb[l] = m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2];
+                    }
+                }
+                let rgb = match self.tables {
+                    Some(tables) => tables.apply_lanes(rgb, gain),
+                    None => rgb.map(|channel| channel.map(|v| v * gain)),
+                };
+                let out = match self.hue_sat {
+                    Some(hue_sat) => hue_sat.apply_lanes(rgb),
+                    None => rgb,
+                };
+                for (l, p) in chunk.iter_mut().enumerate() {
+                    *p = finite([out[0][l], out[1][l], out[2][l]]);
+                }
+            }
+        });
     }
 
     /// [`Self::apply`] to one pixel; `m` is the matrix as `f32`.

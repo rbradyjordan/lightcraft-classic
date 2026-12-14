@@ -469,6 +469,37 @@ impl ProfileTables {
         std::array::from_fn(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2])
     }
 
+    /// [`Self::apply`] to `N` colours at once (`rgb[channel][lane]`), bit for bit: the same matrices and gain lane by
+    /// lane, and each table through [`HsvTableApply::apply_lanes`] (which the compiler vectorises).
+    pub fn apply_lanes<const N: usize>(&self, rgb: [[f32; N]; 3], gain: f32) -> [[f32; N]; 3] {
+        // (the same operations in the same order as `apply_with`'s, so the same bits)
+        let mul = |m: &[[f32; 3]; 3], v: &[[f32; N]; 3]| {
+            let mut out = [[0.0f32; N]; 3];
+            for (row, out) in m.iter().zip(&mut out) {
+                for l in 0..N {
+                    out[l] = row[0] * v[0][l] + row[1] * v[1][l] + row[2] * v[2][l];
+                }
+            }
+            out
+        };
+        let mut p = mul(&self.to_prophoto, &rgb);
+        if let Some(t) = &self.hue_sat {
+            p = t.apply_lanes(p);
+        }
+        for channel in &mut p {
+            for v in channel.iter_mut() {
+                *v *= gain;
+            }
+        }
+        if let Some(t) = &self.look {
+            p = t.apply_lanes(p);
+        }
+        if let Some(t) = &self.extra {
+            p = t.apply_lanes(p);
+        }
+        mul(&self.from_prophoto, &p)
+    }
+
     /// A number that differs between tables that differ (their entries and shapes), for telling sources apart.
     pub fn fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -600,6 +631,58 @@ mod tests {
         for t in [short, huge] {
             assert_lanes_match::<16>(&t, &colours);
         }
+    }
+
+    /// `ProfileTables::apply_lanes` against `apply`, bit for bit, for every combination of a hue/saturation map, a
+    /// look table and an extra look (DNG shapes: 2D and 3D, sRGB-encoded values, entries missing), on rows that aren't
+    /// a whole number of lanes.
+    #[test]
+    fn profile_tables_in_lanes_match_one_by_one_bit_for_bit() {
+        let mut seed = 0xd1b5_4a32_d192_ed03u64;
+        let mut table = |h: usize, s: usize, v: usize, srgb_value: bool| {
+            let data = (0..h * s * v)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let x = |k: u64| ((seed >> k) & 0xffff) as f32 / 65535.0;
+                    [(x(0) * 2.0 - 1.0) * 40.0, 0.5 + x(16), 0.6 + 0.8 * x(32)]
+                })
+                .collect();
+            HsvTable { hue_divisions: h, sat_divisions: s, val_divisions: v, data, srgb_value }
+        };
+        let hue_sat = [None, Some(table(90, 30, 1, false))];
+        let look = [None, Some(table(36, 8, 16, true)), Some(HsvTable { data: vec![[10.0, 1.5, 0.8]; 7], ..identity(4, 3, 2) })];
+        let extra = [None, Some(table(72, 5, 5, true))];
+        let colours = awkward_colours();
+        let mut checked = 0;
+        for hs in &hue_sat {
+            for lk in &look {
+                if hs.is_none() && lk.is_none() {
+                    continue;
+                }
+                let profile = ProfileLook { hue_sat_map: [hs.clone(), None], look_table: lk.clone(), ..Default::default() };
+                let base = ProfileTables::new(&profile, 0.5).expect("tables");
+                for ex in &extra {
+                    let tables = match ex {
+                        Some(t) => base.clone().with_extra_look(t.clone()),
+                        None => base.clone(),
+                    };
+                    for gain in [1.0f32, 1.7] {
+                        for chunk in colours.chunks(16) {
+                            let rgb: [[f32; 16]; 3] = std::array::from_fn(|c| std::array::from_fn(|l| chunk.get(l).map_or(0.0, |p| p[c])));
+                            let out = tables.apply_lanes(rgb, gain);
+                            for (l, p) in chunk.iter().enumerate() {
+                                let (got, want) = ([out[0][l], out[1][l], out[2][l]], tables.apply(*p, gain));
+                                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{p:?}: {got:?} vs {want:?}");
+                            }
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 5 * 2 * 2);
     }
 
     fn close(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {

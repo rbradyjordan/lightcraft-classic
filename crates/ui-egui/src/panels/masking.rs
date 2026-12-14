@@ -96,7 +96,20 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
     (2, room(2).max(24.0), 9.5)
 }
 
+/// LightCraft Classic: as the panel opens, or its photo changes while it is open, Vision's models are loaded in the
+/// background (`classic_vision::warm`), so the first Select Subject or Select People doesn't wait for them.
+fn warm_vision(ctx: &egui::Context, id: PhotoId) {
+    let key = egui::Id::unique("masking-vision-warm");
+    let pass = ctx.cumulative_pass_nr();
+    let last = ctx.data(|d| d.get_temp::<(PhotoId, u64)>(key));
+    ctx.data_mut(|d| d.insert_temp(key, (id, pass)));
+    if last.is_none_or(|(photo, at)| photo != id || at + 1 < pass) {
+        lightcraft_engine::classic_vision::warm();
+    }
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    warm_vision(ui.ctx(), id);
     let t = Tokens::get(ui.ctx());
     let d = app.session.develop_of(id).unwrap_or_default();
     // LightCraft Classic: Lightroom Classic's Masks panel

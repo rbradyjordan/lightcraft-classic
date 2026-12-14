@@ -84,6 +84,10 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
     }
 }
 
+/// A decoded picture: the plain one, the denoised twin (when asked for and readable), the source facts, and whether it
+/// was developed from a smaller copy of the raw image the file keeps.
+pub(super) type Loaded = (Rgb32f, Option<Rgb32f>, SourceInfo, bool);
+
 fn load_bytes_now(
     bytes: std::borrow::Cow<'_, [u8]>,
     max_edge: usize,
@@ -91,12 +95,71 @@ fn load_bytes_now(
     allow_reduced: bool,
     with: RawDecode<'_>,
     forced_exposure: Option<f64>,
-) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo, bool), String> {
+) -> Result<Loaded, String> {
+    // (a denoised photo's twin needs the full mosaic)
+    match prepare(bytes, max_edge, allow_reduced && denoise.is_none(), with, forced_exposure)? {
+        Prepared::Done(loaded) => Ok(*loaded),
+        Prepared::Raw(raw) => develop_prepared(Arc::new(*raw), max_edge, denoise),
+    }
+}
+
+/// What a raw decode learns before it develops pixels at any size: the decoded mosaic (outlier photosites replaced, the
+/// lens opcodes the pipeline applies taken out, an imported or Camera Raw profile's colour tags on it) and the colour
+/// facts fitted to it. It is the same whatever size the file is then developed at ([`develop_prepared`]), so one
+/// serves every size of the photo ([`super::shared`]); none of it changes while it is developed.
+pub(super) struct PreparedRaw {
+    raw: lightcraft_raw::RawImage,
+    adobe: Option<CameraRawBase>,
+    /// An imported camera profile, or Camera Raw's, develops the file.
+    has_dcp: bool,
+    lens: Option<lightcraft_develop::EmbeddedLens>,
+    kept_tone: Option<lightcraft_pipeline::tone::CameraTone>,
+    scale: WbScaleOf,
+    xy: lightcraft_color::Xy,
+    t: lightcraft_raw::color::CameraTransform,
+    camera_look: Option<crate::camera_preview::CameraLook>,
+    mattes: Option<Arc<lightcraft_pipeline::masks::Mattes>>,
+    /// Decoded from a smaller copy of the raw image that the file keeps ([`crate::media::ReducedLoader`]).
+    pub(super) reduced: bool,
+}
+
+impl PreparedRaw {
+    /// Bytes its mosaic holds.
+    pub(super) fn bytes(&self) -> usize {
+        match &self.raw.data {
+            lightcraft_raw::RawData::U16(v) => v.len().saturating_mul(2),
+            lightcraft_raw::RawData::F32(v) => v.len().saturating_mul(4),
+        }
+    }
+
+    /// The file is a DNG, which may keep smaller copies of its raw image (a thumbnail would develop one of those).
+    pub(super) fn is_dng(&self) -> bool {
+        self.raw.format == lightcraft_raw::RawFormat::Dng
+    }
+}
+
+/// [`prepare`]'s answer: a raw ready to develop at any size, or a picture already made (a rendered file, or the embedded
+/// preview of a raw variant that can't be decoded yet).
+pub(super) enum Prepared {
+    Raw(Box<PreparedRaw>),
+    Done(Box<Loaded>),
+}
+
+/// The first half of [`load_bytes_now`]: everything before pixels are developed at `max_edge`. `max_edge` only
+/// matters for a file that is not a raw (its picture is made here, fitted to it) and for `allow_reduced` (a
+/// thumbnail of a DNG that keeps smaller copies of its raw image).
+pub(super) fn prepare(
+    bytes: std::borrow::Cow<'_, [u8]>,
+    max_edge: usize,
+    allow_reduced: bool,
+    with: RawDecode<'_>,
+    forced_exposure: Option<f64>,
+) -> Result<Prepared, String> {
     let dcp = with.dcp;
     if lightcraft_raw::probe(&bytes).is_some() {
         // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
-        // (Lightroom's merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic
-        let reduced = (allow_reduced && denoise.is_none() && max_edge < usize::MAX)
+        // (Lightroom's merges) develops the smallest that covers it
+        let reduced = (allow_reduced && max_edge < usize::MAX)
             .then(|| lightcraft_raw::decode_reduced(&bytes, max_edge).ok().flatten())
             .flatten();
         let used_reduced = reduced.is_some();
@@ -109,7 +172,7 @@ fn load_bytes_now(
             Err(Ok(why)) => {
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
                 return load_embedded_preview(&bytes, max_edge)
-                    .map(|(img, info)| (img, None, info, false))
+                    .map(|(img, info)| Prepared::Done(Box::new((img, None, info, false))))
                     .ok_or(format!("unsupported raw ({why}) without an embedded preview"));
             }
             Err(Err(e)) => return Err(e),
@@ -190,36 +253,72 @@ fn load_bytes_now(
             },
             || dng_mattes(&bytes, &info),
         );
-        drop(bytes);
-        // Previews and thumbnails bin the mosaic straight to (about) the size they need; only
-        // larger levels (exports, 1:1) demosaic the whole sensor.
-        let t0 = web_time::Instant::now();
-        let bin = bin_factor(&raw, max_edge);
-        // (binned: block means, and which colours had a clipped sample in each block)
-        let binned = match bin {
-            Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
-            None => None,
-        };
-        let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
-        let use_twin_mask = binned.is_some();
-        let (img, clip_mask) = match binned {
-            Some((img, mask)) => (img, Some(mask)),
-            None => {
-                let method = if max_edge <= 600 { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
-                // demosaiced white balanced (the as-shot white the colour model below applies), camera RGB after it
-                // (demosaiced on the sensor's own scale, neutral edges get coloured outlines), and which channels
-                // were interpolated from clipped samples (issue #1328)
-                raw.take_develop_balanced_masked(method, t.wb, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?
+        return Ok(Prepared::Raw(Box::new(PreparedRaw {
+            raw,
+            has_dcp: dcp.is_some(),
+            adobe,
+            lens,
+            kept_tone,
+            scale,
+            xy,
+            t,
+            camera_look,
+            mattes,
+            reduced: used_reduced,
+        })));
+    }
+    let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
+    drop(bytes);
+    let orientation = d.orientation;
+    let img = d.into_working();
+    let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
+    Ok(Prepared::Done(Box::new((img.into_oriented(Orientation::from_exif(orientation)), None, SourceInfo::default(), false))))
+}
+
+/// The second half of [`load_bytes_now`]: `prepared` developed at `max_edge` (with the photo's denoised picture beside
+/// it when `denoise` names one). Only reads `prepared`: a shared one is developed at several sizes at once, and its
+/// mosaic is copied for a whole-sensor demosaic unless this is its only holder.
+pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, denoise: Option<&DenoiseSpec>) -> Result<Loaded, String> {
+    // Previews and thumbnails bin the mosaic straight to (about) the size they need; only
+    // larger levels (exports, 1:1) demosaic the whole sensor.
+    let t0 = web_time::Instant::now();
+    let bin = bin_factor(&prepared.raw, max_edge);
+    // (binned: block means, and which colours had a clipped sample in each block)
+    let binned = match bin {
+        Some(k) => prepared.raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
+        None => None,
+    };
+    let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
+    let use_twin_mask = binned.is_some();
+    let (img, clip_mask) = match binned {
+        Some((img, mask)) => (img, Some(mask)),
+        None => {
+            let method = if max_edge <= 600 { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
+            let wb = prepared.t.wb;
+            // demosaiced white balanced (the as-shot white the colour model below applies), camera RGB after it
+            // (demosaiced on the sensor's own scale, neutral edges get coloured outlines), and which channels
+            // were interpolated from clipped samples (issue #1328). The only holder lends its samples; a shared
+            // mosaic is copied, so the others developing it meanwhile keep theirs.
+            match Arc::get_mut(&mut prepared) {
+                Some(own) => own.raw.take_develop_balanced_masked(method, wb, HIGHLIGHT_CLIP),
+                None => prepared.raw.develop_balanced_masked(method, wb, HIGHLIGHT_CLIP),
             }
-        };
+            .map_err(|e| e.to_string())?
+        }
+    };
+    // a mosaic nobody else holds isn't needed any more (what follows reads only the tags)
+    if let Some(own) = Arc::get_mut(&mut prepared) {
+        own.raw.data = lightcraft_raw::RawData::U16(Vec::new());
+    }
+    let PreparedRaw { raw, adobe, has_dcp, lens, kept_tone, scale, xy, t, camera_look, mattes, reduced: used_reduced } = &*prepared;
+    let (adobe, lens, kept_tone, xy, t, mattes) = (adobe.as_ref(), *lens, *kept_tone, *xy, t, mattes.clone());
+    {
         // the same development from the denoised mosaic, when the photo has been denoised
-        let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
-        // the samples aren't needed any more (the colour model below reads only the tags)
-        raw.data = lightcraft_raw::RawData::U16(Vec::new());
+        let twin = denoise.and_then(|spec| denoised_camera_rgb(raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
         let hue_sat = camera_look.as_ref().and_then(|p| p.hue_sat.as_ref()).and_then(crate::camera_preview::HueSat::new);
         // A DNG's own profile look (hue/saturation map, look table), DNG spec chapter 6.
         let tables = lightcraft_raw::profile::ProfileTables::new(&raw.color.profile, lightcraft_raw::color::illuminant_weight(&raw.color, xy));
-        let tables = match (adobe.as_ref().and_then(|a| a.look.as_ref()), tables) {
+        let tables = match (adobe.and_then(|a| a.look.as_ref()), tables) {
             (Some(look), Some(t)) => Some(t.with_extra_look(look.table.clone())),
             (_, t) => t,
         };
@@ -276,26 +375,25 @@ fn load_bytes_now(
                 Arc::new(lightcraft_pipeline::CameraColor { tags, developed_for: xy })
             });
         let camera_tone = camera_tone_of(
-            dcp.is_some(),
+            *has_dcp,
             camera_look.as_ref().map(|p| p.tone),
             raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve),
             kept_tone,
         );
         // Apple ProRAW's own profile curve renders in Lightroom's chain from process V17, whose
         // Contrast adapts to the image as decoded (at its own exposure, before any edit)
-        let proraw = match &adobe {
+        let proraw = match adobe {
             Some(a) => camera_raw_tone(t.baseline_exposure as f32, &img.data, a.look.as_deref().map(|l| l.curve.as_slice())).map(Arc::new),
-            None => (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new),
+            None => (!*has_dcp && camera_look.is_none()).then(|| proraw_tone(raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new),
         };
-        let local_tone = local_tone(&raw);
+        let local_tone = local_tone(raw);
         // LightCraft Classic: on Camera Raw's base path the Calibration primaries go ahead of these tables, as in
         // Camera Raw (`lightcraft_pipeline::calib_pre`)
         let decode_tables = adobe
-            .as_ref()
             .and(tables.clone())
             .map(|t| lightcraft_pipeline::calib_pre::DecodeTables::shared(t, colour.gain));
         let (temp, tint) = scale.as_shot(xy);
-        return Ok((
+        Ok((
             img,
             twin,
             SourceInfo {
@@ -316,15 +414,9 @@ fn load_bytes_now(
                 // (and the photo's source: `media::source_info`)
                 gen_source: None,
             },
-            used_reduced,
-        ));
+            *used_reduced,
+        ))
     }
-    let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
-    drop(bytes);
-    let orientation = d.orientation;
-    let img = d.into_working();
-    let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(Orientation::from_exif(orientation)), None, SourceInfo::default(), false))
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from

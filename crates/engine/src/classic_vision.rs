@@ -10,6 +10,8 @@ use lightcraft_develop::{DevelopSettings, Mask, MaskShape, SegMask};
 
 use crate::Session;
 
+mod serve;
+
 /// Grid the selection is stored on.
 const SIDE: usize = 1024;
 /// The grid a selection is computed on, twice the stored one each way: the stored whole-photo grid is its average and
@@ -54,19 +56,22 @@ impl Selection {
             }
             out
         };
+        use rayon::prelude::*;
         let s = side as f32;
-        let seg = SegMask::from_logits(max, &grid(0.0, 0.0, s, s));
+        // (the whole-photo grid and the patches are made side by side: each is the same whichever is made first)
+        let whole = || SegMask::from_logits(max, &grid(0.0, 0.0, s, s));
         // the edge's bounding box, in fine cells, with a margin
-        let (mut bx0, mut by0, mut bx1, mut by1) = (side, side, 0usize, 0usize);
-        for y in 0..side {
-            for x in 0..side {
-                if logits[y * side + x].abs() < 7.0 {
-                    (bx0, by0, bx1, by1) = (bx0.min(x), by0.min(y), bx1.max(x + 1), by1.max(y + 1));
-                }
-            }
-        }
+        let (bx0, by0, bx1, by1) = logits
+            .par_chunks(side)
+            .enumerate()
+            .filter_map(|(y, row)| {
+                let x0 = row.iter().position(|v| v.abs() < 7.0)?;
+                let x1 = row.iter().rposition(|v| v.abs() < 7.0)?;
+                Some((x0, y, x1 + 1, y + 1))
+            })
+            .reduce(|| (side, side, 0usize, 0usize), |a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
         if bx1 <= bx0 || by1 <= by0 {
-            return Selection { seg, detail: vec![] };
+            return Selection { seg: whole(), detail: vec![] };
         }
         const MARGIN: usize = 24;
         let (bx0, by0, bx1, by1) = (bx0.saturating_sub(MARGIN), by0.saturating_sub(MARGIN), (bx1 + MARGIN).min(side), (by1 + MARGIN).min(side));
@@ -80,13 +85,16 @@ impl Selection {
                 vec![(a as f32, (mid + 8).min(b) as f32), (mid.saturating_sub(8).max(a) as f32, b as f32)]
             }
         };
-        let mut detail = Vec::new();
-        for (y0, y1) in spans(by0, by1) {
-            for (x0, x1) in spans(bx0, bx1) {
-                let rect = [f64::from(x0 / s), f64::from(y0 / s), f64::from(x1 / s), f64::from(y1 / s)];
-                detail.push(SegMask::from_logits_in(max, &grid(x0, y0, x1, y1), rect));
-            }
-        }
+        let parts: Vec<(f32, f32, f32, f32)> = spans(by0, by1).into_iter().flat_map(|(y0, y1)| spans(bx0, bx1).into_iter().map(move |(x0, x1)| (x0, y0, x1, y1))).collect();
+        let (seg, detail) = rayon::join(whole, || {
+            parts
+                .par_iter()
+                .map(|&(x0, y0, x1, y1)| {
+                    let rect = [f64::from(x0 / s), f64::from(y0 / s), f64::from(x1 / s), f64::from(y1 / s)];
+                    SegMask::from_logits_in(max, &grid(x0, y0, x1, y1), rect)
+                })
+                .collect()
+        });
         Selection { seg, detail }
     }
 }
@@ -321,6 +329,38 @@ pub fn helper() -> Option<std::path::PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// Whether a warm-up ([`warm`]) is under way.
+static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Loads Vision's models ahead of the first selection, on a thread of its own: a helper started now, kept for the next
+/// request ([`serve`]), works through a small picture of noise (nothing is selected, written or sent). Nothing happens
+/// when a helper is kept already or a warm-up is under way. Called as the Masking panel opens (and as its photo
+/// changes): the first Select Subject or Select People then doesn't wait for Vision's models to load (about half a
+/// second for People).
+pub fn warm() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(helper) = helper() else { return };
+    if serve::warm_or_one_shot(&helper) || WARMING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let spawned = std::thread::Builder::new().name("lcc-vision-warm".into()).spawn(move || {
+        const EDGE: usize = 64;
+        let path = std::env::temp_dir().join(format!("lcc-vision-{}-warm-{n}.rgb", std::process::id()));
+        let noise: Vec<u8> = (0..EDGE * EDGE * 3).map(|i| 64 + ((i as u32).wrapping_mul(2_654_435_761) >> 25) as u8).collect();
+        if std::fs::write(&path, noise).is_ok() {
+            serve::warm(&helper, path, EDGE);
+        }
+        WARMING.store(false, std::sync::atomic::Ordering::Release);
+    });
+    if spawned.is_err() {
+        WARMING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Whether AI selections of some kind are available here (Vision's helper, or the scene model).
 pub fn available() -> bool {
     (cfg!(target_os = "macos") && helper().is_some()) || crate::classic_scene::scene_installed()
@@ -503,6 +543,25 @@ fn run_helper_with(
         let _ = std::fs::remove_file(&dst);
     };
     std::fs::write(&src, rgb).map_err(|e| format!("couldn't write the photo for Select Subject: {e}"))?;
+    // ("people": a report of its own, read by `PeopleRaw::parse`; "body": four planes, `classic_body::BodyPlanes`)
+    let answer = |found: Option<Vec<u8>>| {
+        found
+            .filter(|c| c.len() == side * side || (mode == "people" && c.starts_with(b"LCPP")) || (mode == "body" && c.len() == 4 * side * side))
+            .map(Some)
+            .ok_or_else(|| "lcc-vision wrote no selection".to_string())
+    };
+    // a warm helper, when it serves
+    let (w, h, s) = (width.to_string(), height.to_string(), side.to_string());
+    if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str())
+        && let Some(served) = serve::request(helper, [mode, src_s, &w, &h, dst_s, &s], depth_model, HELPER_TIMEOUT)
+    {
+        let found = std::fs::read(&dst).ok();
+        clean();
+        return match served? {
+            2 => Ok(None),
+            _ => answer(found),
+        };
+    }
     let mut command = std::process::Command::new(helper);
     if let Some(m) = depth_model {
         command.env("LCC_DEPTH_MODEL", m);
@@ -510,10 +569,10 @@ fn run_helper_with(
     let child = command
         .arg(mode)
         .arg(&src)
-        .arg(width.to_string())
-        .arg(height.to_string())
+        .arg(&w)
+        .arg(&h)
         .arg(&dst)
-        .arg(side.to_string())
+        .arg(&s)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -554,11 +613,7 @@ fn run_helper_with(
             return Err(if said.is_empty() { format!("lcc-vision stopped ({})", code.map_or("by a signal".to_string(), |c| format!("exit {c}"))) } else { said });
         }
     }
-    // ("people": a report of its own, read by `PeopleRaw::parse`; "body": four planes, `classic_body::BodyPlanes`)
-    found
-        .filter(|c| c.len() == side * side || (mode == "people" && c.starts_with(b"LCPP")) || (mode == "body" && c.len() == 4 * side * side))
-        .map(Some)
-        .ok_or_else(|| "lcc-vision wrote no selection".to_string())
+    answer(found)
 }
 
 impl Session {
@@ -1060,8 +1115,15 @@ mod tests {
         Mask { id: 1, name: name.into(), components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
     }
 
+    /// A stand-in for an `lcc-vision` that doesn't serve (it says `serve` is an unknown mode, as one built before
+    /// `serve` does): run once per request.
     #[cfg(unix)]
     fn script(name: &str, body: &str) -> std::path::PathBuf {
+        script_raw(name, &format!("[ \"$1\" = serve ] && {{ echo 'lcc-vision: unknown mode serve' >&2; exit 64; }}\n{body}"))
+    }
+
+    #[cfg(unix)]
+    fn script_raw(name: &str, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let p = std::env::temp_dir().join(format!("lcc-vision-test-{}-{name}.sh", std::process::id()));
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -1105,6 +1167,92 @@ mod tests {
         for p in [people, path] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// A stand-in for `lcc-vision serve`: each request's mode says what it does; every answer's process id goes to
+    /// `pids` (one line each).
+    #[cfg(unix)]
+    fn server(name: &str, pids: &std::path::Path) -> std::path::PathBuf {
+        script_raw(
+            name,
+            &format!(
+                r#"echo "lcc-vision serve 1"
+tab="$(printf '\t')"
+while IFS="$tab" read -r mode src w h dst side depth; do
+  echo $$ >> '{pids}'
+  case "$mode" in
+    subject) head -c {n} /dev/zero > "$dst"; echo 0 ;;
+    depth) [ "$depth" = /models/depth.mlpackage ] && head -c {n} /dev/zero > "$dst" && echo 0 || {{ printf '70\tno model\n'; exit 70; }} ;;
+    none|warm) echo 2 ;;
+    busy) printf '70\tvision is busy\n'; exit 70 ;;
+    crash) echo 'it broke' >&2; exit 3 ;;
+    stall) sleep 30 ;;
+  esac
+done"#,
+                pids = pids.display(),
+                n = FINE_SIDE * FINE_SIDE
+            ),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_serves_answers_one_request_after_another() {
+        let rgb = vec![0u8; 4 * 4 * 3];
+        let pids = std::env::temp_dir().join(format!("lcc-vision-test-{}-serve.pids", std::process::id()));
+        let _ = std::fs::remove_file(&pids);
+        let helper = server("serve", &pids);
+        let served = || std::fs::read_to_string(&pids).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+        let size = |r: Result<Option<Vec<u8>>, String>| r.map(|c| c.map(|c| c.len()));
+        // one process answers them all, kept between them
+        assert_eq!(size(run_helper(&helper, "subject", &rgb, 4, 4, PhotoId(1), 0)), Ok(Some(FINE_SIDE * FINE_SIDE)));
+        assert_eq!(serve::kept(&helper), 1);
+        assert_eq!(run_helper(&helper, "none", &rgb, 4, 4, PhotoId(1), 0), Ok(None));
+        let depth = std::path::Path::new("/models/depth.mlpackage");
+        assert_eq!(size(run_helper_with(&helper, "depth", &rgb, 4, 4, PhotoId(1), 0, Some(depth), FINE_SIDE)), Ok(Some(FINE_SIDE * FINE_SIDE)));
+        let first = served();
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|p| *p == first[0]), "{first:?}");
+        // a failure says why and ends that helper; the next request starts another
+        assert_eq!(run_helper(&helper, "busy", &rgb, 4, 4, PhotoId(1), 0), Err("vision is busy".to_string()));
+        assert_eq!(serve::kept(&helper), 0);
+        assert_eq!(size(run_helper(&helper, "subject", &rgb, 4, 4, PhotoId(1), 0)), Ok(Some(FINE_SIDE * FINE_SIDE)));
+        let second = served();
+        assert_ne!(second[4], first[0]);
+        // so does a crash (what it wrote on stderr), and a request that takes too long
+        assert_eq!(run_helper(&helper, "crash", &rgb, 4, 4, PhotoId(1), 0), Err("it broke".to_string()));
+        let dst = std::env::temp_dir().join(format!("lcc-vision-test-{}-stall.gray", std::process::id()));
+        let started = std::time::Instant::now();
+        let stalled = serve::request(&helper, ["stall", "/none", "4", "4", dst.to_str().unwrap(), "4"], None, std::time::Duration::from_millis(300));
+        assert!(matches!(stalled, Some(Err(_))), "{stalled:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(serve::kept(&helper), 0);
+        // and a model warm-up waits in the kept helper for the request after it
+        let picture = std::env::temp_dir().join(format!("lcc-vision-test-{}-warm.rgb", std::process::id()));
+        std::fs::write(&picture, [0u8; 12]).unwrap();
+        serve::warm(&helper, picture.clone(), 2);
+        assert_eq!(serve::kept(&helper), 1);
+        assert!(serve::warm_or_one_shot(&helper));
+        assert_eq!(size(run_helper(&helper, "subject", &rgb, 4, 4, PhotoId(1), 0)), Ok(Some(FINE_SIDE * FINE_SIDE)));
+        assert!(!picture.exists());
+        let last = served();
+        assert_eq!(last[last.len() - 1], last[last.len() - 2]);
+        for p in [helper, pids] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_does_not_serve_runs_once_per_request() {
+        let rgb = vec![0u8; 4 * 4 * 3];
+        let old = script("old", &format!("head -c {} /dev/zero > \"$5\"", FINE_SIDE * FINE_SIDE));
+        for _ in 0..2 {
+            assert_eq!(run_helper(&old, "subject", &rgb, 4, 4, PhotoId(1), 0).map(|c| c.map(|c| c.len())), Ok(Some(FINE_SIDE * FINE_SIDE)));
+        }
+        assert_eq!(serve::kept(&old), 0);
+        assert!(serve::warm_or_one_shot(&old));
+        let _ = std::fs::remove_file(old);
     }
 
     /// A measuring tool, not a check: for every `<name>_<w>x<h>.rgb` in `$LCC_MEASURE_IN` (rendered pictures, 8-bit
@@ -1265,6 +1413,84 @@ mod tests {
         assert!(is_vision(&done) && !pending(&done));
         assert!(!is_vision(&other) && !pending(&other), "a described object is SAM 3's, not Vision's");
         assert!(!is_vision(&mask("Sky", MaskShape::Sky)));
+    }
+
+    /// [`Selection::from_fine`] as it was on one thread: the reference for the one that makes its masks side by side.
+    fn from_fine_one_thread(side: usize, logits: &[f32]) -> Selection {
+        let max = lightcraft_develop::segmask::MAX_SIDE;
+        let at = |fx: f32, fy: f32| {
+            let (fx, fy) = ((fx - 0.5).clamp(0.0, (side - 1) as f32), (fy - 0.5).clamp(0.0, (side - 1) as f32));
+            let (x0, y0) = (fx as usize, fy as usize);
+            let (x1, y1) = ((x0 + 1).min(side - 1), (y0 + 1).min(side - 1));
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let top = logits[y0 * side + x0] + (logits[y0 * side + x1] - logits[y0 * side + x0]) * tx;
+            let bot = logits[y1 * side + x0] + (logits[y1 * side + x1] - logits[y1 * side + x0]) * tx;
+            top + (bot - top) * ty
+        };
+        let grid = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<f32> {
+            let mut out = Vec::with_capacity(max * max);
+            for y in 0..max {
+                let fy = y0 + (y as f32 + 0.5) / max as f32 * (y1 - y0);
+                for x in 0..max {
+                    out.push(at(x0 + (x as f32 + 0.5) / max as f32 * (x1 - x0), fy));
+                }
+            }
+            out
+        };
+        let s = side as f32;
+        let seg = SegMask::from_logits(max, &grid(0.0, 0.0, s, s));
+        let (mut bx0, mut by0, mut bx1, mut by1) = (side, side, 0usize, 0usize);
+        for y in 0..side {
+            for x in 0..side {
+                if logits[y * side + x].abs() < 7.0 {
+                    (bx0, by0, bx1, by1) = (bx0.min(x), by0.min(y), bx1.max(x + 1), by1.max(y + 1));
+                }
+            }
+        }
+        if bx1 <= bx0 || by1 <= by0 {
+            return Selection { seg, detail: vec![] };
+        }
+        const MARGIN: usize = 24;
+        let (bx0, by0, bx1, by1) = (bx0.saturating_sub(MARGIN), by0.saturating_sub(MARGIN), (bx1 + MARGIN).min(side), (by1 + MARGIN).min(side));
+        let spans = |a: usize, b: usize| -> Vec<(f32, f32)> {
+            if b - a <= max {
+                vec![(a as f32, b as f32)]
+            } else {
+                let mid = (a + b) / 2;
+                vec![(a as f32, (mid + 8).min(b) as f32), (mid.saturating_sub(8).max(a) as f32, b as f32)]
+            }
+        };
+        let mut detail = Vec::new();
+        for (y0, y1) in spans(by0, by1) {
+            for (x0, x1) in spans(bx0, bx1) {
+                let rect = [f64::from(x0 / s), f64::from(y0 / s), f64::from(x1 / s), f64::from(y1 / s)];
+                detail.push(SegMask::from_logits_in(max, &grid(x0, y0, x1, y1), rect));
+            }
+        }
+        Selection { seg, detail }
+    }
+
+    #[test]
+    fn a_fine_selection_is_the_one_a_single_thread_makes() {
+        let side = FINE_SIDE;
+        // a disc off centre (one patch), a ramp across the frame (four), a speck in a corner, nothing at all, and a
+        // ragged edge with stray unsure cells far apart (the box spans them)
+        let disc: Vec<f32> = (0..side * side)
+            .map(|i| {
+                let (x, y) = ((i % side) as f32 + 0.5, (i / side) as f32 + 0.5);
+                ((300.0 - ((x - 700.0).powi(2) + (y - 1200.0).powi(2)).sqrt()) * 6.0).clamp(-12.0, 12.0)
+            })
+            .collect();
+        let ramp: Vec<f32> = (0..side * side).map(|i| (((i % side) as f32 - side as f32 / 2.0) / 200.0).clamp(-12.0, 12.0)).collect();
+        let mut speck = vec![-12.0f32; side * side];
+        speck[3 * side + 2] = 0.5;
+        let mut ragged = disc.clone();
+        ragged[17 * side + 2000] = 1.0;
+        ragged[2040 * side + 5] = f32::NAN;
+        ragged[1900 * side + 30] = -6.5;
+        for (name, logits) in [("disc", disc), ("ramp", ramp), ("speck", speck), ("none", vec![-12.0; side * side]), ("ragged", ragged)] {
+            assert_eq!(Selection::from_fine(side, &logits), from_fine_one_thread(side, &logits), "{name}");
+        }
     }
 
     #[test]

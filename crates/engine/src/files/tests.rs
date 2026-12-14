@@ -1330,6 +1330,42 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     }
 }
 
+/// A DNG profile's tables (hue/saturation map, look table, a look profile's extra table) applied in lanes, alone and
+/// under a fitted camera look, on rows that aren't a whole number of lanes, give the bits of the pixel-by-pixel path,
+/// awkward pixels included.
+#[test]
+fn profile_tables_in_lanes_match_pixel_by_pixel() {
+    use lightcraft_raw::profile::{HsvTable, ProfileLook, ProfileTables};
+    let table = |h: usize, s: usize, v: usize, k: usize, srgb_value: bool| {
+        let data = (0..h * s * v)
+            .map(|i| [((i * k) % 61) as f32 - 30.0, 0.6 + ((i * 11) % 13) as f32 / 13.0, 0.7 + ((i * 7) % 9) as f32 / 15.0])
+            .collect();
+        HsvTable { hue_divisions: h, sat_divisions: s, val_divisions: v, data, srgb_value }
+    };
+    let look = ProfileLook { hue_sat_map: [Some(table(90, 30, 1, 37, false)), Some(table(90, 30, 1, 23, false))], look_table: Some(table(36, 8, 16, 19, true)), ..Default::default() };
+    let tables = ProfileTables::new(&look, 0.3).unwrap().with_extra_look(table(72, 5, 5, 29, true));
+    let fitted = table(72, 5, 5, 37, true);
+    let hue_sat = crate::camera_preview::HueSat::new(&fitted).unwrap();
+    let special = [0.0, -0.0, -0.01, 1e-30, 0.3, 1.0, 5.0, 1e30, f32::INFINITY, f32::NAN];
+    let img = Rgb32f::from_fn(37, 5, |x, y| {
+        let k = y * 37 + x;
+        if k % 5 == 0 {
+            [special[k % 10], special[k / 10 % 10], special[k / 100 % 10]]
+        } else {
+            [(x as f32 * 0.37).sin().abs(), ((x + y) as f32 * 0.11).cos().abs(), y as f32 / 4.0 - 0.05]
+        }
+    });
+    for hue_sat in [None, Some(&hue_sat)] {
+        let colour = CameraColourModel { wb: [2.1, 1.0, 1.5], matrix: yellowing_look(), gain: 1.3, tables: Some(&tables), hue_sat };
+        let mut lanes = img.clone();
+        colour.apply(&mut lanes);
+        let m = colour.matrix.to_f32();
+        for (p, got) in img.data.iter().zip(&lanes.data) {
+            assert_eq!(got.map(f32::to_bits), colour.pixel(&m, *p).map(f32::to_bits), "{p:?}");
+        }
+    }
+}
+
 #[test]
 fn clipped_white_renders_neutral_through_the_colour_model() {
     use lightcraft_color::{LUMA_2020, Mat3};
