@@ -576,7 +576,7 @@ impl Filter {
             return false;
         }
         if let Some(d) = &self.imported_from
-            && p.imported.as_str() < d.as_str()
+            && imported_before(&p.imported, d)
         {
             return false;
         }
@@ -936,4 +936,17 @@ pub fn merged_kind(file_name: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether a photo imported at `at` was imported before `from`. Two times written the same way compare as text (the
+/// common case, no parsing); written differently (`2026-09-29 22:53:00` against `2026-09-29T22:52:10`, a fraction, a
+/// zone) they compare as seconds, as text would put a space before a `T`. Text again when either doesn't parse.
+fn imported_before(at: &str, from: &str) -> bool {
+    let same_layout = at.len() == from.len() && at.bytes().zip(from.bytes()).all(|(a, b)| a == b || (a.is_ascii_digit() && b.is_ascii_digit()));
+    if !same_layout
+        && let (Some(a), Some(b)) = (crate::stacks::iso_seconds(at), crate::stacks::iso_seconds(from))
+    {
+        return a < b;
+    }
+    at < from
 }

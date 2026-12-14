@@ -89,7 +89,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             saved
         }
         None => {
-            let mut f = s.source.to_filter(&s.filter, &s.catalog);
+            let mut f = s.source.to_filter(&s.filter, &s.catalog, s.last_import_only);
             f.deleted = false;
             if s.source == LibrarySource::LibraryFolder {
                 f.library_folder = s.library_folder.clone();

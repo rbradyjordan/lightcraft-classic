@@ -52,6 +52,7 @@ mod move_to_share;
 mod opened_folder;
 mod organize;
 mod persist;
+mod previous_import;
 mod prefs;
 mod preset_ids;
 mod presets_scale;

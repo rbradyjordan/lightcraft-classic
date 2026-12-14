@@ -177,7 +177,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     apply_folds(app, ui.ctx());
     super::keys::track_crop(app);
     // (Previous Import is the last import alone, as Lightroom's is)
-    lightcraft_engine::LAST_IMPORT_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    app.session.last_import_only = true;
     // Camera Raw's per-camera exposure data, read once from the owner's Adobe DNG Converter when it is installed and
     // the table is missing or from another version (in the background; the engine picks the table up when written)
     if !cfg!(test) {

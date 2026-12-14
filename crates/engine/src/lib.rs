@@ -144,7 +144,7 @@ use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{RenderJob, SourceLevel};
 use serde_json::Value;
-pub use view::{Browse, FilterChip, LAST_IMPORT_ONLY, LibrarySource, Selection, SelectionState, filter_chips};
+pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
 pub use {lightcraft_catalog as catalog, lightcraft_develop as develop, lightcraft_gpu as gpu, lightcraft_pipeline as pipeline};
 
 #[derive(Debug, thiserror::Error)]
@@ -351,6 +351,10 @@ pub struct Session {
     /// A view holds the photos it shows until it is refreshed (`library.holdView`): an edit that makes a photo stop
     /// matching a smart album's rules, Picks or the filter bar leaves it where it is. Off: the photo goes at once.
     pub hold_view: bool,
+    /// LightCraft Classic: Recently Added is Lightroom's Previous Import, the last import alone, not the 30 days up to
+    /// it. Part of what tells one view from another ([`Session::visible`]): a view worked out before it was turned on
+    /// (the library opened before the Classic window's first frame) is not kept until the next edit.
+    pub last_import_only: bool,
     /// The view last worked out, the catalog's revision then, and the photos in it before stacks are arranged.
     /// A small edit is followed from it: only the photos the edit touched are asked about again and put at their
     /// place in the order ([`Session::visible`]). It is also what a held view holds ([`Session::hold_view`]).
@@ -641,6 +645,7 @@ impl Session {
             visible_key: None,
             visible_clock_minute: None,
             hold_view: false,
+            last_import_only: false,
             base: None,
             view_followed: 0,
             view_worked_out: 0,
@@ -1795,7 +1800,7 @@ impl Session {
     /// The current source, filter and sort's photos, without [`Session::narrow`].
     fn visible_unnarrowed(&mut self) -> &[PhotoId] {
         let mut key =
-            (self.catalog.revision, format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
+            (self.catalog.revision, format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}", self.source, self.filter, self.sort, self.browse, self.library_folder, self.last_import_only));
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
         // no other view.
@@ -1918,7 +1923,7 @@ impl Session {
 
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.
     fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
-        let mut f = source.to_filter(base, &self.catalog);
+        let mut f = source.to_filter(base, &self.catalog, self.last_import_only);
         if source == LibrarySource::Folder {
             // no folder chosen: nothing (an empty path matches nothing)
             let b = self.browse.clone().unwrap_or_default();
@@ -1984,7 +1989,7 @@ impl Session {
                 return Some(ids.len());
             }
         }
-        let key = (self.catalog.revision, format!("{:?}|{:?}|{:?}", self.source, self.browse, self.library_folder));
+        let key = (self.catalog.revision, format!("{:?}|{:?}|{:?}|{}", self.source, self.browse, self.library_folder, self.last_import_only));
         let key_changed = self.total.as_ref().map(|total| &total.0) != Some(&key);
         let cached_minute = self.total.as_ref().and_then(|total| total.2.as_deref());
         let current_now = cached_minute.map(|_| (self.clock)());
@@ -1994,7 +1999,7 @@ impl Session {
             // The source count can be requested before `visible`; bind it to the session's clock itself.
             let now = current_now.unwrap_or_else(|| (self.clock)());
             lightcraft_catalog::rules::set_now(Some(now.clone()));
-            let mut f = self.source.to_filter(&Filter::default(), &self.catalog);
+            let mut f = self.source.to_filter(&Filter::default(), &self.catalog, self.last_import_only);
             if self.source == LibrarySource::Folder {
                 let b = self.browse.clone().unwrap_or_default();
                 f.folder = Some(b.path);
