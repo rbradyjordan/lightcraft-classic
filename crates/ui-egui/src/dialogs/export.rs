@@ -181,7 +181,19 @@ pub(super) fn export_dialog_params(
         rights: opts.rights.clone().filter(|_| rights_apply),
         ..opts.clone()
     };
-    o.to_json()
+    let mut p = o.to_json();
+    // Full size keeps the Resize to Fit values (mode, sizes, Don't Enlarge) for when it is resized again, as
+    // Lightroom Classic does: in the last export (the dialog reopens with them) and in a preset saved from here
+    if full_size && let Some(o) = p.as_object_mut() {
+        o.insert("fitSize".into(), serde_json::json!(resize));
+    }
+    p
+}
+
+/// The Resize to Fit values the dialog shows for stored settings `params` (the last export, a preset) read as
+/// `opts`: their size, else the size a full-size export kept (`fitSize`), else the default.
+pub(crate) fn dialog_resize(params: &serde_json::Value, opts: &lightcraft_engine::export::ExportOptions) -> lightcraft_engine::export::Resize {
+    opts.resize.or_else(|| lightcraft_engine::export::ExportOptions::fit_size(params)).unwrap_or_default()
 }
 
 // ------------------------------------------------------------------------------------------ dialog widgets
@@ -485,3 +497,7 @@ mod size_controls_flow_tests;
 #[cfg(test)]
 #[path = "settings_group_checklist_flow_tests.rs"]
 mod settings_group_checklist_flow_tests;
+
+#[cfg(test)]
+#[path = "export/persistence_flow_tests.rs"]
+mod persistence_flow_tests;

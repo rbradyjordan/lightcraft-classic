@@ -21,6 +21,8 @@ mod dcp;
 mod dcp_corpus;
 mod denoise;
 mod export;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_match;
 mod face_models;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod face_recognize;

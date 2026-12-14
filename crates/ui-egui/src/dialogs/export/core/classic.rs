@@ -59,6 +59,22 @@ fn section(ui: &mut egui::Ui, t: &Tokens, title: &str, open_by_default: bool, su
     open
 }
 
+/// The size Resize to Fit is set to, in its own unit: "Long Edge 2048 px", "1080 × 1350 px", "12.0 MP", "50%" (a
+/// megapixel or percent value is not a pixel count).
+fn size_summary(r: &Resize) -> String {
+    use lightcraft_engine::export::ResizeMode as R;
+    let edge = |label: &str| format!("{} {} px", crate::i18n::tr(label), r.value.round() as u32);
+    match r.mode {
+        R::LongEdge => edge("Long Edge"),
+        R::ShortEdge => edge("Short Edge"),
+        R::Width => edge("Width"),
+        R::Height => edge("Height"),
+        R::WidthHeight | R::Dimensions => format!("{} × {} px", r.value.round() as u32, r.height),
+        R::Megapixels => format!("{:.1} MP", r.value),
+        R::Percent => format!("{}%", r.value.round() as u32),
+    }
+}
+
 /// A section's rows, set in from the bar's edges as Lightroom's are.
 fn rows(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
@@ -148,7 +164,7 @@ fn presets(
     {
         let o = ExportOptions::from_json(&params);
         *full_size = o.resize.is_none();
-        *resize = o.resize.unwrap_or_default();
+        *resize = super::super::dialog_resize(&params, &o);
         *limit_kb = o.limit_kb.unwrap_or(0);
         *opts = o;
         ui.data_mut(|d| d.insert_temp(chosen_id, name));
@@ -210,7 +226,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
             let size = if !opts.format.is_rendered() || *full_size {
                 crate::i18n::tr("Full size").to_string()
             } else {
-                format!("{} {} px", crate::i18n::tr("Resize to"), resize.value as u32)
+                format!("{} {}", crate::i18n::tr("Resize to"), size_summary(resize))
             };
             let place = if dir.trim().is_empty() { crate::i18n::tr("Folder chosen on export").to_string() } else { dir.rsplit('/').find(|s| !s.is_empty()).unwrap_or(dir).to_string() };
             let lines = [
@@ -248,7 +264,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
                         });
                     }
                     if rendered {
-                        let size = if *full_size { crate::i18n::tr("Full size").to_string() } else { format!("{} px", resize.value as u32) };
+                        let size = if *full_size { crate::i18n::tr("Full size").to_string() } else { size_summary(resize) };
                         if section(ui, t, "Image Sizing", true, &size) {
                             rows(ui, |ui| export_size(ui, full_size, resize, &mut opts.ppi));
                         }
@@ -289,4 +305,21 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
             });
         });
     });
+}
+
+#[cfg(test)]
+mod size_summary_tests {
+    use lightcraft_engine::export::{Resize, ResizeMode as R};
+
+    // A megapixel or percent size reads in its own unit, never as that many pixels, and both sides of a
+    // two-sided fit show
+    #[test]
+    fn the_sizing_summary_names_the_unit_of_the_value() {
+        let s = |mode, value, height| super::size_summary(&Resize { mode, value, height, dont_enlarge: true });
+        assert!(!s(R::Megapixels, 24.0, 0).contains("px") && s(R::Megapixels, 24.0, 0).contains("MP"));
+        assert!(!s(R::Percent, 50.0, 0).contains("px") && s(R::Percent, 50.0, 0).contains('%'));
+        let both = s(R::WidthHeight, 1080.0, 1350);
+        assert!(both.contains("1080") && both.contains("1350"), "{both}");
+        assert_ne!(s(R::LongEdge, 2048.0, 0), s(R::ShortEdge, 2048.0, 0), "the edge it fits is named");
+    }
 }

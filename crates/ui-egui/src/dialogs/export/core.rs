@@ -246,7 +246,7 @@ fn export_preset_row(
         {
             let o = lightcraft_engine::export::ExportOptions::from_json(&params);
             *full_size = o.resize.is_none();
-            *resize = o.resize.unwrap_or_default();
+            *resize = super::dialog_resize(&params, &o);
             *limit_kb = o.limit_kb.unwrap_or(0);
             *opts = o;
         }

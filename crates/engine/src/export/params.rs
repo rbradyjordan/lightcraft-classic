@@ -57,6 +57,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "megapixels",
     "percent",
     "fit",
+    "fitSize",
     "dontEnlarge",
     "ppi",
     "limitKb",
@@ -287,7 +288,7 @@ impl ExportOptions {
                     num(k, v, 0.0, 1.0e9)?;
                 }
                 "fit" => one_of(k, v, &["dimensions", "widthHeight"])?,
-                "resize" => {
+                "resize" | "fitSize" => {
                     let Some(r) = v.as_object() else { return Err(bad(format!("`{k}` must be an object {{mode, value, height?, dontEnlarge?}}"))) };
                     if let Some(x) = r.keys().find(|x| !matches!(x.as_str(), "mode" | "value" | "height" | "dontEnlarge")) {
                         return Err(bad(unknown_key("resize key", x, &["mode", "value", "height", "dontEnlarge"])));
@@ -566,6 +567,14 @@ impl ExportOptions {
                 }
             }
         })
+    }
+
+    /// The size a full-size export keeps for when Resize to Fit is turned on again (`fitSize`, written by the
+    /// Export dialog into the last export and its presets, as Lightroom Classic keeps the Image Sizing values
+    /// while Resize to Fit is off). It never sizes an export: the export is full size.
+    pub fn fit_size(p: &serde_json::Value) -> Option<Resize> {
+        let r: Resize = serde_json::from_value(p.get("fitSize").filter(|v| v.is_object())?.clone()).ok()?;
+        (r.value > 0.0 && r.value.is_finite()).then_some(r)
     }
 
     /// These options as `app.export` params ([`ExportOptions::from_json`] reads them back

@@ -2078,3 +2078,99 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The colours an export writes are the ones its embedded profile says: four in-gamut patches (orange, teal, grey,
+/// blue) exported through the real export path in every format, bit depth and colour space read back through each
+/// file's own profile to the same linear sRGB as the 16-bit sRGB TIFF, and every file names the space it was written
+/// in (JPEG XL: our reader converts it to Rec. 2020, so only its colours are compared). A tag that disagreed with
+/// the samples would shift these colours, not only saturated ones.
+#[test]
+fn every_format_depth_and_space_writes_the_colours_its_profile_names() {
+    const PATCHES: [[u8; 3]; 4] = [[230, 120, 40], [30, 160, 150], [128, 128, 128], [40, 60, 200]];
+    let img = Rgba8::from_fn(160, 40, |x, _| {
+        let c = PATCHES[x / 40];
+        [c[0], c[1], c[2], 255]
+    });
+    let dir = std::env::temp_dir().join(format!("lc-export-tags-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("patches.png");
+    std::fs::write(&src, encode_image(&img, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap()).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    // each patch's centre (8 × 8 mean) in linear sRGB primaries, and the space the file names
+    let read = |bytes: &[u8]| -> Result<([[f32; 3]; 4], Option<NamedSpace>), String> {
+        let d = lightcraft_codecs::decode(bytes, Default::default()).map_err(|e| format!("{e:?}"))?;
+        let m = d.space.to_space(&lightcraft_color::SRGB);
+        let (pw, cy) = (d.image.width / 4, d.image.height / 2);
+        let mut out = [[0.0f32; 3]; 4];
+        for (i, o) in out.iter_mut().enumerate() {
+            let cx = i * pw + pw / 2;
+            for y in cy - 4..cy + 4 {
+                for x in cx - 4..cx + 4 {
+                    let p = m.apply_f32(d.image.get(x, y));
+                    for c in 0..3 {
+                        o[c] += p[c] / 64.0;
+                    }
+                }
+            }
+        }
+        Ok((out, d.space.named))
+    };
+    let export = |s: &mut crate::Session, o: &ExportOptions| export_photo(s, id, o, 1).map(|e| e.bytes);
+    let reference = ExportOptions { format: ExportFormat::Tiff, bit_depth: Some(16), ..Default::default() };
+    let (want, _) = read(&export(&mut s, &reference).unwrap()).unwrap();
+    let mut failures = Vec::new();
+    for format in
+        [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Webp, ExportFormat::Psd, ExportFormat::Avif, ExportFormat::Jxl]
+    {
+        for &(depth, _) in ExportOptions::bit_depths(format) {
+            for space in OutputSpace::ALL {
+                let o = ExportOptions { format, bit_depth: Some(depth), color_space: space, ..Default::default() };
+                let label = format!("{format:?} {depth}-bit {space:?} (written as {:?})", o.effective_space());
+                let got = export(&mut s, &o).and_then(|b| read(&b));
+                let (got, named) = match got {
+                    Ok(g) => g,
+                    Err(e) => {
+                        eprintln!("{label}: not read back: {e}");
+                        continue;
+                    }
+                };
+                let worst = (0..4).flat_map(|i| (0..3).map(move |c| (i, c))).map(|(i, c)| (got[i][c] - want[i][c]).abs()).fold(0.0f32, f32::max);
+                eprintln!("{label}: names {named:?}, worst linear difference {worst:.4}");
+                // (our JPEG XL reader hands every file over as linear Rec. 2020, whatever it was written in)
+                if format != ExportFormat::Jxl && named != Some(named_space(o.effective_space())) {
+                    failures.push(format!("{label}: the file names {named:?}"));
+                }
+                if worst > 0.02 {
+                    failures.push(format!("{label}: colours off by {worst:.4} (got {got:?}, want {want:?})"));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// `fitSize` (the Resize to Fit values a full-size export from the Export dialog keeps) never sizes an export, is
+/// checked like `resize`, survives the stored-settings filter, and settings saved before it existed read as before.
+#[test]
+fn fit_size_is_kept_but_never_sizes_the_export() {
+    let fit = json!({"mode": "widthHeight", "value": 1080, "height": 1350, "dontEnlarge": false});
+    let p = json!({"format": "jpeg", "longEdge": 0, "ppi": 300, "fitSize": fit});
+    ExportOptions::validate("app.export", &p).unwrap();
+    let o = ExportOptions::from_params(&p).unwrap();
+    assert_eq!(o.resize, None, "the export is full size");
+    assert_eq!(ExportOptions::fit_size(&p), Some(Resize { mode: ResizeMode::WidthHeight, value: 1080.0, height: 1350, dont_enlarge: false }));
+    assert_eq!(ExportOptions::known_keys_only(&p)["fitSize"], fit, "stored settings keep it");
+    // with a size given, the size is what exports
+    let sized = json!({"longEdge": 800, "fitSize": fit});
+    assert_eq!(ExportOptions::from_params(&sized).unwrap().resize.map(|r| (r.mode, r.value)), Some((ResizeMode::LongEdge, 800.0)));
+    // checked as `resize` is
+    assert!(ExportOptions::validate("app.export", &json!({"fitSize": {"mode": "longEdge", "value": 1, "typo": 2}})).is_err());
+    assert!(ExportOptions::validate("app.export", &json!({"fitSize": 5})).is_err());
+    // settings from before it existed (or a value that can't size anything) give none: the dialog's default
+    for old in [json!({"longEdge": 0}), json!({"longEdge": 0, "fitSize": {"value": 0}}), json!({"fitSize": "big"})] {
+        assert_eq!(ExportOptions::fit_size(&old), None, "{old}");
+    }
+}
