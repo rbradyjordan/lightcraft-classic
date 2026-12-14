@@ -455,6 +455,12 @@ impl Lines<'_> {
     }
 }
 
+/// The packs the Intelligent features page offers: every one but LaMa, which the generative pack (RORem) stands in
+/// for there; LaMa stays in the model table and in the Remove panel, and `classic.models.download` fetches it.
+fn setup_packs() -> impl Iterator<Item = &'static lightcraft_engine::classic_models::Pack> {
+    lightcraft_engine::classic_models::PACKS.iter().filter(|p| p.id != "remove")
+}
+
 fn megabytes(b: u64) -> String {
     if b >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{} MB", (b + 500_000) / 1_000_000) }
 }
@@ -686,18 +692,18 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 l.table(&["WHAT IT DOES", "MODEL AND LICENCE", "SIZE", "HERE"], &rows, &[0.31, 0.43, 0.10, 0.16]);
             }
             page::FEATURES => {
-                use lightcraft_engine::classic_models::{self as models, PACKS, State};
+                use lightcraft_engine::classic_models::{self as models, State};
                 l.hero(Glyph::Lasso, hero);
                 l.title(st.page, "Intelligent features");
                 l.text(
-                    "These make the one-click masks, Lens Blur and generative Remove work. Select Subject, People and Background already run on what macOS has, so think of these as extras. Grab what you want; once they're here they work offline.",
+                    "These make the one-click masks, Lens Blur and generative Remove work. Select Subject, People and Background already run on macOS, so these are extras. Once here, they work offline.",
                     t.font(13.0),
                     0.80,
                     if compact { 10.0 } else { 16.0 },
                 );
                 let mut missing = 0u64;
                 let mut any_running = false;
-                for pack in &PACKS {
+                for pack in setup_packs() {
                     let state = models::state(pack.id);
                     let installed = pack.installed() || (pack.id == "objects" && app.session.segmenter.installed());
                     let running = matches!(state, State::Running { .. });
@@ -715,7 +721,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         "objects" => Glyph::Lasso,
                         "scene" => Glyph::Scene,
                         // generative Remove: a photo with something taken out of it
-                        "remove" => Glyph::Photos,
+                        "generate" | "remove" => Glyph::Photos,
                         _ => Glyph::Depth,
                     };
                     let about = format!("{} {}, {}.", pack.gives, megabytes(pack.bytes()), pack.terms);
@@ -739,12 +745,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         (a, m)
                     }
                 };
-                let all: u64 = PACKS.iter().map(|p| p.bytes()).sum();
+                let all: u64 = setup_packs().map(|p| p.bytes()).sum();
                 l.space(2.0);
                 l.text(
                     &format!(
                         "All {} come to {}, about {} raw photos' worth. On disk now: the app {}, models {}.",
-                        PACKS.len(),
+                        setup_packs().count(),
                         megabytes(all),
                         (all / 30_000_000).max(1),
                         megabytes(app_b),
@@ -1092,7 +1098,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         Some(Act::PackCancel(id)) => lightcraft_engine::classic_models::cancel(id),
         Some(Act::AllPacks) => {
             st.error = None;
-            for pack in &lightcraft_engine::classic_models::PACKS {
+            for pack in setup_packs() {
                 let have = pack.installed() || (pack.id == "objects" && app.session.segmenter.installed());
                 if !have && let Err(e) = lightcraft_engine::classic_models::start(pack.id) {
                     st.error = Some(e);

@@ -5,9 +5,11 @@
 //!
 //! - **Engines.** `patchmatch` is built in ([`PatchMatch`], always there, seeded). Others are
 //!   registered by id ([`register_engine`]): the LaMa client in `crate::classic_remove_helper` (a Core
-//!   ML helper process, when its model pack is installed) registers `lama`; a diffusion pack can
-//!   register `rorem` later. They all take the same [`FillInput`] and give back pictures in the same
-//!   model domain, so the rest of this module doesn't know which one ran.
+//!   ML helper process, when its model pack is installed) registers `lama`, and the RORem client in
+//!   `crate::classic_remove_rorem` (a diffusion model run by the `lcc-generate` process) registers
+//!   `rorem`. They all take the same [`FillInput`] and give back pictures in the same model domain, so
+//!   the rest of this module doesn't know which one ran. With none asked for, the first of
+//!   [`PREFERENCE`] that can run fills; when it fails, the ones after it do ([`run`]).
 //! - **Generating** ([`Session::remove_generate`]) takes what needs the session now (the source to
 //!   read, the spot, the engine) and runs the rest on its own thread as an Activity task that can be
 //!   cancelled; [`Session::remove_poll`] (from `segment_poll`, every frame) applies finished batches
@@ -38,9 +40,13 @@ pub const VARIATIONS_PER_RUN: usize = 3;
 pub const PATCHMATCH: &str = "patchmatch";
 /// The LaMa engine's id (registered by the helper client when its pack is installed).
 pub const LAMA: &str = "lama";
-/// The engines a person can ask for, in the order `remove.status` lists them. A later diffusion
-/// pack adds its id here and registers itself like LaMa.
-pub const KNOWN_ENGINES: [&str; 2] = [PATCHMATCH, LAMA];
+/// The RORem engine's id (registered by its client when the generative pack is installed).
+pub const ROREM: &str = "rorem";
+/// The engines a person can ask for, in the order `remove.status` lists them.
+pub const KNOWN_ENGINES: [&str; 3] = [PATCHMATCH, LAMA, ROREM];
+/// The engines best first: the default is the first that can run, and a failing one gives way to the
+/// ones after it.
+pub const PREFERENCE: [&str; 3] = [ROREM, LAMA, PATCHMATCH];
 /// The built-in engine's working size (long side, model pixels).
 const PATCHMATCH_EDGE: usize = 512;
 /// Exposure the hole's surroundings are normalized to in the model domain.
@@ -67,6 +73,11 @@ pub struct FillInput<'a> {
     /// The number the first of these variations has among all the spot's batches (batch `g` starts at
     /// `g * VARIATIONS_PER_RUN`): an engine that ignores seeds (LaMa) varies its input by it instead.
     pub first: usize,
+    /// Where an engine that knows how far it is says so: `(done, total)` in its own units.
+    pub progress: &'a (dyn Fn(u64, u64) + Sync),
+    /// Where an engine says what it is doing when that isn't filling (RORem waiting for another run:
+    /// `classic_remove_rorem::WAITING`); empty goes back to the job's own words.
+    pub note: &'a (dyn Fn(&str) + Sync),
 }
 
 /// A fill engine. `fill` returns one picture per seed, the input's size, in the model domain; the
@@ -126,23 +137,27 @@ fn lock_providers() -> std::sync::MutexGuard<'static, Vec<(&'static str, Provide
     PROVIDERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The registered engines, the app's own (LaMa) registered on first use unless something else
+/// The registered engines, the app's own (LaMa, RORem) registered on first use unless something else
 /// registered that id first.
 fn providers() -> std::sync::MutexGuard<'static, Vec<(&'static str, Provider)>> {
     static BUILT_IN: std::sync::Once = std::sync::Once::new();
     #[cfg(not(target_arch = "wasm32"))]
     BUILT_IN.call_once(|| {
-        let taken = lock_providers().iter().any(|(k, _)| *k == LAMA);
-        if !taken {
+        let taken = |id: &str| lock_providers().iter().any(|(k, _)| *k == id);
+        if !taken(LAMA) {
             crate::classic_remove_lama::register();
+        }
+        if !taken(ROREM) {
+            crate::classic_remove_rorem::register();
         }
     });
     lock_providers()
 }
 
-/// The last time an engine failed and the built-in one filled in for it: `(engine, why)`, shown by
-/// `remove.status` so a fallback is never silent.
-static LAST_FAILURE: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Each engine's last failure that another engine filled in for: `(engine, why)`, shown by
+/// `remove.status` so a fallback is never silent. Kept per engine, so RORem failing doesn't hide why
+/// LaMa failed after it.
+static LAST_FAILURE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Make engine `id` available (the LaMa client calls this with [`LAMA`] at start). A later call for
 /// the same id replaces the provider.
@@ -161,13 +176,39 @@ pub fn engine(id: &str) -> Result<Arc<dyn Inpainter>, String> {
     match provider {
         Some(p) => p(),
         None if id == LAMA => Err("The LaMa model pack isn't installed".into()),
+        None if id == ROREM => Err("The Generative Remove (RORem) model pack isn't installed".into()),
         None => Err(format!("no fill engine `{id}`")),
     }
 }
 
-/// The engine used when none is asked for: LaMa when it can run, else the built-in one.
+/// The engine used when none is asked for: the first of [`PREFERENCE`] that can run (RORem, then
+/// LaMa, then the built-in one, which always can).
 pub fn default_engine() -> &'static str {
-    if engine(LAMA).is_ok() { LAMA } else { PATCHMATCH }
+    pick_default(|id| engine(id).is_ok())
+}
+
+/// The first of [`PREFERENCE`] that `can_run` says can run; the built-in one when none of the others can.
+pub fn pick_default(can_run: impl Fn(&str) -> bool) -> &'static str {
+    PREFERENCE.into_iter().find(|id| *id == PATCHMATCH || can_run(id)).unwrap_or(PATCHMATCH)
+}
+
+/// The engines that fill in, in order, when `failed` fails: the ones after it in [`PREFERENCE`]; the
+/// built-in one for an engine not in it.
+pub fn fallback_chain(failed: &str) -> &'static [&'static str] {
+    match PREFERENCE.iter().position(|e| *e == failed) {
+        Some(i) => &PREFERENCE[i + 1..],
+        None => &PREFERENCE[PREFERENCE.len() - 1..],
+    }
+}
+
+/// Engine `id` as the app names it to a person.
+pub fn engine_name(id: &str) -> &str {
+    match id {
+        ROREM => "RORem",
+        LAMA => "LaMa",
+        PATCHMATCH => "the built-in fill",
+        other => other,
+    }
 }
 
 /// Every known engine and whether it can run now (`remove.status`).
@@ -185,7 +226,7 @@ pub fn engines_status() -> Vec<Value> {
                 Ok(e) => json!({"id": id, "available": true, "model": e.model(), "builtIn": id == PATCHMATCH}),
                 Err(why) => json!({"id": id, "available": false, "reason": why, "builtIn": false}),
             };
-            if let Some((_, why)) = failed.as_ref().filter(|(e, _)| e == id) {
+            if let Some((_, why)) = failed.iter().find(|(e, _)| e == id) {
                 row["lastError"] = json!(why);
             }
             row
@@ -425,6 +466,8 @@ pub struct GenJob {
     pub fallback: bool,
     /// Whether the engine was asked for by name (it then stays the spot's: [`GenFill::engine_pinned`]).
     pub pinned: bool,
+    /// The Activity row the engine's progress goes to, if any.
+    pub progress: Option<crate::activity::TaskHandle>,
 }
 
 /// A finished batch.
@@ -442,18 +485,37 @@ pub struct GenDone {
 }
 
 /// Make `job`'s variations and store them in its library. When its engine fails (not cancelled) and
-/// `job.fallback` allows it, the built-in engine makes them instead and [`GenDone::engine`] says so.
+/// `job.fallback` allows it, the engines after it ([`fallback_chain`]: LaMa when it can run, then the
+/// built-in one) make them instead, and [`GenDone::engine`] and [`GenDone::fell_back`] say so.
 pub fn run(mut job: GenJob, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<GenDone, String> {
-    match run_with(&job, cancelled) {
-        Err(why) if job.fallback && why != "cancelled" && job.engine.engine() != PATCHMATCH => {
-            let failed = job.engine.engine().to_string();
-            eprintln!("lightcraft classic: the {failed} fill failed ({why}); filling with the built-in engine");
-            *LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((failed.clone(), why.clone()));
-            job.engine = Arc::new(PatchMatch);
-            run_with(&job, cancelled).map(|d| GenDone { fell_back: Some((failed, why)), ..d })
+    let (failed, why) = match run_with(&job, cancelled) {
+        Err(why) if job.fallback && why != "cancelled" && job.engine.engine() != PATCHMATCH => (job.engine.engine().to_string(), why),
+        r => return r,
+    };
+    let note = |engine: &str, why: &str| {
+        eprintln!("lightcraft classic: the {engine} fill failed ({why}); filling with the next engine");
+        let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+        last.retain(|(e, _)| e != engine);
+        last.push((engine.to_string(), why.to_string()));
+    };
+    note(&failed, &why);
+    for &next in fallback_chain(&failed) {
+        // (one that can't run here is passed over; the built-in one always can)
+        let Ok(e) = engine(next) else { continue };
+        job.engine = e;
+        // the failed engine's progress isn't this one's
+        if let Some(h) = &job.progress {
+            h.progress(0, 0);
+            h.detail(&job_detail(next));
         }
-        r => r,
+        match run_with(&job, cancelled) {
+            // the spot isn't pinned to the engine that filled in: its next Generate picks the best one again
+            Ok(d) => return Ok(GenDone { fell_back: Some((failed, why)), pinned: false, ..d }),
+            Err(w) if w == "cancelled" || next == PATCHMATCH => return Err(w),
+            Err(w) => note(next, &w),
+        }
     }
+    Err(why)
 }
 
 fn run_with(job: &GenJob, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<GenDone, String> {
@@ -501,7 +563,18 @@ fn run_with(job: &GenJob, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<GenDo
     // (v1: the whole context box is readable; crop and lens coverage are not masked yet)
     let valid = vec![true; mw * mh];
     let first = job.generation as usize * VARIATIONS_PER_RUN;
-    let outs = job.engine.fill(&FillInput { image: &model_in, hole: &small_hole, valid: &valid, seeds: &job.seeds, first }, cancelled)?;
+    let progress = |done: u64, total: u64| {
+        if let Some(h) = &job.progress {
+            h.progress(done, total);
+        }
+    };
+    let note = |text: &str| {
+        if let Some(h) = &job.progress {
+            h.detail(if text.is_empty() { job_detail(job.engine.engine()) } else { text.to_string() }.as_str());
+        }
+    };
+    let input = FillInput { image: &model_in, hole: &small_hole, valid: &valid, seeds: &job.seeds, first, progress: &progress, note: &note };
+    let outs = job.engine.fill(&input, cancelled)?;
     if outs.len() != job.seeds.len() || outs.iter().any(|o| (o.w, o.h) != (mw, mh) || o.rgb.len() != mw * mh) {
         return Err(format!("the {} engine gave back pictures of the wrong size", job.engine.engine()));
     }
@@ -531,10 +604,14 @@ fn run_with(job: &GenJob, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<GenDo
     })
 }
 
-/// What the app tells the person when `engine` failed with `why` and the built-in fill was used.
-pub fn fallback_message(engine: &str, why: &str) -> String {
-    let name = if engine == LAMA { "LaMa" } else { engine };
-    format!("{name} couldn't run ({why}), so the built-in fill was used instead.")
+/// What a Generate's Activity row says while engine `id` makes its variations.
+fn job_detail(id: &str) -> String {
+    format!("{VARIATIONS_PER_RUN} variations with {id}")
+}
+
+/// What the app tells the person when `engine` failed with `why` and engine `used` filled instead.
+pub fn fallback_message(engine: &str, why: &str, used: &str) -> String {
+    format!("{} couldn't run ({why}), so {} was used instead.", engine_name(engine), engine_name(used))
 }
 
 /// A batch being made on its own thread (background mode), applied by [`Session::remove_poll`].
@@ -543,6 +620,8 @@ pub(crate) struct Generating {
     pub photo: PhotoId,
     pub uid: u64,
     pub cancel: Arc<AtomicBool>,
+    /// Its Activity row.
+    pub task: u64,
 }
 
 /// `spots[i]` as a generative spot, or why it isn't one.
@@ -596,11 +675,26 @@ impl Session {
         let info = self.source_info(photo);
         genfill::register_library(&library);
         let seeds: Vec<u64> = (0..VARIATIONS_PER_RUN).map(|k| seed(photo, fill.uid, fill.generation, k)).collect();
-        let job =
-            GenJob { photo, uid: fill.uid, generation: fill.generation, spot, settings: d, source, info, engine, seeds, library, gen_source, fallback, pinned };
         let cancel = Arc::new(AtomicBool::new(false));
         let task = self.activity.start("remove", "Generating fill", crate::activity::Cancel::Flag(cancel.clone()));
-        task.detail(&format!("{} variations with {id}", VARIATIONS_PER_RUN));
+        task.detail(&job_detail(&id));
+        let progress = Some(task.handle());
+        let job = GenJob {
+            photo,
+            uid: fill.uid,
+            generation: fill.generation,
+            spot,
+            settings: d,
+            source,
+            info,
+            engine,
+            seeds,
+            library,
+            gen_source,
+            fallback,
+            pinned,
+            progress,
+        };
         if !self.segmenter.background {
             let flag = cancel.clone();
             let done = run(job, &move || flag.load(Ordering::Relaxed));
@@ -609,7 +703,7 @@ impl Session {
             return self.remove_apply(done);
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let (flag, handle) = (cancel.clone(), task.handle());
+        let (flag, handle, task_id) = (cancel.clone(), task.handle(), task.id());
         std::thread::Builder::new()
             .name("classic-remove".into())
             .spawn(move || {
@@ -618,7 +712,7 @@ impl Session {
                 let _ = tx.send(r);
             })
             .map_err(|e| format!("{C}: couldn't start generating: {e}"))?;
-        self.segmenter.generating.push(Generating { rx, photo, uid: fill.uid, cancel });
+        self.segmenter.generating.push(Generating { rx, photo, uid: fill.uid, cancel, task: task_id });
         Ok(json!({"pending": true, "engine": id}))
     }
 
@@ -679,13 +773,13 @@ impl Session {
         });
         let mut changed = false;
         for r in done {
-            let fell = r.as_ref().ok().and_then(|d| d.fell_back.clone());
+            let fell = r.as_ref().ok().and_then(|d| d.fell_back.clone().map(|(from, why)| (from, why, d.engine.clone())));
             match r.and_then(|d| self.remove_apply(d)) {
                 Ok(_) => {
                     changed = true;
                     // a fallback is never silent
-                    if let Some((from, why)) = fell {
-                        messages.push(fallback_message(&from, &why));
+                    if let Some((from, why, used)) = fell {
+                        messages.push(fallback_message(&from, &why, &used));
                     }
                 }
                 Err(e) if e == "cancelled" => {}
@@ -693,6 +787,12 @@ impl Session {
             }
         }
         changed
+    }
+
+    /// The Activity row of the batch being made for `photo`'s spot `uid`, if one is.
+    pub fn remove_task(&self, photo: PhotoId, uid: u64) -> Option<crate::activity::TaskInfo> {
+        let g = self.segmenter.generating.iter().find(|g| g.photo == photo && g.uid == uid)?;
+        self.activity.list().into_iter().find(|k| k.id == g.task)
     }
 
     /// Cancel the batches being made for the active photo's spot `uid` (all of the active photo's with `None`).
@@ -776,7 +876,7 @@ pub(crate) fn specs() -> Vec<crate::cmd::CommandSpec> {
             "Generate",
             [],
             None,
-            "{spot? (the selected spot), engine?: patchmatch|lama} — makes 3 more variations of a generative spot and shows the first new one; in the app it runs in the background ({pending: true}), otherwise it waits → {index, variations, selected}",
+            "{spot? (the selected spot), engine?: patchmatch|lama|rorem} — makes 3 more variations of a generative spot and shows the first new one; in the app it runs in the background ({pending: true}), otherwise it waits → {index, variations, selected}",
             has_active,
             |s, p| {
                 let c = "remove.generate";

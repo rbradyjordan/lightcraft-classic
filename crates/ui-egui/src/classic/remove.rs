@@ -4,8 +4,8 @@
 //! `Reset | Close`. The non-Classic layout keeps its own panel (`panels/right/crop.rs::remove`).
 //!
 //! With Use generative AI on, a stroke painted in Remove mode becomes a generative spot (`spot.add {mode:
-//! "generative"}`, see `panels/detail/retouch.rs`), filled in the background by the best engine installed: LaMa
-//! when its model pack is here, else the built-in fill. A generative spot's Selected sub-panel has its Opacity,
+//! "generative"}`, see `panels/detail/retouch.rs`), filled in the background by the best engine installed: RORem
+//! when the generative pack is here, else LaMa when its pack is, else the built-in fill. A generative spot's Selected sub-panel has its Opacity,
 //! `Variations ← n/N → •••` (Delete Variation), `⊕ Generate` and a row for a fill being made, out of date or
 //! missing. Every change goes through an engine command; this file only reads the session.
 
@@ -35,8 +35,8 @@ fn remove_mode(tool: &str) -> bool {
 /// The `spot.add` mode a stroke paints with in `ctx`'s window: in the Classic shell, Remove becomes a generative
 /// spot while Use generative AI is on.
 pub(crate) fn stroke_mode(app: &LightcraftApp, ctx: &egui::Context, brush: &'static str) -> &'static str {
-    // without the LaMa model the checkbox reads off and strokes are plain Remove spots
-    if app.ui.remove_generative && remove_mode(brush) && crate::classic::shell_on_in(ctx) && engine_in_use().0 == "lama" {
+    // without a model (RORem or LaMa) the checkbox reads off and strokes are plain Remove spots
+    if app.ui.remove_generative && remove_mode(brush) && crate::classic::shell_on_in(ctx) && engine_in_use().0 != "patchmatch" {
         "generative"
     } else {
         brush
@@ -45,10 +45,11 @@ pub(crate) fn stroke_mode(app: &LightcraftApp, ctx: &egui::Context, brush: &'sta
 
 /// The engine generative Remove uses now, as the panel says it: (engine id, plain name).
 fn engine_in_use() -> (&'static str, &'static str) {
-    if lightcraft_engine::classic_remove::default_engine() == lightcraft_engine::classic_remove::LAMA {
-        ("lama", "LaMa, the model pack on this Mac")
-    } else {
-        ("patchmatch", "the built-in fill (patches of the photo around the spot)")
+    use lightcraft_engine::classic_remove::{LAMA, ROREM, default_engine};
+    match default_engine() {
+        ROREM => ("rorem", "RORem, the generative model pack on this Mac"),
+        LAMA => ("lama", "LaMa, the model pack on this Mac"),
+        _ => ("patchmatch", "the built-in fill (patches of the photo around the spot)"),
     }
 }
 
@@ -146,31 +147,37 @@ pub(crate) fn panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     footer(app, ui, &t, interactive, d.spots.len());
 }
 
-/// `☑ Use generative AI (i)`, and `Download…` while the LaMa model pack isn't here (its download's progress and
-/// Cancel while it comes down). Only Remove mode makes generative spots.
+/// `☑ Use generative AI (i)`, and `Download…` (the LaMa pack) while neither model (RORem, LaMa) is here (its
+/// download's progress and Cancel while it comes down). Only Remove mode makes generative spots.
 fn generative_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, interactive: bool, removing: bool) {
     use lightcraft_engine::classic_models::{self as models, State};
     let (engine, name) = engine_in_use();
     egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 2 }).show(ui, |ui| {
         ui.horizontal(|ui| {
-            // generative fill needs the LaMa model: without it the box is off and can't be ticked
-            let lama = engine == "lama";
-            ui.add_enabled_ui(removing && lama, |ui| {
-                let mut on = app.ui.remove_generative && lama;
+            // generative fill needs a model (RORem or LaMa): without one the box is off and can't be ticked
+            let model = engine != "patchmatch";
+            ui.add_enabled_ui(removing && model, |ui| {
+                let mut on = app.ui.remove_generative && model;
                 if crate::panels::right::crop_checkbox(ui, "check:remove.generative", "Use generative AI", &mut on) && interactive {
                     app.ui.remove_generative = on;
                 }
             });
-            let tip = if lama {
+            let tip = if engine == "rorem" {
                 crate::i18n::tr_format!(
-                    "Strokes in Remove mode are filled on this Mac by {name}. Each fill comes as three variations to pick from (LaMa's differ only slightly); Generate makes three more.",
+                    "Strokes in Remove mode are filled on this Mac by {name}, which generates what belongs behind the distraction. A Generate makes three different variations to pick from: about 25 seconds for a small spot and a minute and a half for a large one on an M3 Max, one Generate at a time. RORem is under the CreativeML Open RAIL++-M licence, whose use restrictions apply to what you make with it: {licence}",
+                    name = crate::i18n::tr(name),
+                    licence = lightcraft_engine::classic_models::GENERATE_LICENCE_URL
+                )
+            } else if model {
+                crate::i18n::tr_format!(
+                    "Strokes in Remove mode are filled on this Mac by {name}, at once, from the surroundings. Each fill comes as three variations to pick from (LaMa's differ only slightly); Generate makes three more.",
                     name = crate::i18n::tr(name)
                 )
             } else {
-                crate::i18n::tr("Generative fill needs the LaMa model on this Mac. Until it is downloaded, strokes use the plain Remove.").to_string()
+                crate::i18n::tr("Generative fill needs a model on this Mac: LaMa (Download…, 216 MB) or RORem, the Generative Remove pack in the Setup Assistant (Help menu). Until one is here, strokes use the plain Remove.").to_string()
             };
             info(ui, t, "removeGenerativeInfo", &tip);
-            if engine != "lama" && lightcraft_engine::classic_models::pack("remove").is_some() {
+            if !model && lightcraft_engine::classic_models::pack("remove").is_some() {
                 match models::state("remove") {
                     State::Running { done, total } => {
                         let pct = if total > 0 { done * 100 / total } else { 0 };
@@ -226,10 +233,11 @@ fn selected_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: Ph
             });
         });
         let fill = match sp.mode {
-            SpotMode::Generative => {
-                let engine = sp.generated.as_ref().map_or("", |g| g.engine.as_str());
-                if engine == "lama" { "Generative (LaMa)" } else { "Generative (built-in fill)" }
-            }
+            SpotMode::Generative => match sp.generated.as_ref().map_or("", |g| g.engine.as_str()) {
+                "rorem" => "Generative (RORem)",
+                "lama" => "Generative (LaMa)",
+                _ => "Generative (built-in fill)",
+            },
             SpotMode::Remove => "Remove",
             SpotMode::Fill => "Remove (content-aware)",
             SpotMode::Heal => "Heal",
@@ -293,9 +301,17 @@ fn selected_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, id: Ph
         let running = state == Some(GenState::Pending) && (n > 0 || app.session.activity.any_of(&["remove"]));
         match state {
             Some(GenState::Pending) if running => {
+                // this spot's batch: how far its engine is, when it says (RORem counts its steps), or that it waits
+                // for another Generate to finish
+                let task = app.session.remove_task(id, g.uid);
+                let text = match task {
+                    Some(k) if k.detail == lightcraft_engine::classic_remove_rorem::WAITING => crate::i18n::tr("Waiting for another Generate…").to_string(),
+                    Some(k) if k.total > 0 => crate::i18n::tr_format!("Generating… {}%", k.done.min(k.total) * 100 / k.total),
+                    _ => crate::i18n::tr("Generating…").to_string(),
+                };
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0));
-                    let r = ui.label(egui::RichText::new(crate::i18n::tr("Generating…")).font(t.font(10.0)).color(t.text_dim));
+                    let r = ui.label(egui::RichText::new(text).font(t.font(10.0)).color(t.text_dim));
                     register(ui, "label:removeState", r.rect);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if pill_button(ui, t, "removeCancel", "Cancel", false).clicked() && interactive {
@@ -358,7 +374,10 @@ fn generate_spot(app: &mut LightcraftApp, ui: &egui::Ui, params: serde_json::Val
     match app.run("remove.generate", params) {
         Ok(r) => {
             if let Some(why) = r["fellBack"].as_str() {
-                app.toast(ui.ctx(), crate::i18n::tr_format!("LaMa couldn't run ({why}); the built-in fill made these", why = why));
+                use lightcraft_engine::classic_remove::engine_name;
+                let from = engine_name(r["fellBackFrom"].as_str().unwrap_or_default());
+                let used = engine_name(r["engine"].as_str().unwrap_or_default());
+                app.toast(ui.ctx(), crate::i18n::tr_format!("{from} couldn't run ({why}); {used} made these", from = from, why = why, used = used));
             }
             ui.ctx().request_repaint();
         }

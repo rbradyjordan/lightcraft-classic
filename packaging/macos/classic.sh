@@ -2,6 +2,11 @@
 # LightCraft Classic: assembles "LightCraft Classic.app" (ad-hoc signed, this Mac's architecture) and a
 # drag-to-Applications DMG in dist/. Personal builds only; upstream's package.sh makes the releases.
 # Usage: packaging/macos/classic.sh [--skip-build]
+#   The generative Remove helper (lcc-generate) is built from stable-diffusion.cpp at a pinned commit: the first
+#   build clones it with its submodules into target/sdcpp-src (network, git, CMake), unless SD_CPP_SRC=<checkout of
+#   the pinned commit> names one to build from (read only; see packaging/macos/generate/README.md). When that build
+#   fails the app is made without lcc-generate (generative Remove then uses LaMa or the built-in fill) and a warning
+#   says so.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"; cd "$ROOT"
 [ "${1:-}" = "--skip-build" ] || cargo build --release -p lightcraft -p lightcraft-cli --features lightcraft/rawnind-model
@@ -14,6 +19,16 @@ cp target/release/lightcraft-cli "$APP/Contents/MacOS/lightcraft-cli"
 swiftc -O "$HERE/vision/lcc-vision.swift" -o "$APP/Contents/MacOS/lcc-vision"
 # Remove's fill models (LaMa on Core ML), started by the engine on first use (crates/engine/src/classic_remove_helper.rs)
 swiftc -O "$HERE/remove/lcc-remove.swift" -o "$APP/Contents/MacOS/lcc-remove"
+# Generative Remove's diffusion fill: stable-diffusion.cpp's CLI at the commit pinned in generate/build-sd.sh, built
+# once into target/lcc-generate and reused (crates/engine/src/classic_remove_rorem.rs; generate/README.md). It is
+# optional at run time, so a failed build leaves it out with a warning instead of stopping the DMG.
+if bash "$HERE/generate/build-sd.sh" "$ROOT/target/lcc-generate"; then
+    cp "$ROOT/target/lcc-generate/sd-cli" "$APP/Contents/MacOS/lcc-generate"
+    mkdir -p "$APP/Contents/Resources/Licenses/stable-diffusion.cpp"
+    cp "$ROOT/target/lcc-generate/licenses/"* "$APP/Contents/Resources/Licenses/stable-diffusion.cpp/"
+else
+    echo "classic.sh: warning: lcc-generate didn't build (see above), so this app has no RORem fill; set SD_CPP_SRC to a checkout of the pinned stable-diffusion.cpp to build it offline" >&2
+fi
 # the launch window (apps/lightcraft/src/classic_splash.rs)
 swiftc -O "$HERE/splash/lcc-splash.swift" -o "$APP/Contents/MacOS/lcc-splash"
 mkdir -p "$APP/Contents/Resources/splash"; cp "$HERE"/splash/photos/*.jpg "$APP/Contents/Resources/splash/"
@@ -28,6 +43,7 @@ xattr -cr "$APP"
 codesign --force --sign - --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/lightcraft-cli"
 codesign --force --sign - "$APP/Contents/MacOS/lcc-vision"
 codesign --force --sign - "$APP/Contents/MacOS/lcc-remove"
+[ ! -f "$APP/Contents/MacOS/lcc-generate" ] || codesign --force --sign - "$APP/Contents/MacOS/lcc-generate"
 codesign --force --sign - "$APP/Contents/MacOS/lcc-splash"
 codesign --force --sign - --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict "$APP"

@@ -28,10 +28,13 @@ pub struct Pack {
     /// Whose it is and under which terms.
     pub terms: &'static str,
     pub files: &'static [File],
+    /// Written to `NOTICE.txt` in the pack's folder once every file is in place: the licences, with links, that
+    /// travel with the weights (`None`: nothing to pass on).
+    pub notice: Option<&'static str>,
 }
 
 
-pub const PACKS: [Pack; 4] = [
+pub const PACKS: [Pack; 5] = [
     Pack {
         id: "objects",
         dir: "sam2",
@@ -48,6 +51,7 @@ pub const PACKS: [Pack; 4] = [
             },
             File { folder: "", name: "config.json", size: 5705, sha256: None, url: "https://huggingface.co/facebook/sam2.1-hiera-base-plus/resolve/main/config.json" },
         ],
+        notice: None,
     },
     Pack {
         id: "scene",
@@ -71,6 +75,7 @@ pub const PACKS: [Pack; 4] = [
                 url: "https://huggingface.co/nvidia/segformer-b2-finetuned-ade-512-512/resolve/main/config.json",
             },
         ],
+        notice: None,
     },
     Pack {
         id: "depth",
@@ -101,6 +106,7 @@ pub const PACKS: [Pack; 4] = [
                 url: "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage/Manifest.json",
             },
         ],
+        notice: None,
     },
     // the Remove tool's fill model, run by the `lcc-remove` helper (`classic_remove_lama`); the package keeps its
     // folder layout so Core ML can load `<pack>/LaMa.mlpackage`. The files are pinned to one revision of the
@@ -134,8 +140,79 @@ pub const PACKS: [Pack; 4] = [
                 url: "https://huggingface.co/mlboydaisuke/LaMa-CoreML/resolve/5ed76e3799ab4cad31381750d29880c267477e18/LaMa.mlpackage/Manifest.json",
             },
         ],
+        notice: None,
+    },
+    // generative Remove's diffusion tier (`classic_remove_rorem`): RORem's SDXL inpainting UNet as a 4-bit GGUF, with
+    // the SDXL inpainting VAE and text encoders, run by `lcc-generate` (stable-diffusion.cpp). Flat in the pack's
+    // folder under the names the engine looks for; every file pinned to one revision and its SHA-256.
+    Pack {
+        id: "generate",
+        dir: "generate",
+        title: "Generative Remove (RORem)",
+        gives: "Generates what belongs behind a distraction.",
+        // (the licence's link is shown before the download: its use restrictions pass on to the person)
+        terms: "Apache 2.0 and Open RAIL++-M, whose use restrictions apply: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md",
+        files: &[
+            File {
+                folder: "",
+                name: "rorem-mixed-unet-q4_K.gguf",
+                size: 2_024_141_794,
+                sha256: Some("f62820f13a14485c50fe03daf5ce29ad5bf14b82d0d508764eee9b50fb5a5f2c"),
+                url: "https://huggingface.co/mayocream/RORem-mixed-GGUF/resolve/62c75b3e6f078a19e2698b0f677e8a4aa4c9ea56/rorem-mixed-unet-q4_K.gguf",
+            },
+            File {
+                folder: "",
+                name: "sdxl-version-marker.safetensors",
+                size: 106,
+                sha256: Some("a15a362374a741646d33589fb3269cbbe7639d2f71d3c866f4ee78b7f36af196"),
+                url: "https://huggingface.co/mayocream/RORem-mixed-GGUF/resolve/62c75b3e6f078a19e2698b0f677e8a4aa4c9ea56/sdxl-version-marker.safetensors",
+            },
+            File {
+                folder: "",
+                name: "vae.fp16.safetensors",
+                size: 167_335_338,
+                sha256: Some("4ad62825e5c8b31eefb77355ba6693785619bf7d669d9b1a6fd9f19dec6d65b3"),
+                url: "https://huggingface.co/diffusers/stable-diffusion-xl-1.0-inpainting-0.1/resolve/115134f363124c53c7d878647567d04daf26e41e/vae/diffusion_pytorch_model.fp16.safetensors",
+            },
+            File {
+                folder: "",
+                name: "clip_l.fp16.safetensors",
+                size: 246_144_867,
+                sha256: Some("fc83cf401d930147807e7c44021c164bcc5508c9d4cc0ff35f4e354685ca9cd0"),
+                url: "https://huggingface.co/diffusers/stable-diffusion-xl-1.0-inpainting-0.1/resolve/115134f363124c53c7d878647567d04daf26e41e/text_encoder/model.fp16.safetensors",
+            },
+            File {
+                folder: "",
+                name: "clip_g.fp16.safetensors",
+                size: 1_389_382_884,
+                sha256: Some("a8622bd41f8d359df484fdf9de091edb9337a2fd747f0a5c9c320a62e24d1fd3"),
+                url: "https://huggingface.co/diffusers/stable-diffusion-xl-1.0-inpainting-0.1/resolve/115134f363124c53c7d878647567d04daf26e41e/text_encoder_2/model.fp16.safetensors",
+            },
+        ],
+        notice: Some(GENERATE_NOTICE),
     },
 ];
+
+/// The CreativeML Open RAIL++-M licence the generative pack's weights come under: its use restrictions are passed on
+/// to whoever uses them, so the app shows this before the download and where RORem is used.
+pub const GENERATE_LICENCE_URL: &str = "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md";
+
+/// What the generative pack's folder says about its weights' licences.
+const GENERATE_NOTICE: &str = "Generative Remove (RORem), as downloaded by LightCraft Classic.
+
+rorem-mixed-unet-q4_K.gguf, sdxl-version-marker.safetensors
+  RORem by LetsThink, Apache License 2.0: https://huggingface.co/LetsThink/RORem
+  GGUF conversion: https://huggingface.co/mayocream/RORem-mixed-GGUF (its model card lists the openrail++ licence:
+  CreativeML Open RAIL++-M, below)
+  RORem is fine-tuned from Stable Diffusion XL Inpainting 0.1, whose licence and use restrictions apply to it too.
+
+vae.fp16.safetensors, clip_l.fp16.safetensors, clip_g.fp16.safetensors
+  Stable Diffusion XL Inpainting 0.1, CreativeML Open RAIL++-M License:
+  https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md
+  The licence's use restrictions (its Attachment A) apply to everyone who uses these weights, including through this app.
+
+They are run by stable-diffusion.cpp (MIT License): https://github.com/leejet/stable-diffusion.cpp
+";
 
 impl Pack {
     /// Bytes to fetch.
@@ -254,6 +331,12 @@ pub fn start(id: &str) -> Result<(), String> {
             // a Core ML package compiled for an earlier copy of the model is made again
             let _ = std::fs::remove_dir_all(dir.join("DepthAnythingV2SmallF16.mlmodelc"));
             let _ = std::fs::remove_dir_all(dir.join("compiled"));
+            // the licences that travel with the weights
+            if let Some(text) = pack.notice
+                && let Err(e) = std::fs::write(dir.join("NOTICE.txt"), text)
+            {
+                return set(State::Failed(format!("couldn't write the licence notice in {}: {e}", dir.display())));
+            }
             set(State::Idle);
         })
         .map(|_| ())

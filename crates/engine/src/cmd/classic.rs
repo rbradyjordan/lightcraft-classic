@@ -47,7 +47,7 @@ fn status(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn download(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "classic.models.download";
-    let which = str_param(p, "pack").ok_or_else(|| bad(C, "missing pack (objects, scene, depth, remove or all)"))?;
+    let which = str_param(p, "pack").ok_or_else(|| bad(C, "missing pack (objects, scene, depth, remove, generate or all)"))?;
     let mut started = Vec::new();
     for pack in PACKS.iter().filter(|k| which == "all" || k.id == which) {
         if !pack.installed() {
@@ -56,7 +56,7 @@ fn download(_: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if which != "all" && models::pack(which).is_none() {
-        return Err(bad(C, format!("no pack `{which}` (objects, scene, depth, remove or all)")));
+        return Err(bad(C, format!("no pack `{which}` (objects, scene, depth, remove, generate or all)")));
     }
     Ok(json!({"started": started, "note": "Downloads run in the background; classic.status reports progress."}))
 }
@@ -144,7 +144,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} → {models: [{id, title, bytes, state: installed|notInstalled|downloading|failed, progress?}], masks: {subjectPeopleBackground, skyAndLandscape, landscapeClasses}, lensBlurDepth, disk: {appBytes, modelBytes}, photos}: which intelligent features work here; everything runs on this computer",
             always, status),
         cmd!(query "classic.models.download", "Download Intelligent Features", [], None,
-            "{pack: objects|scene|depth|all}: fetch a model pack in the background (objects: SAM 2.1 for Select Objects, 323 MB; scene: Sky and Landscape masks, 110 MB; depth: Lens Blur depth, 50 MB) → {started}",
+            "{pack: objects|scene|depth|remove|generate|all}: fetch a model pack in the background (objects: SAM 2.1 for Select Objects, 323 MB; scene: Sky and Landscape masks, 110 MB; depth: Lens Blur depth, 50 MB; remove: LaMa for generative Remove, 216 MB; generate: RORem for generative Remove, 3.8 GB; NOTICE.txt in its folder lists the licences) → {started}",
             always, download),
         cmd!(query "classic.models.cancel", "Cancel Download", [], None, "{pack}", always, |_, p| {
             let id = str_param(p, "pack").ok_or_else(|| bad("classic.models.cancel", "missing pack"))?;

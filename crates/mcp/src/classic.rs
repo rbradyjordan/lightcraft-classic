@@ -91,10 +91,10 @@ pub fn tools() -> Vec<Value> {
         tool(
             "intelligent_features",
             "Intelligent features",
-            "List LightCraft Classic's model packs (objects: Select Objects, 323 MB; scene: Sky and Landscape masks, 110 MB; depth: Lens Blur depth, 50 MB) or download one. Downloads come from Hugging Face over HTTPS, run in the background, and the models then run only on the owner's computer. Ask the owner before downloading.",
+            "List LightCraft Classic's model packs (objects: Select Objects, 323 MB; scene: Sky and Landscape masks, 110 MB; depth: Lens Blur depth, 50 MB; remove: LaMa, the fast fill for generative Remove, 216 MB; generate: RORem, the diffusion fill for generative Remove, 3.8 GB, under the CreativeML Open RAIL++-M licence's use restrictions) or download one. Downloads come from Hugging Face over HTTPS, run in the background, and the models then run only on the owner's computer. Ask the owner before downloading.",
             json!({
                 "action": {"type": "string", "enum": ["status", "download", "cancel"], "description": "Default status"},
-                "pack": {"type": "string", "enum": ["objects", "scene", "depth", "all"], "description": "For download and cancel"}
+                "pack": {"type": "string", "enum": ["objects", "scene", "depth", "remove", "generate", "all"], "description": "For download and cancel"}
             }),
             &[],
         ),
@@ -171,7 +171,7 @@ pub fn call(b: &mut dyn Backend, name: &str, args: &Value) -> Option<ToolResult>
             ("status", _) => ToolResult::from(exec(b, "classic.status", json!({})).map(|v| json!({"models": v["models"], "disk": v["disk"], "runsLocally": v["runsLocally"]}))),
             ("download", Some(pack)) => ToolResult::from(exec(b, "classic.models.download", json!({"pack": pack}))),
             ("cancel", Some(pack)) if pack != "all" => ToolResult::from(exec(b, "classic.models.cancel", json!({"pack": pack})).map(|_| json!({"cancelled": pack}))),
-            ("download" | "cancel", _) => ToolResult::error("give `pack`: objects, scene or depth (download also takes all)"),
+            ("download" | "cancel", _) => ToolResult::error("give `pack`: objects, scene, depth, remove or generate (download also takes all)"),
             (other, _) => ToolResult::error(format!("no action `{other}`: status, download or cancel")),
         },
         "lightroom_import" => match s("what").unwrap_or("find") {

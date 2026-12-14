@@ -96,6 +96,8 @@ pub mod classic_remove;
 pub mod classic_remove_helper;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod classic_remove_lama;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod classic_remove_rorem;
 pub mod classic_cards;
 pub mod classic_connect;
 pub mod classic_import;

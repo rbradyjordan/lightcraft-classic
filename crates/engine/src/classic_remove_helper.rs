@@ -1006,7 +1006,7 @@ fn resample(src: &[f32], sw: usize, sh: usize, ch: usize, dw: usize, dh: usize) 
 /// Fills the pixels of `img` (`w x h`, `ch` channels) where `known` is false with their mirror image across the
 /// nearest known pixel (a reflection at a straight edge; the nearest known pixel itself where the mirror point isn't
 /// known). Every copied value comes from a known pixel. False when nothing is known.
-fn mirror_fill(img: &mut [f32], w: usize, h: usize, ch: usize, known: &[bool]) -> bool {
+pub(crate) fn mirror_fill(img: &mut [f32], w: usize, h: usize, ch: usize, known: &[bool]) -> bool {
     let n = w * h;
     let mut nearest = vec![usize::MAX; n];
     let mut queue = VecDeque::new();
@@ -1045,7 +1045,7 @@ fn mirror_fill(img: &mut [f32], w: usize, h: usize, ch: usize, known: &[bool]) -
 }
 
 /// Grows the true pixels of `mask` (`w x h`) by `r` pixels each way (a square).
-fn grow(mask: &mut [bool], w: usize, h: usize, r: usize) {
+pub(crate) fn grow(mask: &mut [bool], w: usize, h: usize, r: usize) {
     if r == 0 {
         return;
     }

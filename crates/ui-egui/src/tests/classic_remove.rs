@@ -129,12 +129,12 @@ fn the_classic_remove_panel_has_lightroom_classics_rows_per_mode() {
     assert_eq!(h.app.ui.tool, "remove");
     assert!(!has_like(&h, "removeFeather") && !has_like(&h, "removeOpacity"), "Remove shows neither");
     assert!(has_like(&h, "removeSize"), "Size is there in every mode");
-    // Use generative AI is a Remove-mode switch that needs the LaMa model: without it the box stays off
-    // (and strokes are plain Remove spots)
-    let lama = lightcraft_engine::classic_remove::default_engine() == lightcraft_engine::classic_remove::LAMA;
+    // Use generative AI is a Remove-mode switch that needs a model (RORem or LaMa): without one the box stays
+    // off (and strokes are plain Remove spots)
+    let model = lightcraft_engine::classic_remove::default_engine() != lightcraft_engine::classic_remove::PATCHMATCH;
     click(&mut h, "check:remove.generative");
-    assert_eq!(h.app.ui.remove_generative, lama, "the box turns it on only with the model");
-    if !lama {
+    assert_eq!(h.app.ui.remove_generative, model, "the box turns it on only with a model");
+    if !model {
         pointer(&mut h, "down", 0.5, 0.5);
         pointer(&mut h, "up", 0.5, 0.5);
         assert!(spots(&h).iter().all(|sp| sp.mode != SpotMode::Generative), "without the model a stroke isn't generative");

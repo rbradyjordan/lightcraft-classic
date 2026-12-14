@@ -208,12 +208,122 @@ fn a_failing_model_gives_way_to_the_built_in_fill_and_says_so() {
     assert!(e.to_string().contains("helper quit"), "{e}");
 }
 
+/// RORem failing, standing in for the diffusion helper crashing or its files being unreadable.
+struct BrokenRorem;
+
+impl classic_remove::Inpainter for BrokenRorem {
+    fn engine(&self) -> &str {
+        classic_remove::ROREM
+    }
+    fn model(&self) -> Option<lightcraft_develop::GenModelPin> {
+        Some(crate::classic_remove_rorem::model_pin(false))
+    }
+    fn working_edge(&self) -> usize {
+        crate::classic_remove_rorem::LARGE
+    }
+    fn fill(&self, _: &classic_remove::FillInput<'_>, _: &(dyn Fn() -> bool + Sync)) -> Result<Vec<ModelImage>, String> {
+        Err("the helper stopped (exit status: 1)".into())
+    }
+}
+
+/// When RORem fails, the next engine that can run here (LaMa, else the built-in fill) makes the variations,
+/// and what the person is told names RORem and the engine that filled in.
+#[test]
+fn a_failing_rorem_gives_way_to_the_next_engine_and_names_both() {
+    // (registered under its own id, so the real `rorem` the other tests see is left alone)
+    classic_remove::register_engine("test-broken-rorem", || Ok(std::sync::Arc::new(BrokenRorem)));
+    let (_dir, mut s) = setup("rorem-fallback");
+    s.execute("spot.add", &json!({"mode": "generative", "engine": "test-broken-rorem", "generate": false, "points": [[0.5, 0.5]], "size": 0.06}))
+        .unwrap();
+    let r = s.execute("remove.generate", &json!({})).unwrap();
+    assert_eq!(r["fellBackFrom"], "rorem", "{r}");
+    let used = r["engine"].as_str().unwrap_or_default().to_string();
+    assert!(classic_remove::fallback_chain(classic_remove::ROREM).contains(&used.as_str()), "{r}");
+    assert_eq!(fill(&s).variations.len(), 3);
+    let said = classic_remove::fallback_message("rorem", r["fellBack"].as_str().unwrap_or_default(), &used);
+    assert!(said.contains("RORem") && said.contains(classic_remove::engine_name(&used)), "{said}");
+    // the spot isn't pinned to the engine that filled in: its next Generate picks the best one that can run again
+    assert!(!fill(&s).engine_pinned, "{:?}", fill(&s));
+}
+
+/// With nothing asked for, the best engine that can run fills: RORem, then LaMa, then the built-in one; a
+/// failing one gives way only to the ones after it.
+#[test]
+fn the_default_engine_is_the_best_one_that_can_run() {
+    use classic_remove::{LAMA, PATCHMATCH, ROREM, fallback_chain, pick_default};
+    assert_eq!(pick_default(|_| true), ROREM);
+    assert_eq!(pick_default(|id| id != ROREM), LAMA);
+    assert_eq!(pick_default(|id| id == ROREM), ROREM);
+    assert_eq!(pick_default(|_| false), PATCHMATCH);
+    assert_eq!(fallback_chain(ROREM), [LAMA, PATCHMATCH]);
+    assert_eq!(fallback_chain(LAMA), [PATCHMATCH]);
+    assert!(fallback_chain(PATCHMATCH).is_empty());
+}
+
+/// With `LIGHTCRAFT_GENERATE_HELPER` (a built stable-diffusion.cpp `sd-cli`) and `LIGHTCRAFT_GENERATE_MODEL_DIR`
+/// (the generative pack's five files) set, a spot filled with RORem gets three different variations in one
+/// helper run, pinned to the test model, and the disc is gone. Skipped otherwise (the 3.8 GB pack is downloaded
+/// only when its owner asks). `LIGHTCRAFT_GENERATE_TEST_OUT` keeps the export there to look at.
+#[test]
+fn with_the_rorem_model_a_generate_makes_three_different_fills() {
+    if std::env::var_os("LIGHTCRAFT_GENERATE_HELPER").is_none() || std::env::var_os("LIGHTCRAFT_GENERATE_MODEL_DIR").is_none() {
+        lightcraft_testkit::skip!(Model, "set LIGHTCRAFT_GENERATE_HELPER and LIGHTCRAFT_GENERATE_MODEL_DIR to run RORem");
+        return;
+    }
+    let (_dir, mut s) = setup("rorem");
+    let id = s.active().unwrap();
+    assert!(classic_remove::engine(classic_remove::ROREM).is_ok(), "{:?}", classic_remove::engine(classic_remove::ROREM).err());
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": W, "height": H}));
+    let before = red_excess(&export_photo(&mut s, id, &o, 1).unwrap().bytes);
+    // the helper's step lines reach the Generate's Activity row through its piped output
+    let (activity, stop) = (s.activity.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let watch = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut seen = (0, 0);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(k) = activity.list().into_iter().find(|k| k.kind == "remove" && k.total > 0) {
+                    seen = seen.max((k.done, k.total));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            seen
+        })
+    };
+    let started = std::time::Instant::now();
+    let r = s.execute("spot.add", &json!({"mode": "generative", "engine": "rorem", "points": [[0.5, 0.5]], "size": 0.06})).unwrap();
+    eprintln!("RORem: three variations in {:.1} s", started.elapsed().as_secs_f64());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (done, total) = watch.join().unwrap();
+    eprintln!("RORem progress seen: {done}/{total}");
+    assert!(total > 0 && done > 0, "the steps were counted: {done}/{total}");
+    assert!(r["generate"]["fellBack"].is_null(), "{r}");
+    let g = fill(&s);
+    assert_eq!((g.engine.as_str(), g.variations.len(), g.state), ("rorem", 3, GenState::Ready));
+    let pin = g.model.clone().unwrap_or_default();
+    assert_eq!((pin.pack.as_str(), pin.version.as_str(), pin.sha256.is_empty()), ("generate", crate::classic_remove_rorem::OVERRIDE_VERSION, true));
+    let blobs: HashSet<&str> = g.variations.iter().map(|v| v.blob.as_str()).collect();
+    assert_eq!(blobs.len(), 3, "each seed gives a different fill");
+    let mut shown = Vec::new();
+    for k in 0..3 {
+        s.execute("remove.selectVariation", &json!({"index": k})).unwrap();
+        let bytes = export_photo(&mut s, id, &o, 1).unwrap().bytes;
+        if let Some(out) = std::env::var_os("LIGHTCRAFT_GENERATE_TEST_OUT").map(PathBuf::from) {
+            let _ = std::fs::create_dir_all(&out);
+            let _ = std::fs::write(out.join(format!("rorem-variation-{k}.png")), &bytes);
+        }
+        shown.push(red_excess(&bytes));
+    }
+    eprintln!("red excess before {before:.3}, after {shown:?}");
+    assert!(shown.iter().all(|r| *r < before * 0.5), "the red disc is gone from every variation: {before} -> {shown:?}");
+}
+
 /// Without the LaMa model on disk (or its helper), the spot is filled by the built-in engine and
 /// `remove.status` says why LaMa isn't used.
 #[test]
 fn without_the_lama_model_the_built_in_fill_is_used_and_status_says_why() {
-    if classic_remove::engine(classic_remove::LAMA).is_ok() {
-        return; // the model and helper are here (`with_the_lama_model_…` covers that)
+    if classic_remove::engine(classic_remove::LAMA).is_ok() || classic_remove::engine(classic_remove::ROREM).is_ok() {
+        return; // a model and its helper are here (`with_the_lama_model_…` and `with_the_rorem_model_…` cover that)
     }
     let (_dir, mut s) = setup("no-model");
     assert_eq!(classic_remove::default_engine(), classic_remove::PATCHMATCH);
@@ -227,8 +337,8 @@ fn without_the_lama_model_the_built_in_fill_is_used_and_status_says_why() {
 }
 
 /// With `LIGHTCRAFT_REMOVE_MODEL` (a LaMa.mlpackage) and `LIGHTCRAFT_REMOVE_HELPER` (a built `lcc-remove`) set,
-/// the default fill is LaMa through the helper: three distinct stored variations and the disc gone. Skipped
-/// otherwise (the model is downloaded only when its owner asks).
+/// LaMa fills through the helper: three distinct stored variations and the disc gone; it is the default unless
+/// RORem can run too (RORem comes first). Skipped otherwise (the model is downloaded only when its owner asks).
 #[test]
 fn with_the_lama_model_the_default_fill_is_lama() {
     if std::env::var_os("LIGHTCRAFT_REMOVE_MODEL").is_none() || std::env::var_os("LIGHTCRAFT_REMOVE_HELPER").is_none() {
@@ -237,8 +347,11 @@ fn with_the_lama_model_the_default_fill_is_lama() {
     }
     let (_dir, mut s) = setup("lama");
     let id = s.active().unwrap();
-    assert_eq!(classic_remove::default_engine(), classic_remove::LAMA, "{:?}", classic_remove::engine(classic_remove::LAMA).err());
-    let r = s.execute("spot.add", &json!({"mode": "generative", "points": [[0.5, 0.5]], "size": 0.06})).unwrap();
+    use classic_remove::{LAMA, ROREM, engine, pick_default};
+    assert!(engine(LAMA).is_ok(), "{:?}", engine(LAMA).err());
+    // the best engine that can run here, RORem (whether or not its pack is here too) left out
+    assert_eq!(pick_default(|id| id != ROREM && engine(id).is_ok()), LAMA);
+    let r = s.execute("spot.add", &json!({"mode": "generative", "engine": "lama", "points": [[0.5, 0.5]], "size": 0.06})).unwrap();
     assert!(r["generate"]["fellBack"].is_null(), "{r}");
     let g = fill(&s);
     assert_eq!((g.engine.as_str(), g.variations.len()), ("lama", 3));
