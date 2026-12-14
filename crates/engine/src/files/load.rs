@@ -313,6 +313,8 @@ fn load_bytes_now(
                 decode_tables,
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
+                // (and the photo's source: `media::source_info`)
+                gen_source: None,
             },
             used_reduced,
         ));

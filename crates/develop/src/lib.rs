@@ -292,6 +292,9 @@ impl DevelopSettings {
 mod tests_process;
 
 #[cfg(test)]
+mod tests_genfill;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

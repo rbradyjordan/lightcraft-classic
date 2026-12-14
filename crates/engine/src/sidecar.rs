@@ -411,6 +411,10 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         }
         None => return false,
     };
+    // a sidecar can come from another photo (copied beside it, or imported with it): generative
+    // fills that aren't already this photo's own start over rather than show another frame's pixels
+    let mut develop = develop;
+    crate::classic_remove::rebind_foreign(p, &p.develop.clone(), &mut develop);
     if develop == *p.develop {
         return false;
     }

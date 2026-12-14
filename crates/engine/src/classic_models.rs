@@ -31,7 +31,7 @@ pub struct Pack {
 }
 
 
-pub const PACKS: [Pack; 3] = [
+pub const PACKS: [Pack; 4] = [
     Pack {
         id: "objects",
         dir: "sam2",
@@ -99,6 +99,39 @@ pub const PACKS: [Pack; 3] = [
                 size: 617,
                 sha256: Some("2883ae290c48fe916dc5ececac03a7d847fa277165a49ef5652fa1d2b9cb55f7"),
                 url: "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage/Manifest.json",
+            },
+        ],
+    },
+    // the Remove tool's fill model, run by the `lcc-remove` helper (`classic_remove_lama`); the package keeps its
+    // folder layout so Core ML can load `<pack>/LaMa.mlpackage`. The files are pinned to one revision of the
+    // repository (the hashes are that revision's).
+    Pack {
+        id: "remove",
+        dir: "remove",
+        title: "Remove with generative AI",
+        gives: "Paint over a distraction and LaMa, a fast fill model, fills it in from its surroundings.",
+        terms: "LaMa by Samsung AI, Core ML build by mlboydaisuke, Apache 2.0",
+        files: &[
+            File {
+                folder: "LaMa.mlpackage/Data/com.apple.CoreML/weights",
+                name: "weight.bin",
+                size: 215_544_960,
+                sha256: Some("d0541f6044a94cd4982bfdac074fc1ccfe11d8f1f590c299d6b5071b501fc184"),
+                url: "https://huggingface.co/mlboydaisuke/LaMa-CoreML/resolve/5ed76e3799ab4cad31381750d29880c267477e18/LaMa.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+            },
+            File {
+                folder: "LaMa.mlpackage/Data/com.apple.CoreML",
+                name: "model.mlmodel",
+                size: 1_101_809,
+                sha256: Some("06a100ef99e0fd16326a3a8c4a687d13f7b26f544ea906a75338932d8554f953"),
+                url: "https://huggingface.co/mlboydaisuke/LaMa-CoreML/resolve/5ed76e3799ab4cad31381750d29880c267477e18/LaMa.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+            },
+            File {
+                folder: "LaMa.mlpackage",
+                name: "Manifest.json",
+                size: 617,
+                sha256: Some("c814fff3cedf827c044094545ef80b0280b6cb8dd0e5c0bcf69fd31921191e58"),
+                url: "https://huggingface.co/mlboydaisuke/LaMa-CoreML/resolve/5ed76e3799ab4cad31381750d29880c267477e18/LaMa.mlpackage/Manifest.json",
             },
         ],
     },
@@ -220,6 +253,7 @@ pub fn start(id: &str) -> Result<(), String> {
             }
             // a Core ML package compiled for an earlier copy of the model is made again
             let _ = std::fs::remove_dir_all(dir.join("DepthAnythingV2SmallF16.mlmodelc"));
+            let _ = std::fs::remove_dir_all(dir.join("compiled"));
             set(State::Idle);
         })
         .map(|_| ())

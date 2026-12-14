@@ -18,7 +18,7 @@ mod keywords;
 
 // (LightCraft Classic's Crop & Straighten panel reads them too)
 pub(crate) use crop::{ASPECT_PRESETS, aspect_label};
-pub(crate) use crop::tool_overlay_options;
+pub(crate) use crop::{crop_checkbox, tool_overlay_options};
 use crop::{crop, red_eye, remove};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};

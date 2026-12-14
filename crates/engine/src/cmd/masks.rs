@@ -977,6 +977,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         feather: base.feather,
                         opacity: 100.0,
                         source_offset: None,
+                        generated: None,
                     };
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
@@ -1034,6 +1035,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         feather: base.feather,
                         opacity: 100.0,
                         source_offset: None,
+                        generated: None,
                     };
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
@@ -1047,7 +1049,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Remove Spot",
             [],
             None,
-            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot; returns {index}",
+            "{mode?: remove|heal|clone|fill (content-aware)|generative, points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby), engine?: patchmatch|lama (generative; default: the best installed), generate?: bool (generative, default true: make its first variations, as remove.generate)} — selects the new spot; returns {index, generate?: what remove.generate returned}",
             has_active,
             |s, p| {
                 let mode: SpotMode =
@@ -1070,9 +1072,28 @@ pub fn specs() -> Vec<CommandSpec> {
                     feather: f64_or(p, "feather", d.feather).clamp(0.0, 100.0),
                     opacity: f64_or(p, "opacity", d.opacity).clamp(0.0, 100.0),
                     source_offset: point(p, "source"),
+                    generated: None,
                 };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                if spot.source_offset.is_none() && spot.mode != SpotMode::Fill {
+                let generative = spot.mode == SpotMode::Generative;
+                let asked = p.get("engine").and_then(Value::as_str).filter(|e| !e.is_empty());
+                if generative {
+                    // checked before the spot is added, so a spot that can't be filled isn't left behind
+                    if !s.library.as_ref().is_some_and(|l| l.on_disk) {
+                        return Err(bad("spot.add", "generated fills are kept in the library folder, and no library on disk is open"));
+                    }
+                    // filled by an engine, not from a source: a stand-in renders until its variations are made
+                    let engine = asked.map_or_else(|| crate::classic_remove::default_engine().to_string(), str::to_string);
+                    crate::classic_remove::engine(&engine).map_err(|e| bad("spot.add", e))?;
+                    spot.source_offset = None;
+                    spot.generated = Some(lightcraft_develop::GenFill {
+                        uid: crate::classic_remove::new_spot_uid(id, &dd),
+                        engine,
+                        engine_pinned: asked.is_some(),
+                        state: lightcraft_develop::GenState::Pending,
+                        ..Default::default()
+                    });
+                } else if spot.source_offset.is_none() && spot.mode != SpotMode::Fill {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }
@@ -1080,6 +1101,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let n = dd.spots.len();
                 s.set_develop(id, dd, "Remove")?;
                 s.active_spot = Some(n - 1);
+                if generative && p.get("generate").and_then(Value::as_bool) != Some(false) {
+                    // the spot is added (undo removes it) even when its fill then fails: the result says why
+                    let made = s.remove_generate(n - 1, asked).unwrap_or_else(|e| json!({"error": e}));
+                    return Ok(json!({"index": n - 1, "generate": made}));
+                }
                 Ok(json!({"index": n - 1}))
             }
         ),
@@ -1106,8 +1132,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
                     None => None,
                 };
+                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let uid = s.develop_of(id).map(|d| crate::classic_remove::new_spot_uid(id, &d)).unwrap_or(1);
                 spots_edit(s, c, "Edit Spot", |spots| {
                     let sp = &mut spots[i];
+                    let shape = lightcraft_pipeline::genfill::shape_key(sp);
                     if let Some(d) = point(p, "move") {
                         sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
                         // the source moves along (its offset is relative to the target)
@@ -1128,8 +1157,26 @@ pub fn specs() -> Vec<CommandSpec> {
                     if let Some(v) = p.get("opacity").and_then(Value::as_f64) {
                         sp.opacity = v.clamp(0.0, 100.0);
                     }
-                    if let Some(m) = mode {
+                    if let Some(m) = mode
+                        && m != sp.mode
+                    {
+                        // a spot made generative needs its own fill (a uid, then a Generate); one that stops
+                        // being generative drops its fill (undo brings it back)
+                        sp.generated = (m == SpotMode::Generative).then(|| lightcraft_develop::GenFill {
+                            uid,
+                            state: lightcraft_develop::GenState::Pending,
+                            ..Default::default()
+                        });
+                        if m == SpotMode::Generative {
+                            sp.source_offset = None;
+                        }
                         sp.mode = m;
+                    }
+                    // a generative spot moved or resized no longer matches its fill: the stand-in renders
+                    // until a Generate refills it (the app queues one)
+                    let refill = sp.mode == SpotMode::Generative && lightcraft_pipeline::genfill::shape_key(sp) != shape;
+                    if refill && let Some(g) = sp.generated.as_mut().filter(|g| !g.variations.is_empty()) {
+                        g.state = lightcraft_develop::GenState::NeedsUpdate;
                     }
                     Ok(())
                 })?;

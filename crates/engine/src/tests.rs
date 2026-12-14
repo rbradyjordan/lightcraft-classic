@@ -69,6 +69,7 @@ mod slide;
 mod slideshow_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod slow_drive;
+mod remove;
 mod spots;
 mod sync;
 mod task_queue;

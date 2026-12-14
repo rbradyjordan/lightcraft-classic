@@ -208,12 +208,14 @@ pub fn lens_key(p: &Photo) -> u64 {
 pub fn source_info(p: &Photo) -> SourceInfo {
     // Procedural demo scenes are scene-referred HDR (like raw files): use the filmic tone map.
     // (They are drawn afresh at every size, so they have no original size.)
+    // generative fills made for another photo's source render as stand-ins (`genfill::for_this_photo`)
+    let gen_source = Some(crate::classic_remove::gen_source(p));
     if matches!(p.source, Source::Demo { .. }) {
-        return SourceInfo { raw: true, ..Default::default() };
+        return SourceInfo { raw: true, gen_source, ..Default::default() };
     }
     // the thumbnail and preview levels are smaller copies: noise reduction works in the original's pixels (#960)
     let native_long = Some(p.width.max(p.height) as usize).filter(|&n| n > 0);
-    SourceInfo { native_long, ..header_info(p) }
+    SourceInfo { native_long, gen_source, ..header_info(p) }
 }
 
 fn header_info(p: &Photo) -> SourceInfo {

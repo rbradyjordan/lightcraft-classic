@@ -606,6 +606,11 @@ pub struct UiState {
     pub remove_size: f32,
     pub remove_feather: f32,
     pub remove_opacity: f32,
+    /// LightCraft Classic Remove panel: Use generative AI (Remove strokes become generative spots).
+    pub remove_generative: bool,
+    /// Generative spots refilled after a move or resize (`(uid, shape)`), so a refill that fails isn't retried
+    /// every frame.
+    pub remove_refilled: Vec<(u64, u64)>,
     /// Selected Point Color sample.
     pub point_color: usize,
     /// Point Color "Visualize range": the selected sample's range in colour, the rest grey.
@@ -997,6 +1002,8 @@ impl Default for UiState {
             remove_size: 0.02,
             remove_feather: 50.0,
             remove_opacity: 100.0,
+            remove_generative: false,
+            remove_refilled: Vec::new(),
             point_color: 0,
             point_color_visualize: false,
             hdr_visualize: false,

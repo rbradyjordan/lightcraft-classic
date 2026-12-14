@@ -184,6 +184,9 @@ pub struct Segmenter {
     pub(crate) vision: Vec<VisionLater>,
     /// LightCraft Classic: a Lens Blur depth map being made on its own thread (background mode), for this photo.
     pub(crate) depth: Option<(PhotoId, std::sync::mpsc::Receiver<Result<crate::classic_scene::DepthFound, String>>)>,
+    /// LightCraft Classic: generative fills being made on their own threads (background mode), applied in
+    /// [`Session::segment_poll`] ([`crate::classic_remove`]).
+    pub(crate) generating: Vec<crate::classic_remove::Generating>,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -206,6 +209,7 @@ impl Default for Segmenter {
             messages: Vec::new(),
             vision: Vec::new(),
             depth: None,
+            generating: Vec::new(),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -815,6 +819,9 @@ impl Session {
     pub fn segment_poll(&mut self) -> Polled {
         let mut polled = Polled { messages: std::mem::take(&mut self.segmenter.messages), ..Default::default() };
         self.vision_poll(&mut polled);
+        if self.remove_poll(&mut polled.messages) {
+            polled.changed = true;
+        }
         #[cfg(feature = "sam")]
         {
             // (before draining: a worker that is idle now has sent everything)

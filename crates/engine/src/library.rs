@@ -897,6 +897,10 @@ impl Session {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
+        // LightCraft Classic: renders find the library's generated fills (`lightcraft_pipeline::genfill`)
+        if on_disk {
+            lightcraft_pipeline::genfill::register_library(&dir);
+        }
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
         self.media.denoise.clear();

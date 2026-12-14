@@ -255,7 +255,12 @@ impl DecodedSource {
     pub fn info_or(&self, header: SourceInfo) -> SourceInfo {
         let mut info = match &self.info {
             Some(info) => {
-                SourceInfo { native_long: info.native_long.or(header.native_long), lens: pinned_lens(info.lens, header.lens), ..info.clone() }
+                SourceInfo {
+                    native_long: info.native_long.or(header.native_long),
+                    lens: pinned_lens(info.lens, header.lens),
+                    gen_source: header.gen_source,
+                    ..info.clone()
+                }
             }
             None => SourceInfo { camera_tone: self.camera_tone.or(header.camera_tone), ..header },
         };

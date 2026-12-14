@@ -528,6 +528,21 @@ pub fn run(job: Job, ctl: &Control, remove: &dyn Fn(&Path) -> std::io::Result<()
             w.add(&name, &bytes, craft_zip::Compression::Deflated).map_err(|e| e.to_string())?;
             files.push(name);
         }
+        // the pixels of generative spots: the catalog holds only their names, so a restore without
+        // them would lose every fill (already compressed: stored as they are)
+        let generated = lightcraft_pipeline::genfill::BLOB_DIR;
+        for (rel, path) in files_under(&job.library.join(generated)) {
+            if ctl.cancelled() {
+                return Err("cancelled".into());
+            }
+            if !rel.ends_with(&format!(".{}", lightcraft_pipeline::genfill::BLOB_EXT)) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let name = format!("{generated}/{rel}");
+            w.add(&name, &bytes, craft_zip::Compression::Stored).map_err(|e| e.to_string())?;
+            files.push(name);
+        }
         ctl.step(820);
         let meta = Meta {
             format: FORMAT.into(),

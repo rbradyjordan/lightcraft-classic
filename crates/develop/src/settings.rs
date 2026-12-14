@@ -1489,6 +1489,10 @@ pub enum SpotMode {
     Clone,
     /// Content-aware: the spot is rebuilt from patches of its surroundings (no single source).
     Fill,
+    /// Model-made fill: stored pixels ([`Spot::generated`]) that replace the spot in the source before any
+    /// develop step, so white balance, tone, crop and lens edits apply to them as to the photo
+    /// (`docs/generative-remove.md`).
+    Generative,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1503,12 +1507,110 @@ pub struct Spot {
     pub opacity: f64,
     /// Source offset (normalized) from the target; None = auto (content-aware remove).
     pub source_offset: Option<Point>,
+    /// The generated pixels of a [`SpotMode::Generative`] spot (JSON key `gen`; omitted for the other modes, so
+    /// their JSON, and the hash of it, stay as they were).
+    #[serde(rename = "gen", skip_serializing_if = "Option::is_none")]
+    pub generated: Option<GenFill>,
 }
 
 impl Default for Spot {
     fn default() -> Self {
-        Self { mode: SpotMode::Remove, points: Vec::new(), size: 0.02, feather: 50.0, opacity: 100.0, source_offset: None }
+        Self { mode: SpotMode::Remove, points: Vec::new(), size: 0.02, feather: 50.0, opacity: 100.0, source_offset: None, generated: None }
     }
+}
+
+/// What a [`SpotMode::Generative`] spot was filled with: the engine that made it, the variations it made
+/// (each a content-addressed blob of camera-linear source pixels in the library's `generated/` folder) and
+/// which one shows. Only settings live here; the pixels stay out of the catalog.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenFill {
+    /// Stable across edits of the spot; the variations' seeds are derived from it.
+    pub uid: u64,
+    /// The fill engine: `"patchmatch"` (built in), `"lama"` (a downloaded model pack), later others
+    /// (`"rorem"`); the engine registry in `lightcraft_engine::classic_remove` resolves it.
+    pub engine: String,
+    /// Whether [`GenFill::engine`] was asked for by name: a Generate then keeps using it. Otherwise each
+    /// Generate takes the best engine that can run then (LaMa once its pack is installed).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub engine_pinned: bool,
+    /// The model the variations were made with; `None` for the built-in engine (no model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<GenModelPin>,
+    /// Hash of what upstream of the fill the pixels depend on (the source file, the engine and model);
+    /// a different key at render time means the variations are stale ([`GenState::NeedsUpdate`]).
+    pub input_key: String,
+    pub variations: Vec<GenVariation>,
+    /// Index into [`GenFill::variations`] of the one that renders.
+    pub selected: usize,
+    /// How many times variations were generated (each Generate adds a batch; seeds use it).
+    pub generation: u32,
+    pub state: GenState,
+}
+
+impl GenFill {
+    /// The variation that renders, if there is one.
+    pub fn current(&self) -> Option<&GenVariation> {
+        self.variations.get(self.selected)
+    }
+}
+
+/// The model a generative fill was made with (like [`DenoiseModelPin`], with the pack it came in).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenModelPin {
+    pub pack: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+}
+
+/// One generated fill of a spot.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenVariation {
+    pub seed: u64,
+    /// SHA-256 (lowercase hex) of the blob file holding the pixels.
+    pub blob: String,
+    /// The blob's pixel size (the context box at the engine's working resolution).
+    pub w: u32,
+    pub h: u32,
+    /// The source area the pixels cover: `[x0, y0, x1, y1]` normalized to the stored (EXIF-oriented,
+    /// uncropped, uncorrected) source image.
+    pub context: [f64; 4],
+    /// The hole the pixels were made for, in the stored source (`None` in files from before it was kept:
+    /// the spot's current stroke is used).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole: Option<GenHole>,
+}
+
+/// The hole a [`GenVariation`] was made for: where it is composited, whatever lens, perspective or
+/// orientation edits later do to the spot's own (displayed-image) coordinates.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenHole {
+    /// The stroke's points normalized to the stored source's width and height.
+    pub points: Vec<[f64; 2]>,
+    /// The stroke's radius as a fraction of the stored source's long side.
+    pub radius: f64,
+    /// Hash of the spot's own points and size the fill was made for: a spot moved or resized since
+    /// (another hash) no longer matches its fill ([`GenState::NeedsUpdate`]).
+    pub shape: u64,
+}
+
+/// Whether a generative spot's pixels are usable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GenState {
+    /// The selected variation is stored and current.
+    #[default]
+    Ready,
+    /// Waiting for its first variations (a stand-in fill renders meanwhile).
+    Pending,
+    /// Something upstream changed since the variations were made: they still render.
+    NeedsUpdate,
+    /// The selected variation's blob is not in the library (a stand-in fill renders).
+    Missing,
 }
 
 /// Most red eye / pet eye corrections a photo renders. Every output pixel goes through every eye, so render cost is

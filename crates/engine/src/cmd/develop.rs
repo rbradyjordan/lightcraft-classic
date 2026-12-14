@@ -1330,7 +1330,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(i, (id, d))| {
                         let next = lightcraft_develop::apply_partial(&d, &partial, 1.0);
                         let next = s.vision_retarget(id, &d, next, i < crate::classic_vision::RETARGET_NOW);
-                        s.develop_op(id, next, "Paste from Previous")
+                        s.develop_op_copied(id, &d, next, "Paste from Previous")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1380,7 +1380,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             None => next,
                         };
                         let next = s.vision_retarget(id, &d, next, i < crate::classic_vision::RETARGET_NOW);
-                        s.develop_op(id, next, "Paste Settings")
+                        s.develop_op_copied(id, &d, next, "Paste Settings")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1411,7 +1411,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|(i, (x, dd))| {
                         let next = lightcraft_develop::apply_partial(&dd, &partial, 1.0);
                         let next = s.vision_retarget(x, &dd, next, i < crate::classic_vision::RETARGET_NOW);
-                        s.develop_op(x, next, "Sync Settings")
+                        s.develop_op_copied(x, &dd, next, "Sync Settings")
                     })
                     .collect::<Vec<_>>();
                 let n = ops.len();
@@ -1536,7 +1536,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     let before = s.develop_of(id).unwrap_or_default();
                     n += 1;
                     let next = s.vision_retarget(id, &before, next, n <= crate::classic_vision::RETARGET_NOW);
-                    s.develop_op(id, next, &format!("Preset: {}", preset.name))
+                    s.develop_op_copied(id, &before, next, &format!("Preset: {}", preset.name))
                 })
                 .collect::<Vec<_>>();
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;

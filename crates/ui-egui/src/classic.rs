@@ -57,6 +57,7 @@ pub mod film;
 pub mod import;
 pub mod keys;
 pub mod setup;
+pub mod remove;
 pub mod setup_icons;
 pub mod shell;
 pub mod wheel;

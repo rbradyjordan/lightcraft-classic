@@ -38,6 +38,7 @@ pub mod curve_stage;
 mod curve_stage_model;
 pub mod dust;
 pub mod finish;
+pub mod genfill;
 pub mod geometry;
 pub mod lens_blur;
 pub mod light_v3;
@@ -143,6 +144,9 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// LightCraft Classic: what identifies the photo's source to generative fills (its source as text and its
+    /// size, [`genfill::input_key`]); a fill made for another source renders the stand-in. `None`: not checked.
+    pub gen_source: Option<(String, u32, u32)>,
 }
 
 impl Default for SourceInfo {
@@ -161,6 +165,7 @@ impl Default for SourceInfo {
             proraw: None,
             decode_tables: None,
             native_long: None,
+            gen_source: None,
         }
     }
 }
@@ -574,9 +579,14 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     visualize::adjust_settings(req.overlay, &mut settings);
     // a window must not choose a spot's source from the pixels it happens to hold: fix them
     // from a fixed-size render of the whole frame first
-    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
-        let picked: Vec<Option<lightcraft_geom::Point>> =
-            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| spots::pick_source(src, info, &settings, sp, None))).collect();
+    // (generative spots read no source: they are in the source already, `genfill`)
+    let needs_source = |sp: &lightcraft_develop::Spot| sp.source_offset.is_none() && sp.mode != lightcraft_develop::SpotMode::Generative;
+    if req.window.is_some() && settings.spots.iter().any(needs_source) {
+        let picked: Vec<Option<lightcraft_geom::Point>> = settings
+            .spots
+            .iter()
+            .map(|sp| if needs_source(sp) { spots::pick_source(src, info, &settings, sp, None) } else { sp.source_offset })
+            .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;
         }
@@ -876,6 +886,20 @@ fn render_impl(
         }
     };
     let mut t = profiling().then(std::time::Instant::now);
+    // generative spots are fills of the source itself: everything after this renders the patched
+    // source as it would the photo (`genfill`)
+    let patched = genfill::has_generative(s).then(|| match &src {
+        Src::Borrowed(r) => Arc::new(genfill::patch_source(r, info, s)),
+        Src::Shared(a) => genfill::patch_shared(a, info, s),
+    });
+    let src = match (&patched, src) {
+        (Some(p), Src::Shared(_)) => Src::Shared(p),
+        (Some(p), Src::Borrowed(_)) => Src::Borrowed(p),
+        (None, src) => src,
+    };
+    // a spot listed before a generative one and inside its hole was filled over (`genfill::drop_covered`)
+    let uncovered = patched.as_ref().and_then(|_| genfill::drop_covered(s));
+    let s: &DevelopSettings = uncovered.as_ref().unwrap_or(s);
     let src_img: &Rgb32f = match &src {
         Src::Borrowed(r) => r,
         Src::Shared(a) => a,
@@ -1087,6 +1111,8 @@ fn plan_preserves_matching_box_size() {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_genfill;
 #[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]

@@ -4,7 +4,7 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 
 /// Publish only the actual SDK response, never a speculative layout pass's target or edit.
-fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> bool {
+pub(crate) fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> bool {
     let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
     let before = *value;
     let shown = Checkbox::new(Bind::bound(value)).id_salt(id).label(crate::i18n::tr(label).to_owned()).show(ui);
@@ -476,21 +476,16 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if !interactive {
         ui.disable();
     }
+    // LightCraft Classic: Lightroom Classic's Remove panel (`classic/remove.rs`) instead of this one
+    if crate::classic::compact_sliders(ui.ctx()) {
+        return crate::classic::remove::panel(app, ui, id);
+    }
     let d = app.session.develop_of(id).unwrap_or_default();
     let selected = app.session.active_spot.filter(|index| d.spots.get(*index).is_some());
     // The common text_button and crop_checkbox already use SDK components. Keep
     // those adapters, including text_button's native route, rather than duplicate them.
-    // LightCraft Classic: Lightroom Classic's Healing panel (mode buttons, no None mode) stands in for the header
-    let classic = crate::classic::compact_sliders(ui.ctx());
-    if classic {
-        crate::classic::shell::heal_header(app, ui, interactive, d.spots.len());
-    } else {
-        header(ui, "Remove");
-    }
+    header(ui, "Remove");
     padded(ui, |ui| {
-        if classic {
-            return;
-        }
         ui.push_id(("remove-header", id), |ui| {
             // None, the first item, is what shows while no brush is chosen: the photo then takes no new
             // spots (`retouch.rs`), and existing ones can still be selected and moved
@@ -548,6 +543,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             lightcraft_develop::SpotMode::Clone => "Clone",
             lightcraft_develop::SpotMode::Remove => "Remove",
             lightcraft_develop::SpotMode::Fill => "Content-Aware",
+            lightcraft_develop::SpotMode::Generative => "Generative",
         };
         crate::panels::edit::sub_title(ui, &crate::i18n::tr_format!("{mode} spot {} of {}", i + 1, d.spots.len(), mode = crate::i18n::tr(mode)));
     }
@@ -632,11 +628,6 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         && let Some(v) = out.value
     {
         app.ui.spots_threshold = v as f32;
-    }
-    if classic {
-        padded(ui, |ui| tool_overlay_options(app, ui));
-        crate::classic::shell::heal_footer(app, ui, interactive, d.spots.len());
-        return;
     }
     padded(ui, |ui| {
         tool_overlay_options(app, ui);

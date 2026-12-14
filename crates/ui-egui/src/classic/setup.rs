@@ -690,10 +690,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 l.hero(Glyph::Lasso, hero);
                 l.title(st.page, "Intelligent features");
                 l.text(
-                    "These three make the one-click masks and Lens Blur work. Select Subject, People and Background already run on what macOS has, so think of these as extras. Grab what you want; once they're here they work offline.",
+                    "These make the one-click masks, Lens Blur and generative Remove work. Select Subject, People and Background already run on what macOS has, so think of these as extras. Grab what you want; once they're here they work offline.",
                     t.font(13.0),
                     0.80,
-                    16.0,
+                    if compact { 10.0 } else { 16.0 },
                 );
                 let mut missing = 0u64;
                 let mut any_running = false;
@@ -714,6 +714,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     let g = match pack.id {
                         "objects" => Glyph::Lasso,
                         "scene" => Glyph::Scene,
+                        // generative Remove: a photo with something taken out of it
+                        "remove" => Glyph::Photos,
                         _ => Glyph::Depth,
                     };
                     let about = format!("{} {}, {}.", pack.gives, megabytes(pack.bytes()), pack.terms);
@@ -741,7 +743,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 l.space(2.0);
                 l.text(
                     &format!(
-                        "All three come to {}, about {} raw photos' worth. On disk now: the app {}, models {}.",
+                        "All {} come to {}, about {} raw photos' worth. On disk now: the app {}, models {}.",
+                        PACKS.len(),
                         megabytes(all),
                         (all / 30_000_000).max(1),
                         megabytes(app_b),
@@ -751,18 +754,23 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     0.92,
                     6.0,
                 );
-                l.text(
-                    "Worth it? A sky, a person or a building gets selected in one click instead of minutes of brushing, and Lens Blur falls off with real distance, like a fast lens.",
-                    t.font(12.5),
-                    0.74,
-                    12.0,
-                );
+                // (a short window drops the sales pitch and the footnote so the four cards and Download All fit)
+                if !compact {
+                    l.text(
+                        "Worth it? A sky, a person or a building gets selected in one click instead of minutes of brushing, Lens Blur falls off with real distance, like a fast lens, and a painted-out distraction is filled in from its surroundings.",
+                        t.font(12.5),
+                        0.74,
+                        12.0,
+                    );
+                }
                 let get_all = format!("Download All  ·  {}", megabytes(missing));
                 if missing > 0 && !any_running && l.pills(&[("all", &get_all, false)]).is_some() {
                     act = Some(Act::AllPacks);
                 }
-                l.space(8.0);
-                l.text("Downloads keep going in the background while you carry on. Settings has them too.", t.font(12.0), 0.60, 0.0);
+                if !compact {
+                    l.space(8.0);
+                    l.text("Downloads keep going in the background while you carry on. Settings has them too.", t.font(12.0), 0.60, 0.0);
+                }
             }
             page::WORK => {
                 l.hero(Glyph::Catalog, hero);

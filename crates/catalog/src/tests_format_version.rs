@@ -618,10 +618,10 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v16: `Photo.lens_checked` (v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
+    /// v17: `SpotMode::Generative` and `Spot.gen` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
     /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
     /// `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 16;
+    const NEWEST_FIELDS: u32 = 17;
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1210,4 +1210,48 @@ fn the_report_says_whether_the_store_keeps_files() {
     let (m, _, _) = v6_library();
     let (_, _, r) = Journal::open(Box::new(m)).unwrap();
     assert!(r.kept_files);
+}
+
+/// Given a format 16 library whose photo has Remove and Fill spots, when it is opened (upgraded to
+/// 17) and a generative spot is added and logged, then the old spots load as they were and the
+/// generative spot, its variations and the selected one come back after reopening.
+#[test]
+fn v16_spots_load_unchanged_and_generative_spots_round_trip() {
+    use lightcraft_develop::{GenFill, GenState, GenVariation, Spot, SpotMode};
+    let mut base = Catalog::new();
+    let id = base.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 160, 120, "2026-01-01");
+    let old_spots = vec![
+        Spot { mode: SpotMode::Remove, points: vec![lightcraft_geom::Point::new(0.3, 0.3)], ..Default::default() },
+        Spot { mode: SpotMode::Fill, points: vec![lightcraft_geom::Point::new(0.6, 0.6)], ..Default::default() },
+    ];
+    Arc::make_mut(&mut p.develop).spots = old_spots.clone();
+    base.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":16,\"seq\":1,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    let (mut j, mut loaded, report) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(16));
+    assert_eq!(loaded.photo(id).unwrap().develop.spots, old_spots);
+
+    let mut d = (*loaded.photo(id).unwrap().develop).clone();
+    d.spots.push(Spot {
+        mode: SpotMode::Generative,
+        points: vec![lightcraft_geom::Point::new(0.5, 0.4)],
+        generated: Some(GenFill {
+            uid: 9,
+            engine: "patchmatch".into(),
+            variations: vec![GenVariation { seed: 3, blob: "0a".repeat(32), w: 64, h: 48, context: [0.2, 0.2, 0.8, 0.6], hole: None }; 2],
+            selected: 1,
+            state: GenState::Ready,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let op = Op::SetDevelop { id, settings: Arc::new(d.clone()), label: "Remove".into(), edited: None };
+    loaded.apply(op.clone()).unwrap();
+    j.append(std::slice::from_ref(&op)).unwrap();
+    drop(j);
+    let (_, reopened, _) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop.spots, d.spots);
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }

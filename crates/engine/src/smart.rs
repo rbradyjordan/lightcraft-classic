@@ -301,6 +301,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         // (a smart preview keeps the decoded colour only: its Calibration primaries are a matrix after it)
         decode_tables: None,
         native_long: None,
+        gen_source: None,
     });
     Ok((img, tone, info))
 }

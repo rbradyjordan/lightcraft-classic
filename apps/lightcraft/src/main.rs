@@ -290,6 +290,8 @@ impl eframe::App for App {
         }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
         stop_background_work_at_exit(&mut self.0, EXIT_WAIT);
+        // the Remove tool's model helper quits now rather than when it notices its stdin closed
+        lightcraft_engine::classic_remove_helper::shutdown();
         // macOS only: the process ends below without running destructors, and only the lock's
         // `Drop` removes `catalog.lock.owner` (the OS frees the lock, not the note), so let go of
         // the library's lock here, saved or not (we leave either way). Elsewhere eframe drops the

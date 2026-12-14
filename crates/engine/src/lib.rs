@@ -91,6 +91,11 @@ pub mod classic_previews;
 pub mod classic_agents;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod classic_backup;
+pub mod classic_remove;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod classic_remove_helper;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod classic_remove_lama;
 pub mod classic_cards;
 pub mod classic_connect;
 pub mod classic_import;
@@ -1596,7 +1601,7 @@ impl Session {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 let synced = self.fit_constrained_crop(x, synced);
-                (synced != *d).then(|| self.develop_op(x, synced, label)).flatten()
+                (synced != *d).then(|| self.develop_op_copied(x, &d, synced, label)).flatten()
             })
             .collect()
     }
@@ -1621,8 +1626,11 @@ impl Session {
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.catalog.photo(id)?;
+        let photo = self.catalog.photo(id)?;
         let mut settings = settings;
+        // keys of fills made for this photo before keys left out the file's path become today's (fills
+        // brought in from another photo start over where settings are copied: `develop_op_copied`)
+        crate::classic_remove::upgrade_keys(photo, &mut settings);
         self.pin_denoiser(id, &mut settings);
         // old masks (on the corrected frame) go onto the photo, from the frame they were drawn on:
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves

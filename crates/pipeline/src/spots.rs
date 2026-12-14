@@ -343,8 +343,12 @@ pub struct SpotLayout {
 }
 
 /// `spot`'s layout in a `w × h` output of `frame` (`ppl` = output pixels per long-edge unit);
-/// `None` when it has no points or its box misses the image.
+/// `None` when it has no points, its box misses the image, or it is a generative spot.
 pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<SpotLayout> {
+    // generative spots are not drawn here: their fill is in the source already (`crate::genfill`)
+    if spot.mode == SpotMode::Generative {
+        return None;
+    }
     let to_out = frame.norm_to_out(w, h);
     let r = radius_px(spot.size, ppl) as f32;
     let pts: Vec<(f32, f32)> = spot
@@ -577,6 +581,7 @@ mod tests {
                     feather: 0.0,
                     opacity: 0.0,
                     source_offset: Some(Point::new(8.0 / 64.0, 0.0)),
+                    generated: None,
                 };
                 apply(&mut img, &[spot], &frame, frame.px_per_long(64), method);
                 for (i, (actual, expected)) in img.data.iter().zip(&original.data).enumerate() {
@@ -603,6 +608,7 @@ mod tests {
                 feather: 0.0,
                 opacity: 100.0,
                 source_offset: Some(Point::new(0.125, 0.0)),
+                generated: None,
             };
             apply(&mut img, &[spot], &frame, frame.px_per_long(w), method);
             let (x, y) = (cx as usize, cy as usize);
@@ -646,6 +652,7 @@ mod tests {
             feather: 50.0,
             opacity: 100.0,
             source_offset: Some(Point::new(off.0, off.1)),
+            generated: None,
         };
         let spots = [
             spot(SpotMode::Heal, 0.5, 0.5, (0.17, 0.06)),
