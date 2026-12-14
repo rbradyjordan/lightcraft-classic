@@ -31,7 +31,10 @@ else
 fi
 # the launch window (apps/lightcraft/src/classic_splash.rs)
 swiftc -O "$HERE/splash/lcc-splash.swift" -o "$APP/Contents/MacOS/lcc-splash"
-mkdir -p "$APP/Contents/Resources/splash"; cp "$HERE"/splash/photos/*.jpg "$APP/Contents/Resources/splash/"
+# the owner's own photograph when there is one (splash/featured), else the Unsplash set (splash/photos), one at random
+mkdir -p "$APP/Contents/Resources/splash"
+if ls "$HERE"/splash/featured/*.jpg >/dev/null 2>&1; then cp "$HERE"/splash/featured/*.jpg "$APP/Contents/Resources/splash/"
+else cp "$HERE"/splash/photos/*.jpg "$APP/Contents/Resources/splash/"; fi
 cp assets/app-icon/lightcraft-classic.icns "$APP/Contents/Resources/LightCraft.icns"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT/g" -e "s/@BUILD_SHA@/$(git rev-parse --short HEAD)/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
@@ -52,18 +55,40 @@ STAGE="$WORK/stage"; mkdir -p "$STAGE"; ditto "$APP" "$STAGE/$NAME.app"; ln -s /
 mkdir -p "$STAGE/.background"; cp "$HERE/dmg/classic-background.tiff" "$STAGE/.background/background.tiff"
 cp "$HERE/dmg/classic-layout.DS_Store" "$STAGE/.DS_Store"
 # Finder's view is written into the mounted image, so its background is found wherever the image mounts
-# (dmg/classic-layout.py). Without Python's ds_store and mac_alias the ready-made layout above stays: icons placed,
-# but newer Finders then open the window plain.
+# (dmg/classic-layout.py). It needs Python's ds_store and mac_alias: without them newer Finders open the window
+# plain, so the build stops rather than make a disk image without its themed window.
+die() { echo "classic.sh: error: $*" >&2; exit 1; }
 PY="$WORK/dmg-venv/bin/python"
 if ! "$PY" -c 'import ds_store, mac_alias' 2>/dev/null; then
-  python3 -m venv "$WORK/dmg-venv" >/dev/null 2>&1 && "$PY" -m pip -q install ds_store==1.3.3 mac_alias==2.2.3 >/dev/null 2>&1 || true
+  python3 -m venv "$WORK/dmg-venv" >/dev/null 2>&1 && "$PY" -m pip -q install ds_store==1.3.3 mac_alias==2.2.3 >/dev/null 2>&1 \
+    || die "couldn't install ds_store and mac_alias (network?), so the disk image's window would open without its background"
 fi
 RW="$WORK/rw.dmg"; rm -f "$DMG" "$RW"
-hdiutil create -srcfolder "$STAGE" -volname "$NAME" -fs HFS+ -format UDRW "$RW" >/dev/null 2>&1
-MOUNT="$(hdiutil attach "$RW" -readwrite -nobrowse -noautoopen 2>/dev/null | grep -o '/Volumes/.*' | tail -1 || true)"
-if [ -n "$MOUNT" ]; then
-  "$PY" "$HERE/dmg/classic-layout.py" "$MOUNT" || echo "warning: the disk image keeps its ready-made layout (its window may open without the background)" >&2
-  hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach -force "$MOUNT" >/dev/null 2>&1
-fi
-hdiutil convert "$RW" -format UDZO -o "$DMG" >/dev/null 2>&1; rm -f "$RW"
+# a blank HFS+ image the staged files are copied into. `hdiutil create -srcfolder` and `hdiutil attach` stopped
+# mounting new images on macOS 27 (they wait two minutes and report "no mountable file systems"), while blank
+# creation, `diskutil image attach` and `hdiutil convert` still work, so the image is attached with diskutil.
+MB=$(( $(du -sm "$STAGE" | cut -f1) * 13 / 10 + 40 ))
+hdiutil create -size "${MB}m" -volname "$NAME" -fs HFS+ -type UDIF "$RW" >/dev/null 2>&1 || die "hdiutil create failed"
+attach() { diskutil image attach --nobrowse "$@" 2>/dev/null; }
+OUT="$(attach "$RW" || true)"
+DEV="$(printf '%s\n' "$OUT" | awk 'NR==1{print $1}')"; MOUNT="$(printf '%s\n' "$OUT" | grep -o '/Volumes/.*' | tail -1 || true)"
+[ -n "$MOUNT" ] || die "couldn't mount the disk image to write its window"
+eject() { diskutil eject "$1" >/dev/null 2>&1 || { diskutil unmountDisk force "$1" >/dev/null 2>&1; diskutil eject "$1" >/dev/null 2>&1; } || true; }
+ditto "$STAGE/" "$MOUNT/" || { eject "$DEV"; die "couldn't copy the app into the disk image"; }
+"$PY" "$HERE/dmg/classic-layout.py" "$MOUNT" || { eject "$DEV"; die "classic-layout.py failed"; }
+eject "$DEV"
+hdiutil convert "$RW" -format UDZO -o "$DMG" >/dev/null 2>&1 || die "hdiutil convert failed"; rm -f "$RW"
+# check the finished image: the app is in it, the background is the theme's, and Finder's view points at it
+OUT="$(attach --readOnly "$DMG" || true)"
+CDEV="$(printf '%s\n' "$OUT" | awk 'NR==1{print $1}')"; CHECK="$(printf '%s\n' "$OUT" | grep -o '/Volumes/.*' | tail -1 || true)"
+[ -n "$CHECK" ] || die "couldn't mount the finished disk image to check it"
+ok=1
+[ -x "$CHECK/$NAME.app/Contents/MacOS/$NAME" ] || { echo "classic.sh: the app is missing from the image" >&2; ok=0; }
+[ -L "$CHECK/Applications" ] || { echo "classic.sh: the Applications link is missing" >&2; ok=0; }
+cmp -s "$CHECK/.background/background.tiff" "$HERE/dmg/classic-background.tiff" || { echo "classic.sh: the background image is missing or differs" >&2; ok=0; }
+for key in backgroundImageAlias bwsp icvp; do
+  grep -q "$key" "$CHECK/.DS_Store" 2>/dev/null || { echo "classic.sh: Finder's view lacks $key" >&2; ok=0; }
+done
+eject "$CDEV"
+[ "$ok" = 1 ] || { rm -f "$DMG"; die "the disk image isn't complete or its window isn't themed; no DMG made"; }
 echo "$DMG"

@@ -109,8 +109,10 @@ _ = label(
     "Version \(version)\nA personal build of LightCraft, the open-source photo library and raw developer.",
     .systemFont(ofSize: 11), grey, NSRect(x: left, y: size.height - 190, width: textW, height: 64))
 let status = label("Starting…", .systemFont(ofSize: 11.5, weight: .medium), ink, NSRect(x: left, y: size.height - 232, width: textW, height: 18))
+// the credit follows the photograph: the owner's own (splash/featured, named brady-jordan-*) or Unsplash's
+let credit = (photoPath as NSString).lastPathComponent.hasPrefix("brady-jordan") ? "Photograph by Brady Jordan." : "Photographs from Unsplash."
 _ = label(
-    "Photographs from Unsplash.\nNot an Adobe product.", .systemFont(ofSize: 10), NSColor(white: 1, alpha: 0.5),
+    "\(credit)\nNot an Adobe product.", .systemFont(ofSize: 10), NSColor(white: 1, alpha: 0.5),
     NSRect(x: left, y: 30, width: textW, height: 30))
 
 let photoW: CGFloat = 380
