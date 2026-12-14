@@ -36,7 +36,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         );
     });
     #[cfg(not(target_arch = "wasm32"))]
-    if !crate::channel::is_nightly() {
+    if !crate::channel::updates_off() {
         check(ui, "settings.checkForUpdatesAtStart", &mut app.ui.settings.check_for_updates_at_start, "Check for updates at start");
     }
     heading(ui, t, "Culling");

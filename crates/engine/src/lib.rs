@@ -102,6 +102,7 @@ pub mod classic_cards;
 pub mod classic_connect;
 pub mod classic_import;
 pub mod classic_models;
+pub(crate) mod classic_body;
 pub mod classic_people;
 pub mod classic_scene;
 pub mod classic_style;

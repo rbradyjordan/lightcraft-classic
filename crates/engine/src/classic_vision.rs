@@ -107,7 +107,8 @@ pub enum VisionKind {
     Scene(crate::classic_scene::SceneKind),
 }
 
-/// The People parts Vision's face landmarks give.
+/// The People parts: the face's, from Vision's face landmarks, and Lightroom's Body Skin and Clothes (the rest of the
+/// person told apart by the face skin's colour, [`crate::classic_body`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FacePart {
     FaceSkin,
@@ -118,11 +119,28 @@ pub enum FacePart {
     Lips,
     Eyebrows,
     Hair,
+    BodySkin,
+    Clothes,
 }
 
 impl FacePart {
-    pub const ALL: [FacePart; 8] =
-        [FacePart::FaceSkin, FacePart::Teeth, FacePart::Sclera, FacePart::Iris, FacePart::Eyes, FacePart::Lips, FacePart::Eyebrows, FacePart::Hair];
+    pub const ALL: [FacePart; 10] = [
+        FacePart::FaceSkin,
+        FacePart::Teeth,
+        FacePart::Sclera,
+        FacePart::Iris,
+        FacePart::Eyes,
+        FacePart::Lips,
+        FacePart::Eyebrows,
+        FacePart::Hair,
+        FacePart::BodySkin,
+        FacePart::Clothes,
+    ];
+
+    /// Body Skin and Clothes: worked out from the person, not drawn from the face's landmarks.
+    pub fn on_body(self) -> bool {
+        matches!(self, FacePart::BodySkin | FacePart::Clothes)
+    }
 
     /// The description stored with the selection, and the helper's mode without the space.
     pub fn text(self) -> &'static str {
@@ -135,6 +153,8 @@ impl FacePart {
             FacePart::Lips => "lips",
             FacePart::Eyebrows => "eyebrows",
             FacePart::Hair => "hair",
+            FacePart::BodySkin => "body skin",
+            FacePart::Clothes => "clothes",
         }
     }
 
@@ -148,6 +168,7 @@ impl FacePart {
             FacePart::Lips => "lips",
             FacePart::Eyebrows => "eyebrows",
             FacePart::Hair => "hair",
+            FacePart::BodySkin | FacePart::Clothes => "body",
         }
     }
 
@@ -161,6 +182,8 @@ impl FacePart {
             FacePart::Lips => "Lips",
             FacePart::Eyebrows => "Eyebrows",
             FacePart::Hair => "Hair",
+            FacePart::BodySkin => "Body Skin",
+            FacePart::Clothes => "Clothes",
         }
     }
 }
@@ -185,6 +208,8 @@ impl VisionKind {
             "faceskin" | "skin" => Some(VisionKind::Part(FacePart::FaceSkin)),
             "sclera" => Some(VisionKind::Part(FacePart::Sclera)),
             "iris" => Some(VisionKind::Part(FacePart::Iris)),
+            "bodyskin" => Some(VisionKind::Part(FacePart::BodySkin)),
+            "clothing" => Some(VisionKind::Part(FacePart::Clothes)),
             other => FacePart::ALL
                 .into_iter()
                 .find(|p| p.text() == other)
@@ -529,9 +554,9 @@ fn run_helper_with(
             return Err(if said.is_empty() { format!("lcc-vision stopped ({})", code.map_or("by a signal".to_string(), |c| format!("exit {c}"))) } else { said });
         }
     }
-    // ("people": a report of its own, read by `PeopleRaw::parse`)
+    // ("people": a report of its own, read by `PeopleRaw::parse`; "body": four planes, `classic_body::BodyPlanes`)
     found
-        .filter(|c| c.len() == side * side || (mode == "people" && c.starts_with(b"LCPP")))
+        .filter(|c| c.len() == side * side || (mode == "people" && c.starts_with(b"LCPP")) || (mode == "body" && c.len() == 4 * side * side))
         .map(Some)
         .ok_or_else(|| "lcc-vision wrote no selection".to_string())
 }
@@ -561,68 +586,110 @@ impl Session {
 pub type VisionWork = Box<dyn FnOnce() -> Result<Option<Selection>, String> + Send>;
 
 fn vision_work(job: crate::media::RenderJob, helper: std::path::PathBuf, id: PhotoId, key: u64, kind: VisionKind) -> Result<Option<Selection>, String> {
-    {
-        let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select Subject: {e}"))?.image;
-        let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
-            return Err("couldn't render the photo for Select Subject".into());
-        }
-        // the people, told apart ([`crate::classic_people`]): one person, a part of one, or everyone
-        let people = match kind {
-            VisionKind::People | VisionKind::Person(..) => people_split_of(key, &helper, &rgb, img.width, img.height, id)?,
-            _ => None,
-        };
-        let cov: Vec<f32> = match (kind, &people) {
-            (VisionKind::Person(..), None) => return Ok(None),
-            (VisionKind::Person(n, _), Some(s)) if usize::from(n) > s.len() || n == 0 => return Ok(None),
-            (VisionKind::Person(n, None), Some(s)) => s.coverage(usize::from(n) - 1, FINE_SIDE),
-            (VisionKind::Person(n, Some(p)), Some(s)) => {
-                // the part over every face, kept to this person's own
-                let Some(part) = helper_coverage(&helper, p.mode(), &rgb, img.width, img.height, id)? else { return Ok(None) };
-                person_part(&part, &s.coverage(usize::from(n) - 1, FINE_SIDE))
-            }
-            (VisionKind::People, Some(s)) if !s.is_empty() => s.union(FINE_SIDE),
-            _ => {
-                let mode = match kind {
-                    VisionKind::People | VisionKind::Person(_, None) => "person",
-                    VisionKind::Part(p) | VisionKind::Person(_, Some(p)) => p.mode(),
-                    VisionKind::Text => "text",
-                    VisionKind::Subject | VisionKind::Background | VisionKind::Scene(_) => "subject",
-                };
-                let Some(c) = helper_coverage(&helper, mode, &rgb, img.width, img.height, id)? else { return Ok(None) };
-                c
-            }
-        };
-        if !cov.iter().any(|v| *v >= 0.5) {
-            return Ok(None);
-        }
-        let sign = if kind == VisionKind::Background { -1.0 } else { 1.0 };
-        // Vision's matte fades over a wide band (about 1.5 % of the frame for a subject, whatever the picture's
-        // size): the edge is fitted to the picture's own, which halves what spills past it. The small drawn parts
-        // of a face are left as they are.
-        #[cfg(feature = "sam")]
-        let cov = match kind {
-            VisionKind::Part(_) | VisionKind::Person(_, Some(_)) => cov,
-            _ => lightcraft_segment::segformer::fit_edges(&rgb, img.width, img.height, &cov, FINE_SIDE, 2.5),
-        };
-        let mut logits: Vec<f32> = cov
-            .iter()
-            .map(|&v| {
-                let a = v.clamp(0.002, 0.998);
-                (a / (1.0 - a)).ln() * 2.0
-            })
-            .collect();
-        // Vision's matte now and then has stray specks around the subject and pinholes in it: the selection is
-        // made one solid shape (the small parts of a face are left as they are)
-        #[cfg(feature = "sam")]
-        match kind {
-            VisionKind::Subject | VisionKind::Background => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 12),
-            VisionKind::People | VisionKind::Person(_, None) => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 60),
-            VisionKind::Part(_) | VisionKind::Person(_, Some(_)) | VisionKind::Scene(_) | VisionKind::Text => {}
-        }
-        logits.iter_mut().for_each(|v| *v *= sign);
-        Ok(Some(Selection::from_fine(FINE_SIDE, &logits)))
+    let img = job.run().rendered.map_err(|e| format!("couldn't render the photo for Select Subject: {e}"))?.image;
+    let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    if img.width == 0 || img.height == 0 || rgb.len() != img.width * img.height * 3 {
+        return Err("couldn't render the photo for Select Subject".into());
     }
+    Ok(vision_logits(&helper, id, key, kind, &rgb, img.width, img.height)?.map(|logits| Selection::from_fine(FINE_SIDE, &logits)))
+}
+
+/// The Vision selection `kind` of the rendered picture `rgb` (`width × height`, 8-bit sRGB) as `FINE_SIDE` square
+/// logits: `None` when nothing was found.
+fn vision_logits(helper: &std::path::Path, id: PhotoId, key: u64, kind: VisionKind, rgb: &[u8], width: usize, height: usize) -> Result<Option<Vec<f32>>, String> {
+    // Body Skin and Clothes: the person's own coverage, split by the face skin's colour
+    let body = matches!(kind, VisionKind::Part(p) | VisionKind::Person(_, Some(p)) if p.on_body());
+    // the people, told apart ([`crate::classic_people`]): one person, a part of one, or everyone
+    let people = match kind {
+        VisionKind::People | VisionKind::Person(..) => people_split_of(key, helper, rgb, width, height, id)?,
+        _ if body => people_split_of(key, helper, rgb, width, height, id)?,
+        _ => None,
+    };
+    let cov: Vec<f32> = match (kind, &people) {
+        (VisionKind::Person(..), None) => return Ok(None),
+        (VisionKind::Person(n, _), Some(s)) if usize::from(n) > s.len() || n == 0 => return Ok(None),
+        _ if body => {
+            let Some(c) = body_coverage(helper, kind, people.as_deref(), rgb, width, height, id, crate::classic_body::Gate::SHADOW)? else { return Ok(None) };
+            c
+        }
+        (VisionKind::Person(n, None), Some(s)) => s.coverage(usize::from(n) - 1, FINE_SIDE),
+        (VisionKind::Person(n, Some(p)), Some(s)) => {
+            // the part over every face, kept to this person's own
+            let Some(part) = helper_coverage(helper, p.mode(), rgb, width, height, id)? else { return Ok(None) };
+            person_part(&part, &s.coverage(usize::from(n) - 1, FINE_SIDE))
+        }
+        (VisionKind::People, Some(s)) if !s.is_empty() => s.union(FINE_SIDE),
+        _ => {
+            let mode = match kind {
+                VisionKind::People | VisionKind::Person(_, None) => "person",
+                VisionKind::Part(p) | VisionKind::Person(_, Some(p)) => p.mode(),
+                VisionKind::Text => "text",
+                VisionKind::Subject | VisionKind::Background | VisionKind::Scene(_) => "subject",
+            };
+            let Some(c) = helper_coverage(helper, mode, rgb, width, height, id)? else { return Ok(None) };
+            c
+        }
+    };
+    if !found_any(&cov, kind) {
+        return Ok(None);
+    }
+    let sign = if kind == VisionKind::Background { -1.0 } else { 1.0 };
+    let person = matches!(kind, VisionKind::People | VisionKind::Person(_, None));
+    // what Vision's person segmentation surely holds, which the clean-up below never takes away
+    #[cfg(feature = "sam")]
+    let sure: Option<Vec<f32>> = match &people {
+        Some(s) if person => Some(s.segmentation(FINE_SIDE)),
+        _ if person => Some(cov.clone()),
+        _ => None,
+    };
+    // Vision's matte fades over a wide band (about 1.5 % of the frame for a subject, whatever the picture's
+    // size): the edge is fitted to the picture's own, which halves what spills past it. A person's is fitted more
+    // gently (in shadow their matte is weak and the picture has little contrast to fit to: a hard fit cut away
+    // shaded arms and dark clothes). The small drawn parts of a face are left as they are.
+    #[cfg(feature = "sam")]
+    let cov = match kind {
+        VisionKind::Part(_) | VisionKind::Person(_, Some(_)) => cov,
+        VisionKind::People | VisionKind::Person(_, None) => lightcraft_segment::segformer::fit_person_edges(rgb, width, height, &cov, FINE_SIDE, 1.25),
+        _ => lightcraft_segment::segformer::fit_edges(rgb, width, height, &cov, FINE_SIDE, 2.5),
+    };
+    // (Body Skin and Clothes are a person's too: a shaded arm or dark clothes at a quarter to a half are kept)
+    let mut logits: Vec<f32> = cov.iter().map(|&v| sure_logit(v, person || body)).collect();
+    // Vision's matte now and then has stray specks around the subject and pinholes in it: the selection is
+    // made one solid shape (the small parts of a face are left as they are)
+    #[cfg(feature = "sam")]
+    match kind {
+        VisionKind::Subject | VisionKind::Background => lightcraft_segment::mask::despeckle(&mut logits, FINE_SIDE, &[], 12),
+        VisionKind::People | VisionKind::Person(_, None) => lightcraft_segment::mask::despeckle_with(&mut logits, FINE_SIDE, &[], 60, sure.as_deref()),
+        VisionKind::Part(_) | VisionKind::Person(_, Some(_)) | VisionKind::Scene(_) | VisionKind::Text => {}
+    }
+    logits.iter_mut().for_each(|v| *v *= sign);
+    Ok(Some(logits))
+}
+
+/// A selection's coverage as a stored logit, made twice as sure (0.9 becomes 0.99, 0.1 becomes 0.01). For a person
+/// (`person`) the weak part, a quarter to a half (a shaded arm, dark clothes Vision is unsure of), is kept as it is
+/// instead of being halved; under a tenth is still made surely out, so the background gets no faint wash.
+fn sure_logit(v: f32, person: bool) -> f32 {
+    let a = v.clamp(0.002, 0.998);
+    let gain = if person && a < 0.5 {
+        let t = ((a - 0.1) / 0.15).clamp(0.0, 1.0);
+        2.0 - t * t * (3.0 - 2.0 * t)
+    } else {
+        2.0
+    };
+    (a / (1.0 - a)).ln() * gain
+}
+
+/// Whether a coverage grid of `kind` selects anything. People and their parts: somewhere at a quarter and up (a weak
+/// selection, a face in deep shadow, is still the selection: an adaptive preset's mask is kept with it instead of being
+/// dropped). Subject, Background and Text keep the half they always had: a subject Vision is unsure of everywhere is
+/// no subject (its Background would otherwise be nearly the whole frame).
+fn found_any(cov: &[f32], kind: VisionKind) -> bool {
+    let floor = match kind {
+        VisionKind::People | VisionKind::Person(..) | VisionKind::Part(_) => 0.25,
+        VisionKind::Subject | VisionKind::Background | VisionKind::Text | VisionKind::Scene(_) => 0.5,
+    };
+    cov.iter().any(|v| *v >= floor)
 }
 
 /// One helper run for a coverage grid (`FINE_SIDE` square) as 0..1: `None` when Vision found nothing. Vision now and
@@ -638,6 +705,81 @@ pub(crate) fn helper_coverage(helper: &std::path::Path, mode: &str, rgb: &[u8], 
         }
     }
     Err(if last.is_empty() { "Select Subject failed".into() } else { last })
+}
+
+/// Body Skin or Clothes (`kind`, of everyone or of one person) as a coverage grid (`FINE_SIDE` square), with the skin
+/// test `gate`: `None` when Vision finds neither a face nor a person. The person is their own coverage from the split
+/// (`people`; Vision's person segmentation without one), its edge fitted to the picture as Select People's is, so
+/// Clothes ends where the person does.
+#[allow(clippy::too_many_arguments)]
+fn body_coverage(
+    helper: &std::path::Path,
+    kind: VisionKind,
+    people: Option<&crate::classic_people::PeopleSplit>,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    id: PhotoId,
+    gate: crate::classic_body::Gate,
+) -> Result<Option<Vec<f32>>, String> {
+    use crate::classic_body::{BodyPlanes, SkinTone, grid_rgb, split_body, tone_for};
+    let part = match kind {
+        VisionKind::Part(p) | VisionKind::Person(_, Some(p)) if p.on_body() => p,
+        _ => return Ok(None),
+    };
+    let mut last = String::new();
+    let mut answer = None;
+    for attempt in 0..2 {
+        match run_helper_with(helper, "body", rgb, width, height, id, attempt, None, FINE_SIDE) {
+            Ok(Some(b)) => {
+                answer = Some(b);
+                break;
+            }
+            Ok(None) => return Ok(None),
+            Err(e) => last = e,
+        }
+    }
+    let Some(answer) = answer else { return Err(if last.is_empty() { "Select People failed".into() } else { last }) };
+    let planes = BodyPlanes::parse(&answer, FINE_SIDE).ok_or("lcc-vision's body planes are cut short: rebuild lcc-vision")?;
+    let grid = grid_rgb(rgb, width, height, FINE_SIDE);
+    #[cfg(feature = "sam")]
+    let fit = |c: Vec<f32>| lightcraft_segment::segformer::fit_person_edges(rgb, width, height, &c, FINE_SIDE, 1.25);
+    #[cfg(not(feature = "sam"))]
+    let fit = |c: Vec<f32>| c;
+    let everyone = crate::classic_body::everyone_tone(&grid, &planes);
+    let people = people.filter(|s| !s.is_empty());
+    let (skin, clothes) = match (kind, people) {
+        (VisionKind::Person(n, _), Some(s)) if usize::from(n) <= s.len() && n > 0 => {
+            let own = fit(s.coverage(usize::from(n) - 1, FINE_SIDE));
+            let tone = tone_for(&grid, &planes, &own, everyone);
+            split_body(&grid, &planes, &own, &|_| tone, gate)
+        }
+        (VisionKind::Person(..), _) => return Ok(None),
+        (_, Some(s)) => {
+            // everyone: each cell takes the skin tone of the person most there
+            let n = FINE_SIDE * FINE_SIDE;
+            let (mut most, mut owner) = (vec![0.0f32; n], vec![0u8; n]);
+            let mut tones: Vec<SkinTone> = Vec::with_capacity(s.len());
+            for i in 0..s.len() {
+                let c = s.coverage(i, FINE_SIDE);
+                tones.push(tone_for(&grid, &planes, &c, everyone));
+                for (k, v) in c.iter().enumerate() {
+                    if *v > most[k] {
+                        (most[k], owner[k]) = (*v, i as u8);
+                    }
+                }
+            }
+            drop(most);
+            let all = fit(s.union(FINE_SIDE));
+            split_body(&grid, &planes, &all, &|k| tones[usize::from(owner[k])], gate)
+        }
+        (_, None) => {
+            let person = fit(planes.person.clone());
+            let tone = tone_for(&grid, &planes, &person, everyone);
+            split_body(&grid, &planes, &person, &|_| tone, gate)
+        }
+    };
+    Ok(Some(if part == FacePart::BodySkin { skin } else { clothes }))
 }
 
 /// A face part of one person: the part over every face, where that person is (at half their coverage and up, all
@@ -963,6 +1105,142 @@ mod tests {
         for p in [people, path] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// A measuring tool, not a check: for every `<name>_<w>x<h>.rgb` in `$LCC_MEASURE_IN` (rendered pictures, 8-bit
+    /// sRGB) the helper at `$LIGHTCRAFT_VISION_HELPER` and this build's post-processing make People, Face Skin, Hair
+    /// and Person 1 to 4 (those found); each is written to `$LCC_MEASURE_OUT/<name>.<kind>.gray` (`FINE_SIDE` square, 255 = selected; a
+    /// kind Vision found nothing for is all zeros) with the coverage before the post-processing beside it
+    /// (`<name>.<kind>.raw.gray`). Run with `--features sam -- --ignored measure_vision_masks`.
+    #[test]
+    #[ignore = "needs the Vision helper and pictures named by $LCC_MEASURE_IN"]
+    fn measure_vision_masks() {
+        let (Some(input), Some(out)) = (std::env::var_os("LCC_MEASURE_IN"), std::env::var_os("LCC_MEASURE_OUT")) else { return };
+        let helper = helper().expect("set LIGHTCRAFT_VISION_HELPER");
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(input).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "rgb")).collect();
+        files.sort();
+        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().map(|a| (a.clamp(0.0, 1.0) * 255.0).round() as u8).collect() };
+        for (k, path) in files.iter().enumerate() {
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            let (name, dims) = stem.rsplit_once('_').unwrap();
+            let (w, h) = dims.split_once('x').map(|(w, h)| (w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap())).unwrap();
+            let rgb = std::fs::read(path).unwrap();
+            let id = PhotoId(9000 + k as u64);
+            let key = 0x5eed_0000 + k as u64;
+            let found = people_split_of(key, &helper, &rgb, w, h, id).unwrap().map_or(0, |s| s.len()).min(4);
+            let persons = [VisionKind::Person(1, None), VisionKind::Person(2, None), VisionKind::Person(3, None), VisionKind::Person(4, None)];
+            let tags = ["person1", "person2", "person3", "person4"];
+            let kinds = [
+                ("people", VisionKind::People),
+                ("faceskin", VisionKind::Part(FacePart::FaceSkin)),
+                ("hair", VisionKind::Part(FacePart::Hair)),
+                ("bodyskin", VisionKind::Part(FacePart::BodySkin)),
+                ("clothes", VisionKind::Part(FacePart::Clothes)),
+            ]
+            .into_iter()
+                .chain(tags.into_iter().zip(persons).take(found));
+            for (tag, kind) in kinds {
+                let raw = match kind {
+                    VisionKind::People => people_split_of(key, &helper, &rgb, w, h, id).unwrap().filter(|s| !s.is_empty()).map(|s| s.union(FINE_SIDE)),
+                    VisionKind::Person(n, None) => {
+                        people_split_of(key, &helper, &rgb, w, h, id).unwrap().filter(|s| s.len() >= usize::from(n)).map(|s| s.coverage(usize::from(n) - 1, FINE_SIDE))
+                    }
+                    // (Body Skin and Clothes: "raw" is the lit-skin test, `Gate::STRICT`, made as sure as the final one)
+                    VisionKind::Part(p) if p.on_body() => {
+                        let split = people_split_of(key, &helper, &rgb, w, h, id).unwrap();
+                        body_coverage(&helper, kind, split.as_deref(), &rgb, w, h, id, crate::classic_body::Gate::STRICT)
+                            .unwrap()
+                            .map(|c| c.iter().map(|&v| 1.0 / (1.0 + (-sure_logit(v, true)).exp())).collect())
+                    }
+                    VisionKind::Part(p) => helper_coverage(&helper, p.mode(), &rgb, w, h, id).unwrap(),
+                    _ => None,
+                };
+                let fin = vision_logits(&helper, id, key, kind, &rgb, w, h).unwrap().map(|l| l.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect::<Vec<f32>>());
+                let zeros = vec![0.0f32; FINE_SIDE * FINE_SIDE];
+                std::fs::write(out.join(format!("{name}.{tag}.raw.gray")), bytes(raw.as_deref().unwrap_or(&zeros))).unwrap();
+                std::fs::write(out.join(format!("{name}.{tag}.gray")), bytes(fin.as_deref().unwrap_or(&zeros))).unwrap();
+                eprintln!("{name} {tag}: raw {} final {}", raw.is_some(), fin.is_some());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_weak_selection_is_kept_so_the_adaptive_mask_is_not_dropped() {
+        // Vision finds the face but in deep shadow its skin comes out at under half everywhere (0.31): that is still
+        // the selection, so `vision_resolve` fills the adaptive preset's Smooth Skin mask instead of deleting it
+        let rgb = vec![0u8; 4 * 4 * 3];
+        let weak = script("weak", &format!("head -c {} /dev/zero | tr '\\0' '\\120' > \"$5\"", FINE_SIDE * FINE_SIDE));
+        let got = vision_logits(&weak, PhotoId(1), 1, VisionKind::Part(FacePart::FaceSkin), &rgb, 4, 4).unwrap();
+        let logits = got.expect("a weak selection is a selection");
+        let a = 1.0 / (1.0 + (-logits[0]).exp());
+        assert!(a > 0.1 && a < 0.31, "{a}");
+        // a subject Vision is that unsure of is still no subject (and no near-whole-frame Background)
+        for kind in [VisionKind::Subject, VisionKind::Background, VisionKind::Text] {
+            assert_eq!(vision_logits(&weak, PhotoId(1), 1, kind, &rgb, 4, 4), Ok(None), "{kind:?}");
+        }
+        // only nothing at all is nothing
+        let faint = script("faint", &format!("head -c {} /dev/zero | tr '\\0' '\\040' > \"$5\"", FINE_SIDE * FINE_SIDE));
+        assert_eq!(vision_logits(&faint, PhotoId(1), 1, VisionKind::Part(FacePart::FaceSkin), &rgb, 4, 4), Ok(None));
+        for p in [weak, faint] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn body_skin_and_clothes_split_the_person_from_one_helper_run() {
+        // a picture 4 x 4: the top row a face, below it skin on the left (an arm) and a blue shirt on the right; the
+        // whole picture is the person. The fake helper finds no people to tell apart, and gives the body planes.
+        let (skin, shirt) = ([205u8, 150, 120], [40u8, 60, 150]);
+        let rgb: Vec<u8> = (0..16).flat_map(|i| if i < 4 || i % 4 < 2 { skin } else { shirt }).collect();
+        let n = FINE_SIDE * FINE_SIDE;
+        let face: Vec<u8> = (0..n).map(|i| if i / FINE_SIDE < FINE_SIDE / 4 { 255 } else { 0 }).collect();
+        let planes: Vec<u8> = face.iter().chain(&face).copied().chain(std::iter::repeat_n(0, n)).chain(std::iter::repeat_n(255, n)).collect();
+        let file = std::env::temp_dir().join(format!("lcc-vision-test-{}-planes", std::process::id()));
+        std::fs::write(&file, planes).unwrap();
+        let helper = script("body", &format!("[ \"$1\" = body ] || exit 2\ncp \"{}\" \"$5\"", file.display()));
+        let at = |l: &[f32], x: usize, y: usize| 1.0 / (1.0 + (-l[y * FINE_SIDE + x]).exp());
+        let (arm, cloth, face) = ((FINE_SIDE / 4, FINE_SIDE * 3 / 4), (FINE_SIDE * 3 / 4, FINE_SIDE * 3 / 4), (FINE_SIDE / 2, FINE_SIDE / 8));
+        let body = vision_logits(&helper, PhotoId(1), 0xb0d1, VisionKind::Part(FacePart::BodySkin), &rgb, 4, 4).unwrap().expect("body skin");
+        let clothes = vision_logits(&helper, PhotoId(1), 0xb0d1, VisionKind::Part(FacePart::Clothes), &rgb, 4, 4).unwrap().expect("clothes");
+        assert!(at(&body, arm.0, arm.1) > 0.9 && at(&body, cloth.0, cloth.1) < 0.1, "{} {}", at(&body, arm.0, arm.1), at(&body, cloth.0, cloth.1));
+        assert!(at(&clothes, cloth.0, cloth.1) > 0.9 && at(&clothes, arm.0, arm.1) < 0.1, "{} {}", at(&clothes, cloth.0, cloth.1), at(&clothes, arm.0, arm.1));
+        // the face is neither
+        assert!(at(&body, face.0, face.1) < 0.1 && at(&clothes, face.0, face.1) < 0.1);
+        // one person's part needs the people told apart: none here
+        assert_eq!(vision_logits(&helper, PhotoId(1), 0xb0d1, VisionKind::Person(1, Some(FacePart::Clothes)), &rgb, 4, 4), Ok(None));
+        for p in [helper, file] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn body_skin_and_clothes_are_named_as_lightroom_names_them() {
+        assert_eq!(VisionKind::parse("body skin"), Some(VisionKind::Part(FacePart::BodySkin)));
+        assert_eq!(VisionKind::parse("Clothes"), Some(VisionKind::Part(FacePart::Clothes)));
+        assert_eq!(VisionKind::parse("person 3 body skin"), Some(VisionKind::Person(3, Some(FacePart::BodySkin))));
+        assert_eq!(VisionKind::parse("person 16 clothes"), Some(VisionKind::Person(16, Some(FacePart::Clothes))));
+        assert_eq!(VisionKind::Person(16, Some(FacePart::Clothes)).text(), "person 16 clothes");
+        assert_eq!(VisionKind::Person(2, Some(FacePart::BodySkin)).text(), "person 2 body skin");
+        // (the parts before them keep their stored names)
+        assert_eq!(VisionKind::Person(16, Some(FacePart::Hair)).text(), "person 16 hair");
+        assert_eq!(VisionKind::Person(1, None).text(), "person 1");
+        assert_eq!((FacePart::BodySkin.label(), FacePart::Clothes.label()), ("Body Skin", "Clothes"));
+        assert!(FacePart::BodySkin.on_body() && FacePart::Clothes.on_body() && !FacePart::Hair.on_body());
+    }
+
+    #[test]
+    fn a_person_s_unsure_part_is_not_halved() {
+        let s = |v: f32, person: bool| 1.0 / (1.0 + (-sure_logit(v, person)).exp());
+        // a shaded arm at 0.4 stays 0.4 for a person; other selections are made twice as sure either way
+        assert!((s(0.4, true) - 0.4).abs() < 0.01, "{}", s(0.4, true));
+        assert!(s(0.4, false) < 0.32);
+        assert!(s(0.9, true) > 0.98 && s(0.9, false) > 0.98);
+        // and the background under a tenth stays surely out (no faint wash over the frame)
+        assert!(s(0.05, true) < 0.005 && s(0.002, true) < 1e-4);
     }
 
     #[test]

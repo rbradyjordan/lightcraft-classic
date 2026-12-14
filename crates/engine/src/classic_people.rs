@@ -422,6 +422,18 @@ impl PeopleSplit {
         out
     }
 
+    /// Vision's person segmentation of the whole frame, 0..1 over the frame stretched to `side × side`.
+    pub fn segmentation(&self, side: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; side * side];
+        out.par_chunks_mut(side.max(1)).enumerate().for_each(|(y, row)| {
+            let v = (y as f32 + 0.5) / side as f32;
+            for (x, o) in row.iter_mut().enumerate() {
+                *o = sample_square(&self.raw.seg, self.raw.side, (x as f32 + 0.5) / side as f32, v);
+            }
+        });
+        out
+    }
+
     /// Everyone (All People) over the frame stretched to `side × side`: the person segmentation and every person.
     pub fn union(&self, side: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; side * side];
@@ -945,10 +957,12 @@ pub fn split(raw: &PeopleRaw, rgb: &[u8], w: usize, h: usize) -> PeopleSplit {
         }
     }
 
-    // 7.–9. everyone grows at once over what Vision calls a person, along the picture's edges; outside their own
-    // region a step costs a person more; the first to reach a cell keeps it
-    let domain: Vec<bool> =
-        (0..cells).map(|i| seeds[i] >= 0 || own.iter().any(|o| o[i] >= 0.5) || insts.iter().any(|m| m[i] >= 0.5)).collect();
+    // 7.–9. everyone grows at once over what Vision calls a person (its instances and its person segmentation: in
+    // shadow the instances often stop short of an arm or dark clothes the segmentation still holds, a little unsure),
+    // along the picture's edges; outside their own region a step costs a person more; the first to reach a cell keeps it
+    let domain: Vec<bool> = (0..cells)
+        .map(|i| seeds[i] >= 0 || own.iter().any(|o| o[i] >= 0.5) || insts.iter().any(|m| m[i] >= 0.35) || seg[i] >= 0.4)
+        .collect();
     let lab_img = work_lab(rgb, w, h, ww, wh);
     let cost = edge_cost(&lab_img, ww, wh);
     let mut dist = vec![f32::INFINITY; cells];

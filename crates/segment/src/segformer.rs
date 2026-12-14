@@ -342,6 +342,25 @@ pub fn fit_edges(rgb: &[u8], w: usize, h: usize, cov: &[f32], side: usize, steep
     fitted.iter().map(|v| ((v - 0.5) * steep + 0.5).clamp(0.0, 1.0)).collect()
 }
 
+/// [`fit_edges`] for a person's matte, which is weak where they are in shadow: give it a gentle `steep` (1.25) and a
+/// plateau of 0.45 (a shaded arm Vision is unsure of) stays about 0.45 instead of being pushed out, and nothing the
+/// model surely selects (0.5 and up) comes out less selected than the model had it.
+pub fn fit_person_edges(rgb: &[u8], w: usize, h: usize, cov: &[f32], side: usize, steep: f32) -> Vec<f32> {
+    if w == 0 || h == 0 || side == 0 || rgb.len() != w * h * 3 || cov.len() != side * side {
+        return cov.to_vec();
+    }
+    let guide = guide_of(rgb, w, h, side);
+    let fitted = guided(&guide, cov, side, side, (side / 170).max(2), 1e-4);
+    fitted
+        .iter()
+        .zip(cov)
+        .map(|(v, c)| {
+            let v = ((v - 0.5) * steep + 0.5).clamp(0.0, 1.0);
+            if *c >= 0.5 { v.max(*c) } else { v }
+        })
+        .collect()
+}
+
 /// The picture's colours on a `side × side` grid: what edges are fitted to.
 fn guide_of(rgb: &[u8], w: usize, h: usize, side: usize) -> [Vec<f32>; 3] {
     let mut guide = [vec![0f32; side * side], vec![0f32; side * side], vec![0f32; side * side]];
@@ -402,5 +421,41 @@ impl SegFormer {
             out.push(Some(fitted.iter().map(|v| ((v - 0.5) * 2.0 + 0.5).clamp(0.0, 1.0)).collect()));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod person_edge_tests {
+    /// A dark, flat picture (a person in shadow: nothing for the fit to follow) under a matte with a sure middle and a
+    /// plateau of 0.45 around it, as Vision gives for a shaded arm.
+    fn shaded(side: usize) -> (Vec<u8>, Vec<f32>) {
+        let rgb = vec![18u8; side * side * 3];
+        let cov = (0..side * side)
+            .map(|i| {
+                let (x, y) = (i % side, i / side);
+                if (24..40).contains(&x) && (24..40).contains(&y) {
+                    0.9
+                } else if (8..56).contains(&x) && (8..56).contains(&y) {
+                    0.45
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        (rgb, cov)
+    }
+
+    #[test]
+    fn a_person_s_unsure_plateau_is_kept() {
+        let side = 64;
+        let (rgb, cov) = shaded(side);
+        let at = |v: &[f32], x: usize, y: usize| v[y * side + x];
+        let gentle = super::fit_person_edges(&rgb, side, side, &cov, side, 1.25);
+        // the 0.45 plateau stays about 0.45 (the subject fit pushes it to under 0.4)
+        assert!(at(&gentle, 14, 14) >= 0.43, "plateau: {}", at(&gentle, 14, 14));
+        assert!(at(&super::fit_edges(&rgb, side, side, &cov, side, 2.5), 14, 14) < 0.4);
+        // the sure middle is never made less sure than the model had it, and outside stays out
+        assert!(at(&gentle, 32, 32) >= 0.9, "middle: {}", at(&gentle, 32, 32));
+        assert!(at(&gentle, 1, 1) < 0.05, "outside: {}", at(&gentle, 1, 1));
     }
 }

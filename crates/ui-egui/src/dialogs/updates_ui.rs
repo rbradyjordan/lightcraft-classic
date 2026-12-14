@@ -1,7 +1,7 @@
 //! Software updates, background check at startup, and startup prompt modal.
 //!
-//! Nightly is updated by the ArtCraft Launcher, never by this app's stable release feed: every entry
-//! point below returns early on [`crate::channel::is_nightly`], so no check runs, no result dialog
+//! Nightly is updated by the ArtCraft Launcher and LightCraft Classic by its own download, never by this
+//! app's stable release feed: every entry point below returns early on [`crate::channel::updates_off`], so no check runs, no result dialog
 //! opens and a ready stable update is never installed under a Nightly build.
 
 use serde_json::Value;
@@ -69,7 +69,7 @@ impl LightcraftApp {
     /// in `on_exit` when the process ends there without dropping the app.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_pending_update(&mut self) {
-        if crate::channel::is_nightly() {
+        if crate::channel::updates_off() {
             return;
         }
         self.updates_rt.updater.start_pending_update();
@@ -80,7 +80,7 @@ impl LightcraftApp {
 pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        !crate::channel::is_nightly()
+        !crate::channel::updates_off()
             && (app.updates_rt.updater.prompt_open() || !matches!(app.updates_rt.updater.status(), Status::Idle | Status::Updated(_)))
     }
     #[cfg(target_arch = "wasm32")]
@@ -93,7 +93,7 @@ pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
 pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if crate::channel::is_nightly() {
+        if crate::channel::updates_off() {
             // Also keeps a command-palette or shortcut invocation from asking the stable feed.
             return Err("LightCraft Nightly is updated by the ArtCraft Launcher".into());
         }
@@ -117,7 +117,7 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if crate::channel::is_nightly() {
+        if crate::channel::updates_off() {
             return;
         }
         let rt = &mut app.updates_rt;
@@ -302,7 +302,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if crate::channel::is_nightly() {
+        if crate::channel::updates_off() {
             return;
         }
         // The close for a ready update waits until nothing is unsaved.

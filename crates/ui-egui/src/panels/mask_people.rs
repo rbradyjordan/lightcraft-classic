@@ -16,18 +16,17 @@ use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 
 /// The parts Lightroom offers for a person, in its order: (label, the engine's part, `None` = the whole person).
-/// Body Skin and Clothes are not told apart here yet: shown, not offered.
-const PARTS: [(&str, Option<&str>, bool); 10] = [
-    ("Entire Person", None, true),
-    ("Face Skin", Some("face skin"), true),
-    ("Body Skin", None, false),
-    ("Eyebrows", Some("eyebrows"), true),
-    ("Eye Sclera", Some("eye sclera"), true),
-    ("Iris and Pupil", Some("iris and pupil"), true),
-    ("Lips", Some("lips"), true),
-    ("Teeth", Some("teeth"), true),
-    ("Hair", Some("hair"), true),
-    ("Clothes", None, false),
+const PARTS: [(&str, Option<&str>); 10] = [
+    ("Entire Person", None),
+    ("Face Skin", Some("face skin")),
+    ("Body Skin", Some("body skin")),
+    ("Eyebrows", Some("eyebrows")),
+    ("Eye Sclera", Some("eye sclera")),
+    ("Iris and Pupil", Some("iris and pupil")),
+    ("Lips", Some("lips")),
+    ("Teeth", Some("teeth")),
+    ("Hair", Some("hair")),
+    ("Clothes", Some("clothes")),
 ];
 
 #[derive(Clone)]
@@ -339,18 +338,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bo
             ui.add_space(4.0);
             let (lr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
             ui.painter().text(pos2(lr.left() + 10.0, lr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr("Mask Options"), t.font(11.0), g(0xd0));
-            for (i, (label, _, offered)) in PARTS.iter().enumerate() {
+            for (i, (label, _)) in PARTS.iter().enumerate() {
                 let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::hover());
-                if *offered {
-                    let (clicked, _) = super::classic_check(ui, t, &format!("peoplePart:{i}"), label, pick.parts[i], pos2(rr.left() + 22.0, rr.center().y));
-                    if clicked {
-                        pick.parts[i] = !pick.parts[i];
-                    }
-                } else {
-                    // (not told apart here yet: there, as in Lightroom's list, but not to be ticked)
-                    let b = Rect::from_center_size(pos2(rr.left() + 28.0, rr.center().y), vec2(11.0, 11.0));
-                    ui.painter().rect(b, 1.0, g(0x46), Stroke::new(1.0, g(0x66)), egui::StrokeKind::Inside);
-                    ui.painter().text(pos2(rr.left() + 42.0, rr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(11.0), g(0x7c));
+                let (clicked, _) = super::classic_check(ui, t, &format!("peoplePart:{i}"), label, pick.parts[i], pos2(rr.left() + 22.0, rr.center().y));
+                if clicked {
+                    pick.parts[i] = !pick.parts[i];
                 }
             }
             let ticked = pick.parts.iter().filter(|p| **p).count();
@@ -430,9 +422,9 @@ fn make(app: &mut LightcraftApp, ctx: &egui::Context, pick: &Pick) {
     } else {
         format!("{} People", people.len())
     };
-    let parts: Vec<&(&str, Option<&str>, bool)> = PARTS.iter().enumerate().filter(|(i, p)| pick.parts[*i] && p.2).map(|(_, p)| p).collect();
+    let parts: Vec<&(&str, Option<&str>)> = PARTS.iter().enumerate().filter(|(i, _)| pick.parts[*i]).map(|(_, p)| p).collect();
     // one selection per person and part (everyone at once when all are chosen): its shape and its name
-    let pieces = |part: &(&str, Option<&str>, bool)| -> Vec<(serde_json::Value, String)> {
+    let pieces = |part: &(&str, Option<&str>)| -> Vec<(serde_json::Value, String)> {
         if all {
             let shape = match part.1 {
                 None => json!({"kind": "people"}),

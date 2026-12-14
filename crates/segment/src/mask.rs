@@ -236,14 +236,23 @@ pub fn keep_in_box(logits: &mut [f32], side: usize, rect: [f32; 4], grow: f32) {
 /// the largest piece are dropped and small holes inside the selection are filled (LightCraft Classic). `keep`: points
 /// (0..1) whose pieces stay whatever their size (where the person clicked); `ratio`: an island under 1/`ratio` of the largest piece goes.
 pub fn despeckle(logits: &mut [f32], side: usize, keep: &[(f32, f32)], ratio: usize) {
+    despeckle_with(logits, side, keep, ratio, None);
+}
+
+/// [`despeckle`], keeping besides every island that overlaps `sure` (a `side × side` plane, 0..1) at 0.5 and up on at
+/// least a quarter of its cells: a model's own surely-selected part (a hand Vision's person segmentation holds that
+/// the mask reached only as a separate island) is not a speck however small.
+pub fn despeckle_with(logits: &mut [f32], side: usize, keep: &[(f32, f32)], ratio: usize, sure: Option<&[f32]>) {
     if side == 0 || logits.len() != side * side {
         return;
     }
+    let sure = sure.filter(|s| s.len() == side * side);
     let kept: Vec<usize> = keep.iter().map(|(x, y)| ((y.clamp(0.0, 1.0) * (side - 1) as f32).round() as usize) * side + (x.clamp(0.0, 1.0) * (side - 1) as f32).round() as usize).collect();
     let islands = pieces(logits, side, true);
     let largest = islands.iter().map(Vec::len).max().unwrap_or(0);
     for island in &islands {
-        if island.len() * ratio < largest && !kept.iter().any(|k| island.contains(k)) {
+        let held = sure.is_some_and(|s| island.iter().filter(|&&c| s[c] >= 0.5).count() * 4 >= island.len());
+        if island.len() * ratio < largest && !held && !kept.iter().any(|k| island.contains(k)) {
             for &c in island {
                 if let Some(v) = logits.get_mut(c) {
                     *v = -v.abs() - 1.0;
@@ -283,6 +292,35 @@ mod despeckle_tests {
         assert!(m[35 * side + 35] < 0.0);
         assert!(m[2 * side + 37] > 0.0);
         assert!(m[0] < 0.0);
+    }
+
+    #[test]
+    fn an_island_the_model_surely_holds_stays() {
+        // a body, and a small separate island (a hand in shadow) the person segmentation surely holds
+        let side = 64;
+        let mut m = vec![-5.0f32; side * side];
+        for y in 4..60 {
+            for x in 4..40 {
+                m[y * side + x] = 5.0;
+            }
+        }
+        for y in 30..33 {
+            for x in 50..53 {
+                m[y * side + x] = 2.0;
+            }
+        }
+        let mut sure = vec![0.0f32; side * side];
+        for y in 29..34 {
+            for x in 49..54 {
+                sure[y * side + x] = 0.8;
+            }
+        }
+        let mut plain = m.clone();
+        super::despeckle(&mut plain, side, &[], 60);
+        assert!(plain[31 * side + 51] < 0.0, "without the segmentation it is a speck");
+        super::despeckle_with(&mut m, side, &[], 60, Some(&sure));
+        assert!(m[31 * side + 51] > 0.0, "the island the segmentation holds is kept");
+        assert!(m[20 * side + 20] > 0.0);
     }
 
     #[test]

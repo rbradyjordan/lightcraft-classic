@@ -43,6 +43,18 @@ pub fn is_nightly() -> bool {
     identity() == LaunchIdentity::NightlyV1
 }
 
+/// Whether the stable update feed is off for this program: Nightly (the ArtCraft Launcher updates it) and
+/// LightCraft Classic, whose updates come from its own download. The stock feed's installer would replace
+/// the Classic app with upstream LightCraft, so Classic never checks it, offers it or installs from it.
+pub fn updates_off() -> bool {
+    static CLASSIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    updates_off_for(is_nightly(), *CLASSIC.get_or_init(lightcraft_engine::classic_agents::classic_program))
+}
+
+pub const fn updates_off_for(nightly: bool, classic: bool) -> bool {
+    nightly || classic
+}
+
 pub const fn id_for(identity: LaunchIdentity) -> &'static str {
     match identity {
         LaunchIdentity::Stable => APP_ID,
@@ -124,6 +136,8 @@ mod tests {
     fn an_unselected_channel_is_stable_and_a_caption_carries_the_channel_name() {
         assert_eq!(identity(), LaunchIdentity::Stable);
         assert!(!is_nightly());
+        assert!(!updates_off_for(false, false), "Stable LightCraft keeps its update feed");
+        assert!(updates_off_for(true, false) && updates_off_for(false, true), "Nightly and Classic never use it");
         assert_eq!(name(), APP_NAME);
         assert_eq!(window_title(None), "LightCraft");
         assert_eq!(window_title(Some("")), "LightCraft");

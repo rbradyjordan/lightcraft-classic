@@ -1737,6 +1737,10 @@ pub(crate) fn pill_button(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, 
 fn develop_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, id: PhotoId) {
     tool_row(app, ui, c);
     let tool = app.ui.right;
+    // a Lens Blur tool left armed when another tool's drawer opened: put down (the loupe hands the pointer to that tool)
+    if tool != RightPanel::Edit && lens_blur::is_tool(&app.ui.tool) && !ui.is_sizing_pass() {
+        app.ui.tool.clear();
+    }
     // (the Crop Frame tool goes back to its well when the crop tool closes)
     if tool != RightPanel::Crop {
         crop::crop_frame_put_back(ui.ctx());

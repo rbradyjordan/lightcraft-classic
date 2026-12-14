@@ -293,13 +293,8 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             let gain = if e < 0.0 { 1.0 - 7.0 * e } else { 1.0 };
             sample_seg(seg.as_ref(), detail, gain, frame, w, h, log_l, &mut out);
             // Select Objects' Feather: the border blurred too, by up to 2 % of the long edge more
-            let feather = match shape {
-                MaskShape::Object { feather, .. } => (*feather / 100.0).clamp(0.0, 1.0) as f32,
-                _ => 0.0,
-            };
-            let sigma = (e.max(0.0) * e.max(0.0) + feather * feather).sqrt() * 0.02 * frame_px(frame, w);
-            if e > 0.0 || feather > 0.0 {
-                smooth_plane(&mut out, sigma);
+            if let Some(k) = soft_border(shape) {
+                smooth_plane(&mut out, k * frame_px(frame, w));
             }
         }
         // not computed yet (no clicks, or a build without the model): nothing selected
@@ -417,6 +412,60 @@ fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Fram
 
 fn frame_px(frame: &Frame, w: usize) -> f32 {
     frame.px_per_long(w) as f32
+}
+
+/// The blur a Select Objects or Describe selection's border gets from its Edge above 0 and (Select
+/// Objects) its Feather, as a Gaussian sigma in long-edge units: up to 2 % of the long edge each,
+/// combined as blurs in a row do (√(e² + f²)). `None`: no blur (both at 0, or another shape).
+fn soft_border(shape: &MaskShape) -> Option<f32> {
+    let (edge, feather) = match shape {
+        MaskShape::Object { edge, feather, .. } => (*edge, *feather),
+        MaskShape::Prompt { edge, .. } => (*edge, 0.0),
+        _ => return None,
+    };
+    let unit = |v: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let (e, f) = (unit(edge), unit(feather));
+    (e > 0.0 || f > 0.0).then(|| (e * e + f * f).sqrt() * 0.02)
+}
+
+/// How far (output pixels) any visible mask of `s` reads around a pixel when it blurs its own
+/// alpha: a Select Objects mask's Feather and a selection's Edge above 0 ([`soft_border`]).
+pub fn reach_px(s: &lightcraft_develop::DevelopSettings, px_per_long: f64) -> f32 {
+    s.masks
+        .iter()
+        .filter(|m| m.visible)
+        .flat_map(|m| &m.components)
+        .filter(|c| match &c.shape {
+            MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } => seg.is_some() || !detail.is_empty(),
+            _ => false,
+        })
+        .filter_map(|c| soft_border(&c.shape))
+        .map(|k| {
+            let sigma = (k * px_per_long as f32).max(0.5);
+            lightcraft_raster::blur::box_radii(sigma).iter().sum::<usize>() as f32
+        })
+        .fold(0.0, f32::max)
+}
+
+/// `win` (a window of the `full_w × full_h` output) grown by the masks' [`reach_px`], so a zoomed
+/// view feathers a mask's edge with the mask around it, as the whole render does (the render is
+/// cut back to `win`, see [`crate::Plan::keep`]).
+pub fn window_for_reads(
+    s: &lightcraft_develop::DevelopSettings,
+    full_w: usize,
+    full_h: usize,
+    px_per_long: f64,
+    win: crate::PixelWindow,
+) -> crate::PixelWindow {
+    let r = reach_px(s, px_per_long);
+    if r <= 0.0 {
+        return win;
+    }
+    let m = r.ceil() as usize + 2;
+    let (x0, y0) = (win.x.saturating_sub(m), win.y.saturating_sub(m));
+    let x1 = win.x.saturating_add(win.w).saturating_add(m).min(full_w.max(1));
+    let y1 = win.y.saturating_add(win.h).saturating_add(m).min(full_h.max(1));
+    crate::PixelWindow { x: x0, y: y0, w: x1.saturating_sub(x0).max(1), h: y1.saturating_sub(y0).max(1) }
 }
 
 fn smooth_plane(p: &mut Plane, sigma: f32) {
@@ -1048,3 +1097,6 @@ fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, i
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_feather;

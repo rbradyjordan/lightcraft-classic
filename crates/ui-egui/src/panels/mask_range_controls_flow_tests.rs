@@ -449,3 +449,127 @@ fn range_parent_disabled_measurement_and_sizing_cannot_edit_or_replay_ordinary_c
         assert_eq!(f.app.ui.mask_overlay_mode, "colorOnBw", "a deliberate fresh action still works");
     }
 }
+
+fn radial() -> MaskShape {
+    MaskShape::Radial { center: lightcraft_geom::Point::new(0.4, 0.45), rx: 0.2, ry: 0.15, angle: 12.0, feather: 50.0, invert: false }
+}
+fn feathered_object() -> MaskShape {
+    MaskShape::Object {
+        hint: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+        exclude: vec![],
+        seg: Some(lightcraft_develop::SegMask::from_logits(1, &[0.7])),
+        detail: vec![],
+        edge: 12.0,
+        rect: None,
+        feather: 20.0,
+    }
+}
+
+// Given a Radial Gradient that is already drawn, its Feather slider (Lightroom's, under the
+// gradient) re-feathers that gradient: live while held, one Undo step, nothing else of it moves,
+// and the mask overlay stays up meanwhile (Feather shapes the mask, it is judged on the overlay).
+// Before, a Radial Gradient had no Feather control in either Masking panel: only `mask.update`.
+#[test]
+fn range_parent_radial_feather_on_an_existing_gradient_is_one_undo_and_keeps_its_geometry() {
+    let mut f = Fixture::new(&[radial(), lum()]);
+    let before = f.settings();
+    let other = f.other();
+    let undo = f.app.session.undo.len();
+    let at = f.held_drag(0, "radialFeather", 0.5, 0.9);
+    let MaskShape::Radial { center, rx, ry, angle, feather, invert } = f.shape(0) else { panic!() };
+    assert!(feather > 80.0, "the held drag re-feathers the gradient live: {feather}");
+    let MaskShape::Radial { center: c0, rx: x0, ry: y0, angle: a0, invert: i0, .. } = radial() else { panic!() };
+    assert_eq!((center, rx, ry, angle, invert), (c0, x0, y0, a0, i0), "only the feather changes");
+    assert_eq!(f.app.session.undo.len(), undo, "held edit has no intermediate Undo steps");
+    assert!(!crate::panels::detail::adjusting(&f.app), "the overlay stays while the feather is dragged");
+    f.isolated(&before, &other, 0);
+    f.release(at);
+    assert_eq!(f.app.session.undo.len(), undo + 1);
+    f.isolated(&before, &other, 0);
+    f.undo(&before, &other, undo);
+    // an exact value, then the default back with a double-click on the name
+    f.text(0, "radialFeather", "15");
+    f.key(Key::Enter);
+    let MaskShape::Radial { feather, .. } = f.shape(0) else { panic!() };
+    assert_eq!(feather, 15.0);
+    f.isolated(&before, &other, 0);
+    f.text(0, "radialFeather", "250");
+    f.key(Key::Enter);
+    let MaskShape::Radial { feather, .. } = f.shape(0) else { panic!() };
+    assert_eq!(feather, 100.0, "clamped to 0..100");
+}
+
+// Given a Select Objects mask that already exists, its Feather re-feathers it from the stored
+// selection: live while held, one Undo step, Edge and the selection untouched, the overlay up.
+#[test]
+fn range_parent_object_feather_on_an_existing_selection_is_one_undo_and_keeps_the_overlay() {
+    let mut f = Fixture::new(&[feathered_object()]);
+    let before = f.settings();
+    let other = f.other();
+    let undo = f.app.session.undo.len();
+    let at = f.held_drag(0, "objectFeather", 0.2, 0.75);
+    let MaskShape::Object { feather, edge, seg, hint, .. } = f.shape(0) else { panic!() };
+    assert!(feather > 60.0, "live: {feather}");
+    let MaskShape::Object { edge: e0, seg: s0, hint: h0, .. } = feathered_object() else { panic!() };
+    assert_eq!((edge, seg, hint), (e0, s0, h0));
+    assert_eq!(f.app.session.undo.len(), undo);
+    assert!(!crate::panels::detail::adjusting(&f.app), "the overlay stays while the feather is dragged");
+    f.release(at);
+    assert_eq!(f.app.session.undo.len(), undo + 1);
+    f.isolated(&before, &other, 0);
+    f.undo(&before, &other, undo);
+}
+
+// Given the Classic shell (Lightroom's one-line rows), an existing Radial Gradient shows its
+// Feather row, a drag on it re-feathers the gradient as one Undo step and keeps the overlay; so
+// does a Select Objects mask's Feather row (the Classic rows name their component in the drag's
+// marker, which the overlay used to read as an adjustment and hid)
+#[test]
+fn classic_rows_feather_existing_radial_and_object_masks() {
+    for (shape, id) in [(radial(), "radialFeather"), (feathered_object(), "objectFeather")] {
+        let mut f = Fixture::new(&[shape.clone()]);
+        crate::classic::set_compact_sliders(&f.ctx, true);
+        f.frame(vec![]);
+        let before = f.settings();
+        let undo = f.app.session.undo.len();
+        let r = f.rect(&format!("slider:{id}"));
+        let from = egui::pos2(egui::lerp(r.x_range(), 0.3), r.center().y);
+        let to = egui::pos2(egui::lerp(r.x_range(), 0.85), r.center().y);
+        f.frame(vec![Event::PointerMoved(from)]);
+        f.pointer(from, true);
+        f.frame(vec![Event::PointerMoved(egui::pos2((from.x + to.x) / 2.0, from.y))]);
+        f.frame(vec![Event::PointerMoved(to)]);
+        let feather = match f.shape(0) {
+            MaskShape::Radial { feather, .. } | MaskShape::Object { feather, .. } => feather,
+            other => panic!("{other:?}"),
+        };
+        assert!(feather > 70.0, "{id}: live {feather}");
+        assert!(f.app.ui.dragging_control.as_deref().is_some_and(|c| c.ends_with(id)), "{id}: {:?}", f.app.ui.dragging_control);
+        assert!(!crate::panels::detail::adjusting(&f.app), "{id}: the overlay stays while the feather is dragged");
+        f.release(to);
+        assert_eq!(f.app.session.undo.len(), undo + 1, "{id}: one Undo step");
+        f.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(f.settings(), before, "{id}: Undo restores the feather");
+    }
+}
+
+#[test]
+fn mask_shaping_rows_keep_the_overlay_in_both_shells() {
+    use crate::panels::detail::shapes_graphics;
+    for id in [
+        "refine",
+        "smoothness",
+        "edge",
+        "objectFeather",
+        "radialFeather",
+        "mask-local:refine",
+        "mask-range:0:edge",
+        "mask-range:3:objectFeather",
+        "mask-range:1:radialFeather",
+    ] {
+        assert!(shapes_graphics(id), "{id}");
+    }
+    for id in ["exposure", "mask-local:exposure", "mask-range:0:exposure", "mask-range:", "mask-range:edge"] {
+        assert!(!shapes_graphics(id), "{id}");
+    }
+}

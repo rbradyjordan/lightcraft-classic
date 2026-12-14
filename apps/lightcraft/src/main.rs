@@ -740,7 +740,9 @@ fn main() -> eframe::Result {
                 // keys of the user's own with Lightroom Classic's keys
                 lightcraft_ui_egui::classic::seed(&mut app.ui, fresh_settings);
                 // Nightly uses the Launcher for updates. On Stable the flag overrides the loaded preference for this run.
-                app.set_startup_update_check(!nightly && !skip_update_check && app.ui.settings.check_for_updates_at_start);
+                app.set_startup_update_check(
+                    !nightly && !lightcraft_ui_egui::channel::updates_off() && !skip_update_check && app.ui.settings.check_for_updates_at_start,
+                );
                 // the recent libraries to choose from (issue #1290), checked on a worker once shown
                 if launch == Launch::Ask {
                     problem = Some(LibraryProblem::choose_later(&app.ui.settings));

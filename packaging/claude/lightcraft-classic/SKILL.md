@@ -38,7 +38,7 @@ The app refreshes the summary once a day while the connector is on and keeps a w
 
 ## Tools
 
-- `ai_mask {kind, values?, id?}`: one-click mask and its adjustments in one call. Kinds: subject, sky, background, people, mountains, architecture, vegetation, water, natural ground, artificial ground, face skin, teeth, iris and pupil, eye sclera, lips, eyebrows, hair. Sky and the landscape kinds need the scene pack.
+- `ai_mask {kind, values?, id?}`: one-click mask and its adjustments in one call. Kinds: subject, sky, background, people, mountains, architecture, vegetation, water, natural ground, artificial ground, face skin, body skin, teeth, iris and pupil, eye sclera, lips, eyebrows, hair, clothes. Sky and the landscape kinds need the scene pack.
 - `lens_blur {amount, id?}`: depth-based with the depth pack installed (`usesDepth` in the reply).
 - `set_develop {values}` after `list_controls`; `get_develop`; `crop`; `apply_preset`.
 - `render_preview {id?, max_side?}` to look; `export` to write files (ask where).

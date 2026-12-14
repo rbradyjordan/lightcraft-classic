@@ -11,11 +11,11 @@ use crate::tools::{ToolResult, activate, exec, tool};
 /// What the server tells a client about Classic, after the general instructions.
 pub const INSTRUCTIONS: &str = "This is LightCraft Classic, a Lightroom Classic-style build: its panels, sliders and masks follow Lightroom's names and behave like them. \
 Start a session with classic_status (what is installed, how many photos) and editing_style (how the owner edits: their typical slider values, presets, profiles, per camera, and what changed lately); begin an edit from their typical values instead of neutral ones, and say when you depart from them. \
-One-click masks: ai_mask {kind: subject | sky | background | people | mountains | architecture | vegetation | water | natural ground | artificial ground | face skin | teeth | iris and pupil | eye sclera | lips | eyebrows | hair, values?: {exposure: -0.5, …}} makes the mask and applies the adjustments in one call; render_preview shows the result. \
+One-click masks: ai_mask {kind: subject | sky | background | people | mountains | architecture | vegetation | water | natural ground | artificial ground | face skin | body skin | teeth | iris and pupil | eye sclera | lips | eyebrows | hair | clothes, values?: {exposure: -0.5, …}} makes the mask and applies the adjustments in one call; render_preview shows the result. \
 ml_presets lists the Machine Learning Presets worked out for the photo from the owner's own edits (apply one as a starting point, and call them Machine Learning Presets, not AI). lens_blur {amount} blurs by real distance when the depth model is installed. intelligent_features lists and downloads the model packs. lightroom_import finds and brings in the owner's Lightroom catalogs, presets and profiles. \
 Every model runs on the owner's computer: no photo, mask or edit is uploaded by the app.";
 
-const MASK_KINDS: [&str; 17] = [
+const MASK_KINDS: [&str; 19] = [
     "subject",
     "sky",
     "background",
@@ -27,12 +27,14 @@ const MASK_KINDS: [&str; 17] = [
     "natural ground",
     "artificial ground",
     "face skin",
+    "body skin",
     "teeth",
     "iris and pupil",
     "eye sclera",
     "lips",
     "eyebrows",
     "hair",
+    "clothes",
 ];
 
 pub fn tools() -> Vec<Value> {
@@ -55,7 +57,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "ai_mask",
             "One-click AI mask",
-            "Make a one-click mask on the photo, as Lightroom's Masking panel does, and optionally adjust it in the same call. subject, people, background and the face parts use macOS Vision; sky and the landscape kinds need the scene pack (intelligent_features). Returns the new mask's id; look with render_preview.",
+            "Make a one-click mask on the photo, as Lightroom's Masking panel does, and optionally adjust it in the same call. subject, people, background and the People parts (the face parts, body skin and clothes) use macOS Vision; sky and the landscape kinds need the scene pack (intelligent_features). Returns the new mask's id; look with render_preview.",
             json!({
                 "id": photo_id,
                 "kind": {"type": "string", "enum": MASK_KINDS, "description": "What to select"},
@@ -127,7 +129,9 @@ pub fn call(b: &mut dyn Backend, name: &str, args: &Value) -> Option<ToolResult>
             let params = match kind {
                 "subject" | "sky" | "background" | "people" => json!({"kind": kind, "name": label}),
                 "mountains" | "architecture" | "vegetation" | "water" | "natural ground" | "artificial ground" => json!({"kind": "landscape", "class": kind, "name": label}),
-                "face skin" | "teeth" | "iris and pupil" | "eye sclera" | "lips" | "eyebrows" | "hair" => json!({"kind": "part", "part": kind, "name": label}),
+                "face skin" | "body skin" | "teeth" | "iris and pupil" | "eye sclera" | "lips" | "eyebrows" | "hair" | "clothes" => {
+                    json!({"kind": "part", "part": kind, "name": label})
+                }
                 other => return Some(ToolResult::error(format!("no mask kind `{other}`; one of: {}", MASK_KINDS.join(", ")))),
             };
             ToolResult::from(activate(b, args).and_then(|_| {
@@ -185,4 +189,44 @@ pub fn call(b: &mut dyn Backend, name: &str, args: &Value) -> Option<ToolResult>
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records the engine commands a tool runs.
+    #[derive(Default)]
+    struct Seen(Vec<Value>);
+
+    impl Backend for Seen {
+        fn call(&mut self, _method: &str, params: Value) -> Result<Value, String> {
+            self.0.push(params);
+            Ok(json!({"id": 1}))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "seen".into()
+        }
+    }
+
+    #[test]
+    fn body_skin_and_clothes_are_one_click_people_parts() {
+        for (kind, label) in [("body skin", "Body skin"), ("clothes", "Clothes")] {
+            let mut b = Seen::default();
+            let r = call(&mut b, "ai_mask", &json!({"kind": kind})).expect("a Classic tool");
+            assert!(!r.is_error, "{kind}");
+            assert_eq!(b.0[0], json!({"command": "mask.add", "params": {"kind": "part", "part": kind, "name": label}}));
+        }
+        // every People part offered is one the engine makes
+        for kind in MASK_KINDS.iter().skip_while(|k| **k != "face skin") {
+            assert!(
+                matches!(lightcraft_engine::classic_vision::VisionKind::parse(kind), Some(lightcraft_engine::classic_vision::VisionKind::Part(_))),
+                "{kind}"
+            );
+        }
+        assert!(INSTRUCTIONS.contains("body skin") && INSTRUCTIONS.contains("clothes"));
+    }
 }

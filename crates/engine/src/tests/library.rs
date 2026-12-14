@@ -995,3 +995,60 @@ fn making_the_quick_collection_keeps_the_undo_and_redo_history() {
     assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
     s.execute("edit.redo", &json!({})).unwrap();
 }
+
+/// Feather changed on masks that already exist (a Radial Gradient's, a Select Objects mask's) is
+/// one Undo step per drag, and survives a restart, with or without a clean close.
+#[test]
+fn feather_changed_on_existing_masks_undoes_and_survives_restart() {
+    use lightcraft_develop::{MaskShape, SegMask};
+    use lightcraft_geom::Point;
+    let dir = temp_dir("mask-feather");
+    let mut s = open(&dir, true);
+    let id = s.selection.active.unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let radial = s.active_mask.unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let object = s.active_mask.unwrap();
+    let seg = SegMask::from_logits(2, &[8.0, -8.0, 8.0, -8.0]);
+    let shape = |feather: f64| MaskShape::Object {
+        hint: vec![Point::new(0.25, 0.5)],
+        exclude: vec![],
+        seg: Some(seg.clone()),
+        detail: vec![],
+        edge: 0.0,
+        rect: None,
+        feather,
+    };
+    s.execute("mask.update", &json!({"id": object, "shape": shape(0.0)})).unwrap();
+    let radial_shape = |s: &Session| s.develop_of(id).unwrap().masks.iter().find(|m| m.id == radial).unwrap().components[0].shape.clone();
+    let MaskShape::Radial { center, rx, ry, angle, invert, .. } = radial_shape(&s) else { panic!() };
+    let undo = s.undo.len();
+    // a drag on each Feather: one Undo step each
+    for (mask, values) in [(radial, [60.0, 75.0, 90.0]), (object, [10.0, 40.0, 65.0])] {
+        s.execute("develop.beginInteraction", &json!({"label": "Feather"})).unwrap();
+        for v in values {
+            let shape = if mask == radial { MaskShape::Radial { center, rx, ry, angle, feather: v, invert } } else { shape(v) };
+            s.execute("mask.update", &json!({"id": mask, "shape": shape})).unwrap();
+        }
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+    }
+    assert_eq!(s.undo.len(), undo + 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let after_undo = s.develop_of(id).unwrap();
+    let MaskShape::Object { feather, .. } = &after_undo.masks.iter().find(|m| m.id == object).unwrap().components[0].shape else { panic!() };
+    assert_eq!(*feather, 0.0, "Undo takes the whole drag back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    let expect = (*s.develop_of(id).unwrap()).clone();
+    drop(s); // no close: like a crash
+
+    let mut s2 = open(&dir, true);
+    let d = s2.develop_of(id).unwrap();
+    assert_eq!(*d, expect, "replayed from the log");
+    assert!(matches!(radial_shape(&s2), MaskShape::Radial { feather, .. } if feather == 90.0));
+    assert!(matches!(&d.masks.iter().find(|m| m.id == object).unwrap().components[0].shape, MaskShape::Object { feather, .. } if *feather == 65.0));
+    s2.close_library().unwrap();
+    drop(s2);
+    let s3 = open(&dir, true);
+    assert_eq!(*s3.develop_of(id).unwrap(), expect, "from the closed snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -47,7 +47,7 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         "people" => MaskShape::Prompt { text: "people".into(), seg: seg_param(p), detail: vec![], edge: 0.0 },
         // … Select Text: the writing in the photo (signs, labels, lettering)
         "text" => MaskShape::Prompt { text: "text".into(), seg: seg_param(p), detail: vec![], edge: 0.0 },
-        // … and the People parts: {kind: "part", part: "teeth" | "face skin" | "eye sclera" | "iris and pupil" | "eyes" | "lips" | "eyebrows" | "hair"}
+        // … and the People parts: {kind: "part", part: "teeth" | "face skin" | "body skin" | "eye sclera" | "iris and pupil" | "eyes" | "lips" | "eyebrows" | "hair" | "clothes"}
         "part" => {
             let part = str_param(p, "part").unwrap_or_default().trim().to_ascii_lowercase();
             if !matches!(crate::classic_vision::VisionKind::parse(&part), Some(crate::classic_vision::VisionKind::Part(_))) {

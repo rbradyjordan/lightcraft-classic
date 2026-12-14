@@ -9,6 +9,7 @@
 
 use super::{json, DevelopSettings, LightcraftApp, Tokens, register, edit, group_title, vec2, Sense, pos2, lrc, Stroke, rgb, text_shadowed, Align2, Rect, CornerRadius, StrokeKind, Color32, layout};
 use crate::panels::detail::CanvasMap;
+use crate::state::RightPanel;
 use lightcraft_develop::Bokeh;
 use lightcraft_pipeline::lens_blur::{DepthView, focal_range, ramp_of};
 use std::sync::Arc;
@@ -50,6 +51,7 @@ fn depth_view(ctx: &egui::Context, d: &DevelopSettings) -> Option<Arc<DepthView>
 pub(crate) fn lens_blur_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d: &DevelopSettings) {
     let b = &d.lens_blur;
     let on = b.enabled;
+    let tool_before = app.ui.tool.clone();
     egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 4 }).show(ui, |ui| {
         let mut v = on;
         let r = ui.checkbox(&mut v, egui::RichText::new(crate::i18n::tr("Apply")).font(t.font(10.5)));
@@ -83,6 +85,19 @@ pub(crate) fn lens_blur_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     if (!on || view.is_none()) && app.ui.tool == POINT_TOOL && !ui.is_sizing_pass() {
         app.ui.tool.clear();
     }
+    // The panels show under an open tool drawer (Crop, Healing, Red Eye, Masking, the profile browser), but the
+    // loupe hands the pointer to that tool: a Lens Blur tool picked here (Focus, Blur, the point focus) closes the
+    // drawer, as Lightroom Classic's does, or its strokes would go to the drawer's tool and never reach Lens Blur.
+    if !ui.is_sizing_pass() && is_tool(&app.ui.tool) && app.ui.tool != tool_before && app.ui.right != RightPanel::Edit {
+        let tool = std::mem::take(&mut app.ui.tool);
+        let _ = app.run("panel.edit", json!({}));
+        app.ui.tool = tool;
+    }
+}
+
+/// Whether `tool` is one of Lens Blur's tools on the photo (its brushes, the point focus, upstream's shape).
+pub(crate) fn is_tool(tool: &str) -> bool {
+    tool.starts_with("lensBlur")
 }
 
 /// Brush Refinement: Lightroom's collapsed group; open, upstream's Focus / Blur brushes and their sliders.
@@ -446,30 +461,47 @@ pub(crate) fn point_tool(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui
     }
 }
 
-/// Visualize Depth over the photo: near warm, far cool, what is in focus lit. Drawn through `map`, so it follows the
-/// crop, the rotation and the zoom.
+/// Visualize Depth over the photo: near warm, far cool, what is in focus lit, with Brush Refinement on top (a Focus
+/// stroke lit as in focus, a Blur stroke taken out of it, as the blur treats them). Drawn through `map`, so it follows
+/// the crop, the rotation and the zoom.
 pub(crate) fn loupe_overlay(app: &LightcraftApp, ui: &egui::Ui, map: &CanvasMap, d: &DevelopSettings, clip: Rect) {
     if !d.lens_blur.enabled || !visualize_on(ui.ctx()) || !layout::on(app) {
         return;
     }
     let Some(view) = depth_view(ui.ctx(), d) else { return };
     let rng = focal_range(d).unwrap_or([0.0, 0.0, 100.0, 100.0]);
+    let b = &d.lens_blur;
+    // the picture's grid, in the photo's proportions (one normalized unit across and down, on screen)
+    let (w, h) = {
+        let o = map.screen(lightcraft_geom::Point::new(0.0, 0.0));
+        let x = map.screen(lightcraft_geom::Point::new(1.0, 0.0)).distance(o).max(1.0);
+        let y = map.screen(lightcraft_geom::Point::new(0.0, 1.0)).distance(o).max(1.0);
+        let k = 256.0 / x.max(y);
+        (((x * k).round() as usize).clamp(8, 256), ((y * k).round() as usize).clamp(8, 256))
+    };
     let key = {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (Arc::as_ptr(&view) as usize, rng.map(f64::to_bits)).hash(&mut h);
-        h.finish()
+        let mut h_ = std::collections::hash_map::DefaultHasher::new();
+        (Arc::as_ptr(&view) as usize, rng.map(f64::to_bits), w, h).hash(&mut h_);
+        for k in b.focus_strokes.iter().chain(&b.blur_strokes) {
+            (k.points.len(), k.size.to_bits(), k.feather.to_bits(), k.flow.to_bits(), k.density.to_bits(), k.erase).hash(&mut h_);
+            k.points.iter().for_each(|p| (p.x.to_bits(), p.y.to_bits()).hash(&mut h_));
+            k.pressure.iter().for_each(|p| p.to_bits().hash(&mut h_));
+        }
+        b.focus_strokes.len().hash(&mut h_);
+        h_.finish()
     };
     let id = egui::Id::unique("classicLensBlurVisualizeTex");
     let tex = match ui.ctx().data(|m| m.get_temp::<(u64, egui::TextureHandle)>(id)) {
         Some((k, t)) if k == key => t,
         _ => {
-            let side = view.side;
-            let pixels: Vec<Color32> = view
-                .depth
-                .iter()
-                .map(|z| {
-                    let u = f64::from(view.scale.u(*z));
+            let (focus, blur) = lightcraft_pipeline::lens_blur::brush_coverage(d, w, h);
+            let at = |p: &Option<lightcraft_raster::Plane>, i: usize| p.as_ref().and_then(|p| p.data.get(i)).map_or(0.0, |v| v.clamp(0.0, 1.0));
+            let pixels: Vec<Color32> = (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let z = view.at((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+                    let u = f64::from(view.scale.u(z));
                     let far = (u / 100.0).clamp(0.0, 1.0) as f32;
                     // near: amber, far: deep blue
                     let lerp = |a: f32, b: f32| a + (b - a) * far;
@@ -477,13 +509,15 @@ pub(crate) fn loupe_overlay(app: &LightcraftApp, ui: &egui::Ui, map: &CanvasMap,
                     let inside = u >= rng[1] && u <= rng[2];
                     let ramp = !inside && u > rng[0] && u < rng[3];
                     let lift = if inside { 0.6 } else if ramp { 0.25 } else { 0.0 };
+                    // the Focus brush keeps what it paints in focus, the Blur brush takes it out (last word)
+                    let lift = f32::max(lift, 0.6 * at(&focus, i)) * (1.0 - at(&blur, i));
                     cr += (255.0 - cr) * lift;
                     cg += (255.0 - cg) * lift;
                     cb += (255.0 - cb) * lift;
                     Color32::from_rgb(cr as u8, cg as u8, cb as u8)
                 })
                 .collect();
-            let img = egui::ColorImage::new([side, side], pixels);
+            let img = egui::ColorImage::new([w, h], pixels);
             let t = ui.ctx().load_texture("classic-lens-blur-depth", img, egui::TextureOptions::LINEAR);
             ui.ctx().data_mut(|m| m.insert_temp(id, (key, t.clone())));
             t

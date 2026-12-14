@@ -7,7 +7,10 @@ use crate::state::ViewMode;
 
 /// The brush the pointer paints with on the photo: the Remove tool's, or the Masking brush.
 fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
-    right == RightPanel::Remove || (right == RightPanel::Masking && app.ui.tool == "brush")
+    right == RightPanel::Remove
+        || (right == RightPanel::Masking && app.ui.tool == "brush")
+        // Lens Blur's Focus / Blur brushes share the Masking brush's size and feather
+        || (right == RightPanel::Edit && matches!(app.ui.tool.as_str(), "lensBlurFocus" | "lensBlurBlur"))
 }
 
 /// The mouse wheel over the photo resizes the brush in use for the next stroke (up: larger, ×1.1 a

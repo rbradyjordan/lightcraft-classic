@@ -306,11 +306,11 @@ pub(crate) fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &li
                 });
             });
             let mut auto = app.ui.brush_auto_mask;
-            if ui
-                .checkbox(&mut auto, crate::i18n::tr("Auto Mask"))
-                .on_hover_text(crate::i18n::tr("Paint only areas like the one under the brush"))
-                .changed()
-            {
+            let r = ui.checkbox(&mut auto, crate::i18n::tr("Auto Mask"));
+            if !lens_blur_measuring(ui) {
+                crate::widgets::register_response("check:lensBlurAutoMask", r.rect, &r);
+            }
+            if r.on_hover_text(crate::i18n::tr("Paint only areas like the one under the brush")).changed() {
                 app.ui.brush_auto_mask = auto;
             }
         });

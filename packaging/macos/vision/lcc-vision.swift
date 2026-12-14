@@ -2,7 +2,10 @@
 // Background, the People parts (face skin, teeth, eyes, lips, eyebrows, hair) and the adaptive presets.
 //
 // usage: lcc-vision <mode> <in.rgb> <width> <height> <out.gray> <side>
-//   mode: subject | people | persons | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | depth
+//   mode: subject | people | persons | person | faceskin | teeth | sclera | iris | eyes | lips | eyebrows | hair | body | depth
+// body: four planes of side*side bytes one after the other, for Body Skin and Clothes (worked out by the engine,
+// crates/engine/src/classic_body.rs): the face skin, the face outlines (eyes, brows, mouth and teeth inside them), the
+// hair, and Vision's person segmentation. Exit 2 only when there is neither a face nor a person.
 // depth: the photo's depth map (255 = nearest) from the Core ML model at $LCC_DEPTH_MODEL (Depth Anything V2's
 // .mlpackage; compiled once into a .mlmodelc beside it). It runs on this Mac: nothing is sent anywhere.
 // Reads width*height*3 bytes of sRGB, writes side*side bytes of coverage (255 = selected) over the
@@ -25,16 +28,57 @@ guard a.count == 7, w > 0, h > 0, side > 0, side <= 2048 else {
 }
 let mode = a[1]
 guard let rgbData = FileManager.default.contents(atPath: a[2]), rgbData.count == w * h * 3 else { fail("lcc-vision: bad input", 66) }
-let rgb = [UInt8](rgbData)
-var rgba = [UInt8](repeating: 255, count: w * h * 4)
-for i in 0..<(w * h) { rgba[i * 4] = rgb[i * 3]; rgba[i * 4 + 1] = rgb[i * 3 + 1]; rgba[i * 4 + 2] = rgb[i * 3 + 2] }
+/// The picture the face parts are worked out on: the one given, or its lifted copy (`liftForFaces`).
+var rgb = [UInt8](rgbData)
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-guard let provider = CGDataProvider(data: Data(rgba) as CFData),
-      let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: srgb,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
-                       shouldInterpolate: false, intent: .defaultIntent) else { fail("lcc-vision: bad image", 66) }
-let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+func image(_ px: [UInt8]) -> CGImage? {
+    var rgba = [UInt8](repeating: 255, count: w * h * 4)
+    for i in 0..<(w * h) { rgba[i * 4] = px[i * 3]; rgba[i * 4 + 1] = px[i * 3 + 1]; rgba[i * 4 + 2] = px[i * 3 + 2] }
+    guard let provider = CGDataProvider(data: Data(rgba) as CFData) else { return nil }
+    return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: srgb,
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
+                   shouldInterpolate: false, intent: .defaultIntent)
+}
+guard let given = image(rgb) else { fail("lcc-vision: bad image", 66) }
+var cg = given
+var handler = VNImageRequestHandler(cgImage: cg, options: [:])
 let ctx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
+
+/// A dark picture with its tones spread out, for Vision's face finder, which misses faces in a low-key frame: the 1st
+/// to 99th percentile of luminance over 3 %..97 %, with a gamma that lifts the median to about 45 % (never darker).
+/// `nil` when the picture isn't dark enough to need it.
+func lifted(_ px: [UInt8]) -> [UInt8]? {
+    var hist = [Int](repeating: 0, count: 256)
+    for i in 0..<(w * h) {
+        hist[min(255, Int(0.299 * Double(px[i * 3]) + 0.587 * Double(px[i * 3 + 1]) + 0.114 * Double(px[i * 3 + 2])))] += 1
+    }
+    let at = { (q: Double) -> Double in
+        var n = 0
+        for v in 0..<256 { n += hist[v]; if Double(n) >= q * Double(w * h) { return Double(v) / 255 } }
+        return 1
+    }
+    let (lo, med) = (at(0.01), at(0.5))
+    let hi = max(at(0.99), lo + 0.05)
+    let m = min(max((med - lo) / (hi - lo), 1e-3), 0.999)
+    let g = min(max(log((0.45 - 0.03) / 0.94) / log(m), 0.35), 1)
+    guard g < 0.9 else { return nil }
+    let lut = (0..<256).map { v -> UInt8 in
+        let y = 0.03 + 0.94 * pow(min(max((Double(v) / 255 - lo) / (hi - lo), 0), 1), g)
+        return UInt8(min(255, (y * 255).rounded()))
+    }
+    return px.map { lut[Int($0)] }
+}
+
+/// When Vision finds no face in the picture, the face parts are worked out on its lifted copy, if Vision finds a face
+/// there: returns whether it switched.
+func liftForFaces() -> Bool {
+    guard let up = lifted(rgb), let c = image(up) else { return false }
+    let hh = VNImageRequestHandler(cgImage: c, options: [:])
+    let probe = VNDetectFaceRectanglesRequest()
+    guard (try? hh.perform([probe])) != nil, !(probe.results ?? []).isEmpty else { return false }
+    (rgb, cg, handler) = (up, c, hh)
+    return true
+}
 
 /// `m` stretched to `ow` x `oh` bytes, top row first.
 func bytes(_ m: CIImage, _ ow: Int, _ oh: Int) -> [UInt8] {
@@ -45,12 +89,17 @@ func bytes(_ m: CIImage, _ ow: Int, _ oh: Int) -> [UInt8] {
     return out
 }
 
+/// The last person segmentation and the picture it was made on (`body` asks for it twice).
+var personMade: (VNImageRequestHandler, CIImage?)? = nil
 func personMask() throws -> CIImage? {
+    if let (on, m) = personMade, on === handler { return m }
     let r = VNGeneratePersonSegmentationRequest()
     r.qualityLevel = .accurate
     r.outputPixelFormat = kCVPixelFormatType_OneComponent8
     try handler.perform([r])
-    return r.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer) }
+    let m = r.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer) }
+    personMade = (handler, m)
+    return m
 }
 
 /// The people of the photo one at a time (Vision's person instances: at most four), from left to right.
@@ -132,12 +181,20 @@ struct Report {
 func peopleReport() throws -> [UInt8]? {
     let rects = VNDetectFaceRectanglesRequest()
     try handler.perform([rects])
-    let faces = rects.results ?? []
+    var faces = rects.results ?? []
+    // (no face in a dark frame: the faces, their landmarks and their crops from its lifted copy; the whole frame's
+    // instances, segmentation and poses still from the picture as it is)
+    var (faceHandler, faceCG) = (handler, cg)
+    if faces.isEmpty, let up = lifted(rgb), let c = image(up) {
+        let hh = VNImageRequestHandler(cgImage: c, options: [:])
+        let again = VNDetectFaceRectanglesRequest()
+        if (try? hh.perform([again])) != nil, let found = again.results, !found.isEmpty { (faces, faceHandler, faceCG) = (found, hh, c) }
+    }
     var marks: [VNFaceObservation] = []
     if !faces.isEmpty {
         let lm = VNDetectFaceLandmarksRequest()
         lm.inputFaceObservations = faces
-        if (try? handler.perform([lm])) != nil { marks = lm.results ?? [] }
+        if (try? faceHandler.perform([lm])) != nil { marks = lm.results ?? [] }
     }
     let pose = VNDetectHumanBodyPoseRequest()
     let poses: [VNHumanBodyPoseObservation] = (try? handler.perform([pose])) != nil ? (pose.results ?? []) : []
@@ -211,12 +268,12 @@ func peopleReport() throws -> [UInt8]? {
         crop = crop.intersection(CGRect(x: 0, y: 0, width: W, height: H)).integral
         var (label, holds) = (0, 0)
         var mask: (Int, Int, [UInt8]) = (0, 0, [])
-        if cropped.contains(k), crop.width >= 8, crop.height >= 8, let c = cg.cropping(to: crop) {
+        if cropped.contains(k), crop.width >= 8, crop.height >= 8, let c = faceCG.cropping(to: crop) {
             let ch = VNImageRequestHandler(cgImage: c, options: [:])
             // (the crop, then a tighter one round the head and shoulders)
             let tight = CGRect(x: p.midX - p.width * 1.6, y: p.minY - p.height * 0.6, width: p.width * 3.2, height: p.height * 4.6)
                 .intersection(CGRect(x: 0, y: 0, width: W, height: H)).integral
-            for (box, img) in [(crop, c), (tight, tight.width >= 8 && tight.height >= 8 ? cg.cropping(to: tight) : nil)] {
+            for (box, img) in [(crop, c), (tight, tight.width >= 8 && tight.height >= 8 ? faceCG.cropping(to: tight) : nil)] {
                 guard let img, !skeletons.contains(where: { headIn($0, p) }) else { continue }
                 let pr = VNDetectHumanBodyPoseRequest()
                 if (try? VNImageRequestHandler(cgImage: img, options: [:]).perform([pr])) != nil,
@@ -406,15 +463,35 @@ func textMask() throws -> [UInt8]? {
     return cov.contains(255) ? cov : nil
 }
 
+/// The `body` mode's other planes, filled by `faceFeature` (photo-sized, 255 = in).
+var bodyFace = [UInt8](repeating: 0, count: mode == "body" ? w * h : 0)
+var bodyHair = [UInt8](repeating: 0, count: mode == "body" ? w * h : 0)
+
+/// A photo-sized plane with a pixel of feather, stretched to `side` x `side` (the small parts keep smooth edges).
+func feathered(_ cov: [UInt8]) -> [UInt8]? {
+    guard let p = CGDataProvider(data: Data(cov) as CFData),
+          let g = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: p, decode: nil, shouldInterpolate: true,
+                          intent: .defaultIntent) else { return nil }
+    let soft = CIImage(cgImage: g).clampedToExtent().applyingGaussianBlur(sigma: Double(max(w, h)) / 700).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
+    return bytes(soft, side, side)
+}
+
 func faceFeature() throws -> [UInt8]? {
     let req = VNDetectFaceLandmarksRequest()
     try handler.perform([req])
-    let faces = (req.results ?? []).filter { $0.landmarks != nil }
+    var faces = (req.results ?? []).filter { $0.landmarks != nil }
+    if faces.isEmpty, liftForFaces() {
+        let again = VNDetectFaceLandmarksRequest()
+        try handler.perform([again])
+        faces = (again.results ?? []).filter { $0.landmarks != nil }
+    }
     guard !faces.isEmpty else { return nil }
     let size = CGSize(width: w, height: h)
     let canvas = Canvas()
-    var gate: [(Int) -> Bool] = []
-    let needPerson = mode == "faceskin" || mode == "hair"
+    // body: face skin into `cov`, hair into `bodyHair`, the face outlines into `bodyFace`
+    let body = mode == "body"
+    let needPerson = mode == "faceskin" || mode == "hair" || body
     let person: [UInt8]? = needPerson ? try personMask().map { bytes($0, w, h) } : nil
     var cov = [UInt8](repeating: 0, count: w * h)
     for f in faces {
@@ -485,9 +562,15 @@ func faceFeature() throws -> [UInt8]? {
                 }
             }
             continue
-        case "faceskin", "hair":
+        case "faceskin", "hair", "body":
             let outline = faceOutline(jaw, lb + rb)
             guard !outline.isEmpty else { continue }
+            if body {
+                // the whole face (its parts too), a little past the drawn outline so the face's rim is not body skin
+                let fa = Canvas(); fa.fill(outline); fa.stroke(outline, width(outline) * 0.06, 1)
+                let fd = fa.data
+                for i in 0..<(w * h) where fd[i] > bodyFace[i] { bodyFace[i] = fd[i] }
+            }
             let skin = Canvas(); skin.fill(outline)
             for e in [le, re] { skin.fill(e, 0); skin.stroke(e, eyeW * 0.12, 0) }
             for b in [lb, rb] { skin.fill(b, 0); skin.stroke(b, eyeW * 0.1, 0) }
@@ -503,19 +586,60 @@ func faceFeature() throws -> [UInt8]? {
                 cr.append(Double(rgb[i * 3]) / s); cgv.append(Double(rgb[i * 3 + 1]) / s); cl.append(lum(i))
             }
             let (mr, mg, mlum) = (median(cr), median(cgv), median(cl))
-            let skinLike = { (i: Int) -> Double in
+            // how like the skin's colour a pixel is; `shade`: allowing for shadow (the darker the pixel, the noisier its
+            // colour: a shaded cheek drifts further from the lit one's)
+            let skinTo = { (i: Int, shade: Bool) -> Double in
                 let s = Double(rgb[i * 3]) + Double(rgb[i * 3 + 1]) + Double(rgb[i * 3 + 2]) + 1
                 let dc = hypot(Double(rgb[i * 3]) / s - mr, Double(rgb[i * 3 + 1]) / s - mg)
-                return 1 - min(max((dc - 0.035) / 0.035, 0), 1)
+                let tol = shade ? 0.035 + 1.5 / s : 0.035
+                return 1 - min(max((dc - tol) / tol, 0), 1)
             }
-            if mode == "faceskin" {
+            let skinLike = { (i: Int) -> Double in skinTo(i, false) }
+            if mode == "faceskin" || body {
+                // the middle of the outline (farther than 8 % of the face's width from its edge) and below the brows is
+                // face whatever its light: the colour and brightness tests only decide the rim and the forehead, where
+                // hair, a collar or the background can be inside the drawn outline
+                let faceW = width(outline)
+                let rim = Canvas(); rim.fill(outline); rim.stroke(outline, faceW * 0.16, 0)
+                let brow = Canvas()
+                if !lb.isEmpty, !rb.isEmpty, jaw.count >= 3 {
+                    let (lc, rc, chin) = (centre(lb), centre(rb), jaw[jaw.count / 2])
+                    let len = max(hypot(rc.x - lc.x, rc.y - lc.y), 1)
+                    let u = CGPoint(x: (rc.x - lc.x) / len, y: (rc.y - lc.y) / len)
+                    // (the side of the brow line away from the chin)
+                    let toChin = (chin.x - lc.x) * -u.y + (chin.y - lc.y) * u.x
+                    let n = toChin > 0 ? CGPoint(x: u.y, y: -u.x) : CGPoint(x: -u.y, y: u.x)
+                    let far = faceW * 4
+                    let a = CGPoint(x: lc.x - u.x * far, y: lc.y - u.y * far), b = CGPoint(x: rc.x + u.x * far, y: rc.y + u.y * far)
+                    let above = [a, b, CGPoint(x: b.x + n.x * far, y: b.y + n.y * far), CGPoint(x: a.x + n.x * far, y: a.y + n.y * far)]
+                    rim.fill(above, 0)
+                    brow.fill(above)
+                }
+                let core = rim.data
+                let forehead = brow.data
+                let inner = Canvas(); inner.fill(outline); inner.stroke(outline, faceW * 0.16, 0)
+                let middle = inner.data
+                // hair is about as dark and as colourful as the eyebrows: on the forehead, what is clearly brighter
+                // than them is skin even where its colour is off (a sunlit or blown patch)
+                let browC = Canvas(); browC.fill(lb); browC.fill(rb); let bd = browC.data
+                var bl: [Double] = [], bs: [Double] = []
+                for i in 0..<(w * h) where bd[i] > 127 { bl.append(lum(i)); bs.append(sat(i)) }
+                let (browL, browS) = (median(bl), median(bs))
+                let hairLike = { (i: Int) -> Bool in !bl.isEmpty && lum(i) < browL * 1.6 + 25 && sat(i) < browS + 0.22 }
                 for i in 0..<(w * h) where sd[i] > 0 {
                     let p = Double(person?[i] ?? 255) / 255
-                    let dark = cr.isEmpty ? 1.0 : min(max((lum(i) - mlum * 0.3) / (mlum * 0.25 + 1), 0), 1)
-                    let v = Double(sd[i]) * p * (cr.isEmpty ? 1 : skinLike(i)) * dark
+                    // under the brows only the near-black (under about a twelfth of the lit skin) is too dark to be
+                    // skin; on the forehead, where hair is, the old strict tests (under about a third)
+                    let low = forehead[i] > 127
+                    let dark = cr.isEmpty ? 1.0 : low ? min(max((lum(i) - mlum * 0.3) / (mlum * 0.25 + 1), 0), 1)
+                        : min(max((lum(i) - mlum * 0.08) / (mlum * 0.12 + 1), 0), 1)
+                    let gated = p * (cr.isEmpty ? 1 : skinTo(i, !low)) * dark
+                    let sure = core[i] > 127 || (middle[i] > 127 && !hairLike(i))
+                    let v = Double(sd[i]) * (sure ? max(gated, 0.85 * p) : gated)
                     cov[i] = max(cov[i], UInt8(v.rounded()))
                 }
-            } else {
+            }
+            if mode == "hair" || body {
                 // hair: the person around and above the face that is not skin-coloured
                 guard let person else { continue }
                 let bb = VNImageRectForNormalizedRect(f.boundingBox, w, h)
@@ -541,7 +665,7 @@ func faceFeature() throws -> [UInt8]? {
                         let darker = cr.isEmpty ? 1.0 : (lum(i) < mlum * 0.92 ? 1.0 : 0.35)
                         let like = bl.isEmpty ? 1.0 : ((lum(i) < browL * 1.6 + 25 && sat(i) < browS + 0.22) ? 1.0 : 0.0)
                         let v = Double(person[i]) * max(notSkin, like * 0.999) * darker * below * like
-                        cov[i] = max(cov[i], UInt8(min(v, 255).rounded()))
+                        if body { bodyHair[i] = max(bodyHair[i], UInt8(min(v, 255).rounded())) } else { cov[i] = max(cov[i], UInt8(min(v, 255).rounded())) }
                     }
                 }
             }
@@ -551,7 +675,7 @@ func faceFeature() throws -> [UInt8]? {
         let d = one.data
         for i in 0..<(w * h) { cov[i] = max(cov[i], d[i]) }
     }
-    _ = gate; _ = canvas
+    _ = canvas
     return cov
 }
 
@@ -636,15 +760,19 @@ do {
             guard let m = try personMask() else { exit(2) }
             out = bytes(m, side, side)
         }
+    case "body":
+        // the face parts (none when Vision finds no face: Body Skin and Clothes still have the person), then the person
+        let skin = try faceFeature() ?? [UInt8](repeating: 0, count: w * h)
+        let person = try personMask().map { bytes($0, side, side) } ?? [UInt8](repeating: 0, count: side * side)
+        guard skin.contains(where: { $0 >= 64 }) || person.contains(where: { $0 >= 64 }) else { exit(2) }
+        guard let s = feathered(skin), let f = feathered(bodyFace), let hr = feathered(bodyHair) else { exit(2) }
+        do { try Data(s + f + hr + person).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }
+        exit(0)
     default:
         guard let cov = try (mode == "text" ? textMask() : faceFeature()) else { exit(2) }
-        guard let p = CGDataProvider(data: Data(cov) as CFData),
-              let g = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
-                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: p, decode: nil, shouldInterpolate: true,
-                              intent: .defaultIntent) else { exit(2) }
         // a pixel of feather, so small parts keep smooth edges on the stored grid
-        let soft = CIImage(cgImage: g).clampedToExtent().applyingGaussianBlur(sigma: Double(max(w, h)) / 700).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
-        out = bytes(soft, side, side)
+        guard let soft = feathered(cov) else { exit(2) }
+        out = soft
     }
     // LCC_PERSON=n: only person n of the photo (1 = the leftmost): themselves, or that part of them
     if let n = ProcessInfo.processInfo.environment["LCC_PERSON"].flatMap({ Int($0) }), mode != "persons", mode != "people", mode != "depth", mode != "subject", mode != "text" {
@@ -658,5 +786,6 @@ do {
         }
     }
 } catch { fail("lcc-vision: \(error.localizedDescription)", 70) }
-guard out.contains(where: { $0 >= 128 }) else { exit(2) }
+// (a weak selection, a face deep in shadow, is still one: the engine keeps anything at a quarter and up)
+guard out.contains(where: { $0 >= 64 }) else { exit(2) }
 do { try Data(out).write(to: URL(fileURLWithPath: a[5])) } catch { fail("lcc-vision: \(error.localizedDescription)", 73) }

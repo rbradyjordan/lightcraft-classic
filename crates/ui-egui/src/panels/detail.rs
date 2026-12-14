@@ -1400,10 +1400,12 @@ pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
 }
 
 /// Slider ids that change what the mask graphics show rather than the photo's look.
-fn shapes_graphics(id: &str) -> bool {
-    // The local scalar row uses a namespaced marker to own its edit; the overlay only needs the control id.
+pub(crate) fn shapes_graphics(id: &str) -> bool {
+    // The local scalar row uses a namespaced marker to own its edit, and the Classic shell's component
+    // rows one with the component ("mask-range:<n>:"); the overlay only needs the control id.
     let id = id.strip_prefix("mask-local:").unwrap_or(id);
-    matches!(id, "refine" | "smoothness" | "edge" | "feather")
+    let id = id.strip_prefix("mask-range:").and_then(|rest| rest.split_once(':')).map_or(id, |(_, id)| id);
+    matches!(id, "refine" | "smoothness" | "edge" | "feather" | "objectFeather" | "radialFeather")
 }
 
 /// The mask the overlay shows, if any. One rule:

@@ -3,6 +3,7 @@ mod aidefringe;
 mod album_picker;
 mod classic_crop;
 mod classic_import;
+mod classic_lens_blur;
 mod classic_remove;
 mod classic_setup;
 mod classic_film;

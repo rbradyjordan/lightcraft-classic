@@ -49,14 +49,12 @@ const DISTANCE_CELLS: usize = 384;
 /// Disc blurs the per-pixel circle of confusion is interpolated between.
 const LEVELS: usize = 4;
 /// Radius, in grid cells, a level's disc blur works at.
-const DISC_CELLS: f32 = 8.0;
+const DISC_CELLS: f32 = 16.0;
 /// Most cells a level's grid holds (bounds the memory of a full-size export).
 const MAX_CELLS: usize = 3_000_000;
 /// Weight of in-focus pixels in the blurred levels: enough to keep a level defined where only
 /// in-focus pixels are near, too little to bleed them into the background.
 const FOCUS_WEIGHT: f32 = 1e-4;
-/// The brightest highlights grow this much brighter at Boost 100 before they are spread.
-const BOOST_GAIN: f32 = 4.0;
 /// LightCraft Classic: the depth map's blur is fitted to the photo's own edges ([`fit_to_photo`]) from the depth
 /// cells this many cells around each pixel, those whose brightness is within about this many stops of the pixel's
 /// counting most.
@@ -443,20 +441,22 @@ fn range_coc(r: &[f32; 4], u: f32) -> f32 {
 fn sample_depth(depth: &[f32], side: usize, frame: &Frame, w: usize, h: usize) -> Vec<f32> {
     let to_norm = frame.out_to_norm(w, h);
     let at = |x: usize, y: usize| depth[y.min(side - 1) * side + x.min(side - 1)];
-    (0..w * h)
-        .map(|i| {
-            let n = to_norm.apply(lightcraft_geom::Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5));
+    let mut out = vec![0f32; w * h];
+    crate::for_rows(&mut out, w.max(1), |y, row| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let n = to_norm.apply(lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5));
             let (fx, fy) = ((n.x * side as f64 - 0.5).clamp(0.0, (side - 1) as f64), (n.y * side as f64 - 0.5).clamp(0.0, (side - 1) as f64));
             if !(fx.is_finite() && fy.is_finite()) {
-                return 0.0;
+                continue;
             }
             let (x0, y0) = (fx as usize, fy as usize);
             let (tx, ty) = ((fx - x0 as f64) as f32, (fy - y0 as f64) as f32);
             let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * tx;
             let bot = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * tx;
-            top + (bot - top) * ty
-        })
-        .collect()
+            *v = top + (bot - top) * ty;
+        }
+    });
+    out
 }
 
 /// The photo's stored depth map, when it is usable.
@@ -630,6 +630,7 @@ pub fn apply_with(
         None
     };
     let shape = BokehShape::of(s, frame, w, h);
+    let ev = if s.light.exposure.is_finite() { s.light.exposure as f32 } else { 0.0 };
     if let Some(mut coc) = by_depth.filter(|c| c.len() == img.data.len()) {
         // the depth map is coarse (one cell spans several output pixels): its edges are fitted to the photo's
         if let Some((side, _)) = depth_of(s) {
@@ -653,17 +654,16 @@ pub fn apply_with(
             }
         }
         coc.iter_mut().for_each(|c| *c = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
-        blur(img, &coc, r, boost_of(s.lens_blur.boost), origin, &shape);
+        blur(img, &coc, r, boost_of(s.lens_blur.boost), ev, origin, &shape);
     } else if r >= 0.5 {
         let focus = crate::timed("lens blur focus", || focus_with(img, s, frame, mattes, subject));
         if focus.data.len() == img.data.len() {
             // the blur grows with the distance from what is in focus, as with depth
             let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, transition_px(s, px_per_long), px_per_long, origin));
             let coc: Vec<f32> = focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect();
-            blur(img, &coc, r, boost_of(s.lens_blur.boost), origin, &shape);
+            blur(img, &coc, r, boost_of(s.lens_blur.boost), ev, origin, &shape);
         }
     }
-    let ev = s.light.exposure as f32;
     for m in blurring_masks(s) {
         let r = mask_radius_px(m, px_per_long);
         if r < 0.5 {
@@ -691,7 +691,7 @@ pub fn apply_with(
         if let Some(ramp) = transition_ramp(&sharp, transition_of(a.lens_blur_transition, px_per_long), px_per_long, origin) {
             coc.iter_mut().enumerate().for_each(|(i, c)| *c *= ramp.at(i));
         }
-        blur(img, &coc, r, boost_of(a.lens_blur_boost), origin, &BokehShape::CIRCLE);
+        blur(img, &coc, r, boost_of(a.lens_blur_boost), ev, origin, &BokehShape::CIRCLE);
     }
 }
 
@@ -792,6 +792,25 @@ fn without_brushes(s: &DevelopSettings) -> DevelopSettings {
     o.lens_blur.focus_strokes.clear();
     o.lens_blur.blur_strokes.clear();
     o
+}
+
+/// Brush Refinement's coverage, 0..1, on a `w × h` grid over the whole photo in the strokes' normalized coordinates
+/// (pixel `(x, y)` is the point `((x + 0.5) / w, (y + 0.5) / h)`; `w × h` in the photo's proportions): the Focus
+/// brush's and the Blur brush's, each `None` without strokes. For pictures of the refinement (Visualize Depth), with
+/// no photo to look at: an Auto Mask stroke covers what a plain one would.
+pub fn brush_coverage(s: &DevelopSettings, w: usize, h: usize) -> (Option<Plane>, Option<Plane>) {
+    let b = &s.lens_blur;
+    if w == 0 || h == 0 || (b.focus_strokes.is_empty() && b.blur_strokes.is_empty()) {
+        return (None, None);
+    }
+    // a frame of the photo with no orientation, warp, crop or flip: its pixels are the normalized coordinates
+    let mut frame = Frame::new(w, h, &DevelopSettings::default(), false);
+    frame.brush_flow_per_radius = masks::flow_per_radius(s);
+    frame.brush_stroke_feather = masks::stroke_feather(s);
+    let plain = |strokes: &[BrushStroke]| strokes.iter().map(|k| BrushStroke { auto_mask: false, ..k.clone() }).collect::<Vec<_>>();
+    let img = Rgb32f::filled(w, h, [0.18; 3]);
+    let log_l = img.map(crate::local::log_lum);
+    (brush_alpha(&plain(&b.focus_strokes), &frame, &img, &log_l, None), brush_alpha(&plain(&b.blur_strokes), &frame, &img, &log_l, None))
 }
 
 /// The coverage of Brush Refinement `strokes` over `img` (`None` without strokes).
@@ -906,31 +925,117 @@ fn transition_ramp(focus: &Plane, d: f32, px_per_long: f64, origin: (usize, usiz
     Some(Ramp { dist, g, w, d, shift })
 }
 
-/// Blur `img` by a circle of confusion `coc · r` pixels per pixel (`coc` 0..1, one per pixel),
-/// highlights brightened by `boost` (0..1) before they are spread.
-/// `origin`: where `img`'s pixel (0, 0) sits in the whole output (a zoomed view's window), so the
-/// coarse grids line up with the whole render's.
-fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, origin: (usize, usize), shape: &BokehShape) {
+/// Blur `img` by a circle of confusion `coc · r` pixels per pixel (`coc` 0..1, one per pixel), highlights expanded by
+/// `boost` (0..1, [`Highlights`], picked on the photo exposed by `ev` stops) before they are spread and compressed
+/// back after. `origin`: where `img`'s pixel (0, 0) sits in the whole output (a zoomed view's window), so the coarse
+/// grids line up with the whole render's.
+fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, ev: f32, origin: (usize, usize), shape: &BokehShape) {
     let w = img.width;
-    // highlights brightened before they are spread (the bokeh), the rest as it is
-    let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * boost * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
+    // highlights expanded before they are spread (the bokeh), compressed back after
+    let hl = Highlights::new(boost, ev);
+    let gain = |c: [f32; 3]| hl.as_ref().map_or(1.0, |hl| hl.gain(c));
     let levels = levels(img, coc, r, &gain, origin, shape);
     // each pixel between the two levels around its circle of confusion (level 0: the image)
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
-            let t = coc.get(i).copied().unwrap_or(0.0) * LEVELS as f32;
+            let c = coc.get(i).copied().unwrap_or(0.0);
+            // in focus: untouched
+            if !(c > 0.0) {
+                continue;
+            }
+            let cur = *px;
+            let sharp = match &hl {
+                Some(hl) => cur.map(|v| v * hl.gain(cur)),
+                None => cur,
+            };
+            let t = c * LEVELS as f32;
             let k = (t.floor().max(0.0) as usize).min(LEVELS - 1);
             let fr = (t - k as f32).clamp(0.0, 1.0);
-            let cur = *px;
             let at = |k: usize| match k {
-                0 => cur,
-                k => levels.get(k - 1).map_or(cur, |l| l.sample(x, y)),
+                0 => sharp,
+                k => levels.get(k - 1).map_or(sharp, |l| l.sample(x, y)),
             };
             let (a, b) = (at(k), at(k + 1));
-            *px = std::array::from_fn(|c| a[c] + (b[c] - a[c]) * fr);
+            let v: [f32; 3] = std::array::from_fn(|ch| a[ch] + (b[ch] - a[ch]) * fr);
+            *px = match &hl {
+                Some(hl) => hl.compress(v),
+                None => v,
+            };
         }
     });
+}
+
+/// Boost: how much brighter the brightest highlights are made before they are spread, at Boost 100 (and compressed
+/// back after, by the same curve: an even bright area keeps its brightness, a small light spread into a disc keeps
+/// much of its own).
+const BOOST_GAIN: f32 = 40.0;
+/// The exposed luminance at which Boost starts to expand highlights, and where it reaches [`BOOST_GAIN`].
+const BOOST_FROM: f32 = 0.8;
+const BOOST_FULL: f32 = 1.0;
+/// Entries of [`Highlights`]' inverse table.
+const BOOST_STEPS: usize = 4096;
+
+/// Boost's highlight curve: a pixel of exposed luminance `x` is multiplied by `g(x) = 1 + a · smooth(x)` before the
+/// blur, and the blurred value of exposed luminance `y` is brought back by the inverse of `F(x) = x · g(x)`. A lens
+/// spreads a light's real energy, which a clipped (or nearly) highlight understates: this restores some of it, so
+/// out-of-focus lights become bright discs, while an even area comes back as it was.
+struct Highlights {
+    a: f32,
+    /// 2^exposure: the exposed photo's luminance over the scene-linear one.
+    scale: f32,
+    /// `inv[j]`: x with `F(x) = j / BOOST_STEPS · F(1)`.
+    inv: Vec<f32>,
+}
+
+impl Highlights {
+    /// The curve for Boost `boost` (0..1) on a photo at exposure `ev`; `None` at Boost 0 (nothing to do).
+    fn new(boost: f32, ev: f32) -> Option<Highlights> {
+        if !(boost.is_finite() && boost > 0.0) {
+            return None;
+        }
+        let a = BOOST_GAIN * boost.min(1.0);
+        let scale = if ev.is_finite() { 2f32.powf(ev.clamp(-10.0, 10.0)) } else { 1.0 };
+        let f = |x: f32| x * (1.0 + a * smooth(BOOST_FROM, BOOST_FULL, x));
+        let top = f(1.0);
+        let inv = (0..=BOOST_STEPS)
+            .map(|j| {
+                let y = j as f32 / BOOST_STEPS as f32 * top;
+                let (mut lo, mut hi) = (0f32, 1f32);
+                for _ in 0..30 {
+                    let mid = 0.5 * (lo + hi);
+                    if f(mid) < y { lo = mid } else { hi = mid }
+                }
+                0.5 * (lo + hi)
+            })
+            .collect();
+        Some(Highlights { a, scale, inv })
+    }
+
+    /// The multiplier of a pixel `c` (scene-linear) before the blur.
+    fn gain(&self, c: [f32; 3]) -> f32 {
+        let x = lightcraft_color::luminance_2020(c) * self.scale;
+        if x.is_finite() { 1.0 + self.a * smooth(BOOST_FROM, BOOST_FULL, x) } else { 1.0 }
+    }
+
+    /// A blurred pixel `c` (of gained values) brought back to scene-linear values.
+    fn compress(&self, c: [f32; 3]) -> [f32; 3] {
+        let y = lightcraft_color::luminance_2020(c) * self.scale;
+        if !(y.is_finite() && y > 1e-12) {
+            return c;
+        }
+        let top = 1.0 + self.a;
+        let x = if y >= top {
+            y / top
+        } else {
+            let t = y / top * BOOST_STEPS as f32;
+            let j = (t as usize).min(BOOST_STEPS - 1);
+            let fr = t - j as f32;
+            self.inv[j] + (self.inv[j + 1] - self.inv[j]) * fr
+        };
+        let k = x / y;
+        c.map(|v| v * k)
+    }
 }
 
 /// One disc blur, on a grid `f` times coarser than the image.
@@ -1509,6 +1614,38 @@ mod tests {
         assert!((boosted.get(100, 100)[0] - plain.get(100, 100)[0]).abs() < 1e-4);
     }
 
+    /// A point light spreads into a disc with a crisp rim (it was a soft blob: the coarse disc grid's cells smeared
+    /// the rim over about a fifth of the radius).
+    #[test]
+    fn a_point_light_becomes_a_crisp_disc() {
+        for (r, lr) in [(40.0, 3.0), (70.0, 4.0), (20.0, 2.0)] {
+            let (width, flat, _, energy) = super::photos::disc_profile(400, r, lr, 1.0, 0.02, 0.0, 0.0);
+            assert!(width < 0.17, "radius {r}: the rim spans {width:.3} of the radius");
+            assert!(flat > 0.9, "radius {r}: the disc is even inside ({flat:.2})");
+            assert!((energy - 1.0).abs() < 0.01, "radius {r}: the light keeps its energy ({energy:.3})");
+        }
+    }
+
+    /// Boost turns a clipped light into a bright disc but leaves an even bright area as bright as it was (it used to
+    /// multiply every highlight, so a bright wall came out more than twice as bright); it picks the highlights of the
+    /// photo as exposed.
+    #[test]
+    fn boost_brightens_lights_and_keeps_bright_areas() {
+        let disc = |boost: f32, v: f32, ev: f32| super::photos::disc_profile(300, 40.0, 3.0, v, 0.02, boost, ev).2;
+        let (plain, half, full) = (disc(0.0, 1.0, 0.0), disc(0.5, 1.0, 0.0), disc(1.0, 1.0, 0.0));
+        assert!(half > plain * 3.0 && full > half * 1.5, "a clipped light's disc: {plain:.3}, {half:.3}, {full:.3}");
+        // a light that is clipped only once exposed (+2 stops) is boosted too; unexposed, it is not
+        let (dim, dim_exposed) = (disc(1.0, 0.25, 0.0) / disc(0.0, 0.25, 0.0), disc(1.0, 0.25, 2.0) / disc(0.0, 0.25, 2.0));
+        assert!(dim < 1.05 && dim_exposed > 3.0, "boost picks the exposed highlights: {dim:.2}, {dim_exposed:.2}");
+        for boost in [0.5, 1.0] {
+            let n = 200;
+            let mut img = Rgb32f::from_fn(n, n, |x, _| if x < n / 2 { [0.9, 0.8, 0.5] } else { [0.05; 3] });
+            blur(&mut img, &vec![1.0; n * n], 20.0, boost, 0.0, (0, 0), &BokehShape::CIRCLE);
+            let p = img.get(40, 100);
+            assert!((p[0] - 0.9).abs() < 0.01 && (p[2] - 0.5).abs() < 0.01, "boost {boost}: the wall stays as it was: {p:?}");
+        }
+    }
+
     /// A small preview and a full-size export blur alike (the radius is relative to the long edge).
     #[test]
     fn previews_and_exports_blur_alike() {
@@ -2033,3 +2170,7 @@ mod tests {
         assert_eq!(lit(&mid_whole), lit(&mid_cut));
     }
 }
+
+#[cfg(test)]
+#[path = "lens_blur_photos.rs"]
+mod photos;

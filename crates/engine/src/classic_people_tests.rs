@@ -257,3 +257,25 @@ fn a_face_no_outline_holds_still_gets_their_head() {
     assert!(share(&cb, |x, y| body(a, x, y)) < 0.02, "and not the other person");
     assert!(share(&s.union(SIDE), seen) > 0.9);
 }
+
+#[test]
+fn an_arm_only_the_segmentation_holds_is_still_theirs() {
+    // in shadow Vision's instances stop at the shoulder while its person segmentation, a little unsure, holds the arm
+    let cx = 300.0;
+    let arm = |x: f32, y: f32| (360.0..560.0).contains(&x) && (230.0..270.0).contains(&y);
+    let rgb = picture(|x, y| if body(cx, x, y) { [180, 130, 100] } else if arm(x, y) { [40, 30, 26] } else { [12, 12, 14] });
+    let f = face(cx, frame_plane(|x, y| body(cx, x, y)), 1);
+    let seg: Vec<u8> = square(|x, y| body(cx, x, y) || arm(x, y)).iter().zip(square(arm)).map(|(a, b)| if b > 0 { 120 } else { *a }).collect();
+    let raw = PeopleRaw { faces: vec![f], poses: vec![], side: SIDE, insts: vec![square(|x, y| body(cx, x, y))], seg };
+    let s = split(&raw, &rgb, W, H);
+    assert_eq!(s.len(), 1);
+    let c = s.coverage(0, SIDE);
+    // the arm is theirs (at the segmentation's own, unsure 0.47), not left out
+    let on_arm: Vec<f32> = c.iter().enumerate().filter(|(i, _)| {
+        let (u, v) = (((i % SIDE) as f32 + 0.5) / SIDE as f32 * W as f32, ((i / SIDE) as f32 + 0.5) / SIDE as f32 * H as f32);
+        arm(u, v) && u > 400.0
+    }).map(|(_, v)| *v).collect();
+    let mean = on_arm.iter().sum::<f32>() / on_arm.len().max(1) as f32;
+    assert!(mean > 0.4, "the arm: {mean}");
+    assert!(share(&c, |x, y| body(cx, x, y)) > 0.9);
+}

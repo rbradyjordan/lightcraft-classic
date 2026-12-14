@@ -241,6 +241,8 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
                     _ if name.contains("lips") => Some("lips"),
                     _ if name.contains("eyebrow") => Some("eyebrows"),
                     _ if name.contains("hair") => Some("hair"),
+                    _ if name.contains("body skin") => Some("body skin"),
+                    _ if name.contains("cloth") => Some("clothes"),
                     // (the whole person under another id, as "People" / "Person 1")
                     _ if name.starts_with("people") || name.starts_with("person") => Some("people"),
                     _ => None,

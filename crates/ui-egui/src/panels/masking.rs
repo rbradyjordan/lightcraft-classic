@@ -1174,6 +1174,8 @@ fn stock_top(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop:
                 ("part:lips", "Lips", Icon::FaceBox),
                 ("part:eyebrows", "Eyebrows", Icon::FaceBox),
                 ("part:hair", "Hair", Icon::FaceBox),
+                ("part:body skin", "Body Skin", Icon::FaceBox),
+                ("part:clothes", "Clothes", Icon::FaceBox),
             ]);
         }
         let tiles = &tiles[..];
@@ -2050,7 +2052,8 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 mod mask_overlay_options_flow_tests;
 
 /// Controls for a range component: the selected range (two handles over a dark → light bar),
-/// Smoothness, and Show Luminance Map; colour ranges get Refine.
+/// Smoothness, and Show Luminance Map; colour ranges get Refine, a Radial Gradient its Feather, a
+/// Select Objects selection Feather and Edge, an AI selection Edge.
 fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape: &MaskShape) {
     // Keep this adapter local: other panels and the custom two-handle input have their own owners.
     fn scalar(
@@ -2334,6 +2337,29 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     app.ui.mask_overlay_mode = if mode == "colorOnBw" { "color".into() } else { mode };
                 }
             }
+        }
+        MaskShape::Radial { feather, .. } => {
+            // Lightroom's Radial Gradient Feather (0..100, 50 new): how far in from the ellipse the
+            // effect fades, for the gradient that is there (the handles keep it)
+            let spec = ControlSpec {
+                id: "radialFeather",
+                label: "Feather",
+                section: Section::Light,
+                min: 0.0,
+                max: 100.0,
+                default: 50.0,
+                step: 1.0,
+                decimals: 0,
+                track: Track::Plain,
+            };
+            let base = shape.clone();
+            scalar(app, ui, comp, &spec, *feather, |app, v| {
+                let mut s = base.clone();
+                if let MaskShape::Radial { feather, .. } = &mut s {
+                    *feather = v.clamp(0.0, 100.0);
+                }
+                app.run("mask.update", json!({"component": comp, "shape": s}))
+            });
         }
         MaskShape::Object { edge, .. } | MaskShape::Prompt { edge, .. } => {
             // Select Objects' Feather (0..100): how far the selection's border is softened, as Lightroom's

@@ -397,3 +397,28 @@ fn people_parts_and_grouped_brushes_are_carried() {
     assert_eq!((teeth[1]["op"].as_str(), teeth[1]["shape"]["kind"].as_str()), (Some("subtract"), Some("brush")));
     assert_eq!(partial["masks"][1]["components"][0]["shape"]["text"], "people");
 }
+
+#[test]
+fn body_skin_and_clothes_are_carried_by_their_names() {
+    // written for this test: Lightroom's two People parts off the face, named as its People panel names them
+    let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+ <crs:MaskGroupBasedCorrections><rdf:Seq>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionName="Skin" crs:LocalExposure2012="0.1">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/Image" crs:MaskName="Person 1 - Body Skin" crs:MaskSubType="3"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionName="Clothes" crs:LocalExposure2012="0.1">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/Image" crs:MaskName="Clothes" crs:MaskSubType="3"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:MaskGroupBasedCorrections>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let d = lightcraft_meta::parse_xmp(x).unwrap();
+    let (partial, skipped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), crate::crs::Target::Any, 1.5);
+    assert!(skipped.iter().all(|s| !s.starts_with("Mask") && !s.contains("AI mask")), "{skipped:?}");
+    assert_eq!(partial["masks"][0]["components"][0]["shape"], json!({"kind": "prompt", "text": "body skin"}));
+    assert_eq!(partial["masks"][1]["components"][0]["shape"], json!({"kind": "prompt", "text": "clothes"}));
+}
