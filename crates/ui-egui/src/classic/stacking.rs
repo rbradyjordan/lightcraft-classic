@@ -57,23 +57,6 @@ fn pool(app: &mut LightcraftApp) -> Vec<PhotoId> {
     if app.session.selection.ids.len() > 1 { app.session.selected() } else { app.session.visible_cloned() }
 }
 
-/// The gap that keeps every exposure bracket among `ids` in one stack: the longest wait between two frames of a
-/// bracket, in whole seconds (at least one: capture times are whole seconds). `None` without brackets.
-fn bracket_gap(app: &LightcraftApp, ids: &[PhotoId]) -> Option<f32> {
-    let cat = &app.session.catalog;
-    let loose: Vec<PhotoId> = ids.iter().copied().filter(|id| cat.stack_of(*id).is_none()).collect();
-    let mut gap: Option<i64> = None;
-    for set in cat.bracket_sets(&loose) {
-        let mut times: Vec<i64> =
-            set.iter().filter_map(|id| cat.photo(*id)).filter_map(|p| lightcraft_catalog::stacks::iso_seconds(p.captured.as_deref()?)).collect();
-        times.sort_unstable();
-        for w in times.windows(2) {
-            gap = Some(gap.unwrap_or(0).max(w[1] - w[0]));
-        }
-    }
-    gap.map(|g| g.clamp(1, MAX_GAP as i64) as f32)
-}
-
 /// How many times the dialog was opened: what it counted for a gap holds for one opening.
 static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -87,8 +70,9 @@ pub(crate) fn opening_gap(app: &mut LightcraftApp) -> f32 {
     if let Some(g) = app.ui.settings.classic_stack_gap.filter(|g| g.is_finite() && *g >= 0.0) {
         return g.min(MAX_GAP as f32);
     }
+    // (at least a second: capture times are whole seconds)
     let ids = pool(app);
-    bracket_gap(app, &ids).unwrap_or(DEFAULT_GAP)
+    app.session.catalog.bracket_gap(&ids).map_or(DEFAULT_GAP, |g| g.clamp(1, MAX_GAP as i64) as f32)
 }
 
 /// Keep the gap for the next time the dialog opens.
@@ -102,6 +86,7 @@ pub(crate) fn outcome(app: &mut LightcraftApp, gap: f64) -> (usize, usize) {
     let ids = pool(app);
     let cat = &app.session.catalog;
     let groups = cat.auto_stack_groups(&ids, gap);
+    let groups = if app.ui.settings.classic_stack_split { cat.split_brackets(groups) } else { groups };
     let grouped: usize = groups.iter().map(Vec::len).sum();
     let mut existing = HashSet::new();
     let mut stacked = 0;
@@ -168,8 +153,20 @@ pub(crate) fn auto_stack_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     ui.add_space(6.0);
     // (counted again only when the gap moves: the photos can't change under an open dialog)
     let memo = egui::Id::unique("classic-auto-stack-outcome");
-    let key = (OPENED.load(std::sync::atomic::Ordering::Relaxed), (current as f32).to_bits());
-    let (stacks, unstacked) = match ui.data(|d| d.get_temp::<((u64, u32), usize, usize)>(memo)) {
+    // LightCraft's own: brackets shot back to back (no pause to tell them apart by) get a stack each
+    ui.add_space(2.0);
+    let mut split = app.ui.settings.classic_stack_split;
+    let shown = craft::ui::choice::Checkbox::new(Bind::bound(&mut split))
+        .id_salt("classic-auto-stack-split")
+        .label(crate::i18n::tr("Keep Exposure Brackets Apart").to_owned())
+        .show(ui);
+    if !measuring(ui) {
+        crate::widgets::register_response("check:autoStackSplit", shown.response.interact_rect, &shown.response);
+        app.ui.settings.classic_stack_split = split;
+    }
+    ui.add_space(4.0);
+    let key = (OPENED.load(std::sync::atomic::Ordering::Relaxed), (current as f32).to_bits(), split);
+    let (stacks, unstacked) = match ui.data(|d| d.get_temp::<((u64, u32, bool), usize, usize)>(memo)) {
         Some((k, s, u)) if k == key => (s, u),
         _ => {
             let (s, u) = outcome(app, current);
@@ -192,30 +189,42 @@ pub(crate) fn auto_stack_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
 pub(crate) enum StackMerge {
     /// One collapsed stack and nothing else: merge its photos (the dialog, or the last settings).
     One(Vec<PhotoId>),
-    /// Several collapsed stacks: one HDR each (and one for each loose bracket selected with them).
+    /// Several stacks: one HDR each (and one for each loose bracket selected with them).
     Each(Vec<Vec<PhotoId>>),
 }
 
-/// How the selection `ids` reads as stacks: `None` when it holds no collapsed stack, or one beside other photos
-/// (then the photos selected are merged, as without stacks). Earlier merge results in a stack are left out.
+/// How the selection `ids` reads as stacks. A stack counts when it is collapsed (Lightroom's rule), or when it is
+/// open and all of its photos are selected (LightCraft's own: Auto-Stack leaves the stacks open, and Select All then
+/// HDR is the next step of a bracketed shoot). One collapsed stack alone is merged in the dialog; two or more stacks
+/// are merged one HDR each, bracketed loose photos beside them too. `None` otherwise: the photos selected are merged
+/// as without stacks. Earlier merge results in a stack are left out.
 pub(crate) fn stack_merge(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId]) -> Option<StackMerge> {
+    let selected: HashSet<PhotoId> = ids.iter().copied().collect();
+    let result = |id: &PhotoId| cat.photo(*id).is_some_and(|p| lightcraft_catalog::query::merged_kind(&p.file_name).is_some());
     let mut collapsed: HashSet<StackId> = HashSet::new();
+    let mut whole: HashSet<StackId> = HashSet::new();
     let mut others = 0;
     for id in ids {
         match cat.stack_of(*id) {
             Some(st) if st.collapsed => {
                 collapsed.insert(st.id);
             }
+            Some(st) if st.photos.iter().all(|p| selected.contains(p) || result(p)) => {
+                whole.insert(st.id);
+            }
             _ => others += 1,
         }
     }
-    match (collapsed.len(), others) {
-        (0, _) | (1, 1..) => None,
-        (1, 0) => cat.bracket_sets(ids).into_iter().next().map(StackMerge::One),
-        _ => {
-            let sets = cat.bracket_sets(ids);
+    match (collapsed.len(), whole.len(), others) {
+        (1, 0, 0) => cat.bracket_sets(ids).into_iter().next().map(StackMerge::One),
+        (c, w, _) if c + w >= 2 => {
+            // (a stack only partly selected is not merged: its photos are left out)
+            let ids: Vec<PhotoId> =
+                ids.iter().copied().filter(|id| cat.stack_of(*id).is_none_or(|st| collapsed.contains(&st.id) || whole.contains(&st.id))).collect();
+            let sets = cat.bracket_sets(&ids);
             (!sets.is_empty()).then_some(StackMerge::Each(sets))
         }
+        _ => None,
     }
 }
 
@@ -392,10 +401,18 @@ mod tests {
         let single = ids[9];
         // no stacks: the photos selected are merged as they are
         assert_eq!(stack_merge(&c, &ids[..3]), None);
-        // open stacks: still the photos selected (Lightroom merges stacks only when they are collapsed)
+        // open stacks, some of their photos selected: still the photos selected
         stack_all(&mut c, &ids, 2.0, false);
         assert_eq!(c.stacks().count(), 3);
         assert_eq!(stack_merge(&c, &[ids[0], ids[3]]), None);
+        // one open stack, all of it: the photos selected, in the dialog as ever
+        assert_eq!(stack_merge(&c, &ids[..3]), None);
+        // open stacks selected whole (Select All after Auto-Stack): one HDR each; one only partly selected is left out
+        assert_eq!(
+            stack_merge(&c, &ids),
+            Some(StackMerge::Each(vec![ids[..3].to_vec(), ids[3..6].to_vec(), ids[6..9].to_vec()]))
+        );
+        assert_eq!(stack_merge(&c, &ids[..7]), Some(StackMerge::Each(vec![ids[..3].to_vec(), ids[3..6].to_vec()])));
         let all: Vec<StackId> = c.stacks().map(|s| s.id).collect();
         for op in c.set_collapsed_ops(&all, true) {
             c.apply(op).unwrap();

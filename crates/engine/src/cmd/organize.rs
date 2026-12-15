@@ -284,16 +284,23 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto-Stack by Capture Time",
             [],
             None,
-            "{gap?: seconds between consecutive captures (default 60), ids? (default: the selection if several photos, else the current view), collapsed?: bool (default true; false leaves the new stacks open), preview?: bool} → {stacks, photos}",
+            "{gap?: seconds between consecutive captures (default 60) | \"brackets\" (the gap that keeps each exposure bracket among the photos in a stack of its own; 60 when they hold none), ids? (default: the selection if several photos, else the current view), collapsed?: bool (default true; false leaves the new stacks open), splitBrackets?: bool (default false; true gives each exposure bracket a stack of its own when several were shot back to back within the gap), preview?: bool} → {stacks, photos, gap, unstacked} — stacks made and the photos in them, the gap used, and the photos of the pool left in no stack",
             always,
             |s, p| {
-                let gap = f64_or(p, "gap", 60.0).max(0.0);
                 let explicit = p.get("ids").is_some();
                 let pool = if explicit || s.selection.ids.len() > 1 { s.targets(p)? } else { s.visible_cloned() };
+                let gap = if p.get("gap").and_then(Value::as_str) == Some("brackets") {
+                    s.catalog.bracket_gap(&pool).map_or(60.0, |g| g.max(1) as f64)
+                } else {
+                    f64_or(p, "gap", 60.0).max(0.0)
+                };
                 let groups = s.catalog.auto_stack_groups(&pool, gap);
+                let groups = if bool_or(p, "splitBrackets", false) { s.catalog.split_brackets(groups) } else { groups };
                 let photos: usize = groups.iter().map(Vec::len).sum();
+                let stacked = pool.iter().filter(|id| s.catalog.stack_of(**id).is_some()).count();
+                let unstacked = pool.len().saturating_sub(photos + stacked);
                 if bool_or(p, "preview", false) {
-                    return Ok(json!({"stacks": groups.len(), "photos": photos}));
+                    return Ok(json!({"stacks": groups.len(), "photos": photos, "gap": gap, "unstacked": unstacked}));
                 }
                 let collapsed = bool_or(p, "collapsed", true);
                 let mut ops = Vec::new();
@@ -302,7 +309,53 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 commit_ops(s, "Auto-Stack", ops)?;
                 fix_active(s);
-                Ok(json!({"stacks": groups.len(), "photos": photos}))
+                Ok(json!({"stacks": groups.len(), "photos": photos, "gap": gap, "unstacked": unstacked}))
+            }
+        ),
+        cmd!(
+            query "stack.list",
+            "Stacks",
+            [],
+            None,
+            "{ids?: only the stacks these photos are in} → {stacks: [{id, collapsed, top, count, merged: [ids of the Photo Merge results in it], photos: [{id, fileName, captured, shutter, aperture, iso, exposureBias, merged?: hdr|panorama|hdrPanorama}]}]} — the stacks in the order of their top photos' capture, each with its photos from the top down",
+            always,
+            |s, p| {
+                let only: Option<Vec<StackId>> = if p.get("ids").is_some() { Some(stacks_of(s, &s.targets(p)?)) } else { None };
+                let mut stacks: Vec<(String, StackId, Value)> = Vec::new();
+                for st in s.catalog.stacks() {
+                    if only.as_ref().is_some_and(|o| !o.contains(&st.id)) {
+                        continue;
+                    }
+                    let mut merged = Vec::new();
+                    let mut photos = Vec::new();
+                    let mut first = String::new();
+                    for id in &st.photos {
+                        let Some(ph) = s.catalog.photo(*id) else { continue };
+                        let mut row = json!({
+                            "id": id.0,
+                            "fileName": ph.file_name,
+                            "captured": ph.captured,
+                            "shutter": ph.meta.shutter,
+                            "aperture": ph.meta.aperture,
+                            "iso": ph.meta.iso,
+                            "exposureBias": ph.meta.exposure_bias,
+                        });
+                        match lightcraft_catalog::query::merged_kind(&ph.file_name) {
+                            Some(kind) => {
+                                row["merged"] = json!(kind);
+                                merged.push(id.0);
+                            }
+                            // (a stack is placed by its first source photo: a merge result has no capture time of its own)
+                            None if first.is_empty() => first = ph.captured.clone().unwrap_or_default(),
+                            None => {}
+                        }
+                        photos.push(row);
+                    }
+                    let row = json!({"id": st.id.0, "collapsed": st.collapsed, "top": st.top().0, "count": st.photos.len(), "merged": merged, "photos": photos});
+                    stacks.push((first, st.id, row));
+                }
+                stacks.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                Ok(json!({"stacks": stacks.into_iter().map(|(_, _, row)| row).collect::<Vec<_>>()}))
             }
         ),
     ]

@@ -182,7 +182,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             if classic {
                 crate::classic::stacking::remember_gap(app, *gap);
             }
-            app.run("stack.auto", json!({"gap": gap, "collapsed": !classic}))
+            let split = classic && app.ui.settings.classic_stack_split;
+            app.run("stack.auto", json!({"gap": gap, "collapsed": !classic, "splitBrackets": split}))
         }
         Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::install(app, info, *accepted),
         Dialog::FaceModel { path, info, accepted } => crate::panels::faces::install(app, path, info, *accepted),

@@ -126,6 +126,9 @@ pub struct MergeState {
     pub ids: Vec<PhotoId>,
     /// HDR for Each Bracket Set: the sets still to merge after the running one.
     pub batch: std::collections::VecDeque<Vec<PhotoId>>,
+    /// The options a batch was started with (`merge.hdrBatch` with options of its own, as an agent gives them);
+    /// `None`: the options last used for HDR.
+    pub batch_opts: Option<MergeDialog>,
     /// LightCraft Classic, Photo Merge ▸ HDR on several collapsed stacks: the batch is one of stacks (each result
     /// goes on top of its stack), with what it has made so far.
     pub batch_stacks: Option<crate::classic::stacking::StackBatch>,
@@ -278,6 +281,7 @@ pub(crate) fn start_sets(app: &mut LightcraftApp, sets: Vec<Vec<PhotoId>>) -> Re
     }
     let n = sets.len();
     app.merge.batch = sets.into();
+    app.merge.batch_opts = None;
     app.merge.batch_stacks = Some(crate::classic::stacking::StackBatch { total: n, ..Default::default() });
     if let Err(e) = next_in_batch(app) {
         app.merge.batch.clear();
@@ -300,7 +304,25 @@ pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
     }
     let n = sets.len();
     app.merge.batch = sets.into();
-    next_in_batch(app)?;
+    // options given with the command are this batch's own: the ones last used in the dialog stay as they are
+    let given: serde_json::Map<String, Value> =
+        ["align", "deghost", "autoSettings", "stack"].iter().filter_map(|k| p.get(*k).map(|v| ((*k).to_string(), v.clone()))).collect();
+    app.merge.batch_opts = (!given.is_empty()).then(|| {
+        let mut params = last_options(app, "merge.hdr").params();
+        if let Some(m) = params.as_object_mut() {
+            m.extend(given);
+        }
+        MergeDialog { command: "merge.hdr".into(), ..serde_json::from_value(params).unwrap_or_default() }
+    });
+    // LightCraft Classic: `stack: true` puts each HDR on top of its set's stack and says so once, at the end
+    let stacks = crate::classic::layout::on(app) && app.merge.batch_opts.as_ref().is_some_and(|o| o.stack);
+    app.merge.batch_stacks = stacks.then(|| crate::classic::stacking::StackBatch { total: n, ..Default::default() });
+    if let Err(e) = next_in_batch(app) {
+        app.merge.batch.clear();
+        app.merge.batch_opts = None;
+        app.merge.batch_stacks = None;
+        return Err(e);
+    }
     Ok(json!({"started": true, "sets": n}))
 }
 
@@ -309,11 +331,12 @@ fn next_in_batch(app: &mut LightcraftApp) -> Result<(), String> {
     let Some(ids) = app.merge.batch.pop_front() else { return Ok(()) };
     set_ids(app, ids);
     let last = last_options(app, "merge.hdr");
-    let mut opts = last.clone();
+    let mut opts = app.merge.batch_opts.clone().unwrap_or_else(|| last.clone());
     opts.stack |= app.merge.batch_stacks.is_some();
     let started = start_final(app, &opts).map(|_| ());
     if opts != last {
-        // (Create Stack stays as the dialog last left it: a batch of stacks stacks its results whatever it says)
+        // (the dialog's options stay as it last left them: a batch of stacks stacks its results whatever they say, and
+        // a batch started with options of its own uses those)
         app.session.last_merge.insert(last.command.clone(), last.params());
         if let Err(e) = app.session.save_prefs() {
             log::warn!("merge: {e}");
@@ -417,6 +440,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Err(_) if t.cancel.load(Ordering::Relaxed) => {
                         // cancelling one merge of a batch stops the batch
                         app.merge.batch.clear();
+                        app.merge.batch_opts = None;
                         app.merge.batch_stacks = None;
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what))
                     }
@@ -441,10 +465,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     }
                 }
                 // LightCraft Classic: a batch of stacks says what it made once its last stack is done
-                if app.merge.final_task.is_none()
-                    && let Some(batch) = app.merge.batch_stacks.take()
-                {
-                    batch.finish(app, ctx);
+                if app.merge.final_task.is_none() {
+                    app.merge.batch_opts = None;
+                    if let Some(batch) = app.merge.batch_stacks.take() {
+                        batch.finish(app, ctx);
+                    }
                 }
             }
             Err(_) => {

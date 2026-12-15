@@ -1,6 +1,6 @@
 ---
 name: lightcraft-classic
-description: Edit, mask, cull, import and export photos in LightCraft Classic (the Lightroom Classic-style app on this Mac) through its connector, in the owner's own editing style. Use whenever the user asks to edit or grade photos, make a sky/subject/people/landscape mask, blur a background, apply or import presets or profiles, bring in a Lightroom catalog, export photos, or asks about their editing habits, trends or style; also when they say LightCraft, LCC, "my Lightroom clone" or "the Classic app".
+description: Edit, mask, cull, import and export photos in LightCraft Classic (the Lightroom Classic-style app on this Mac) through its connector, in the owner's own editing style. Use whenever the user asks to edit or grade photos, make a sky/subject/people/landscape mask, blur a background, apply or import presets or profiles, bring in a Lightroom catalog, stack exposure brackets and merge them to HDR (real estate shoots), export photos, or asks about their editing habits, trends or style; also when they say LightCraft, LCC, "my Lightroom clone" or "the Classic app".
 ---
 
 # LightCraft Classic
@@ -40,6 +40,11 @@ The app refreshes the summary once a day while the connector is on and keeps a w
 
 - `ai_mask {kind, values?, id?}`: one-click mask and its adjustments in one call. Kinds: subject, sky, background, people, mountains, architecture, vegetation, water, natural ground, artificial ground, face skin, body skin, teeth, iris and pupil, eye sclera, lips, eyebrows, hair, clothes. Sky and the landscape kinds need the scene pack.
 - `lens_blur {amount, id?}`: depth-based with the depth pack installed (`usesDepth` in the reply).
+- Bracketed shoots (real estate, interiors), Lightroom Classic's stacking workflow:
+  1. `auto_stack {}` puts each exposure bracket in a stack. With no `gap` it is fitted to the shoot; `preview: true` only counts (`{stacks, photos, gap, unstacked}`). Check the count against what the owner expects (rooms × brackets) before stacking.
+  2. `list_stacks {}` shows each stack's photos with shutter, aperture, ISO and exposure bias, and the merge results it holds (`merged`).
+  3. `merge_hdr_stacks {}` makes one HDR per stack (`<first photo>-HDR.dng` beside the sources) and puts it on top of its stack; stacks that already hold an HDR are skipped unless `again: true`. `deghost: low | medium | high` when people or foliage moved. In the open window it waits for the background merges (`running: true` = still going; call `list_stacks` later).
+  The HDRs are new files on disk beside the originals: say so, and say how many, before merging a whole shoot.
 - `set_develop {values}` after `list_controls`; `get_develop`; `crop`; `apply_preset`.
 - `render_preview {id?, max_side?}` to look; `export` to write files (ask where).
 - `intelligent_features {action, pack}`: list or download model packs (objects 323 MB, scene 110 MB, depth 50 MB). Ask the owner before downloading. The scene pack is licensed for non-commercial use.

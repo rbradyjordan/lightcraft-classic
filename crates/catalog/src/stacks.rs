@@ -233,7 +233,77 @@ impl Catalog {
     }
 }
 
+/// A photo's exposure in stops (shutter time × ISO ÷ aperture²), to compare the frames of a bracket. `None` without
+/// a shutter speed.
+fn exposure_ev(p: &crate::Photo) -> Option<f64> {
+    let s = p.meta.shutter_seconds()?;
+    let n = p.meta.aperture.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(1.0) as f64;
+    let iso = p.meta.iso.filter(|i| *i > 0).unwrap_or(100) as f64;
+    Some((s * iso / (n * n)).log2())
+}
+
+/// Where a run of frames, given by their exposures in capture order, falls into exposure brackets shot back to
+/// back: the index each bracket starts at. A bracket never holds one exposure twice, so a new one starts where an
+/// exposure of the current one comes again (within ¼ stop). `None` unless that gives two or more parts that are
+/// each a bracket (two or more frames spanning at least ½ stop): a burst at one exposure, or a run with a single
+/// frame left over, is left whole.
+fn bracket_starts(evs: &[f64]) -> Option<Vec<usize>> {
+    let mut starts = vec![0];
+    let mut from = 0;
+    for (i, ev) in evs.iter().enumerate() {
+        if evs[from..i].iter().any(|e| (e - ev).abs() < 0.25) {
+            starts.push(i);
+            from = i;
+        }
+    }
+    if starts.len() < 2 {
+        return None;
+    }
+    let ends = starts.iter().skip(1).copied().chain([evs.len()]);
+    for (a, b) in starts.iter().copied().zip(ends) {
+        let (lo, hi) = evs[a..b].iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), e| (lo.min(*e), hi.max(*e)));
+        if b - a < 2 || hi - lo < 0.5 {
+            return None;
+        }
+    }
+    Some(starts)
+}
+
 impl Catalog {
+    /// `groups` (runs of photos in capture order, as [`Catalog::auto_stack_groups`] gives them) with each run that is
+    /// several exposure brackets shot back to back split into its brackets, so that every bracket gets a stack of
+    /// its own however little time lies between two of them. A run that isn't made of brackets stays whole.
+    pub fn split_brackets(&self, groups: Vec<Vec<PhotoId>>) -> Vec<Vec<PhotoId>> {
+        let mut out = Vec::with_capacity(groups.len());
+        for g in groups {
+            let evs: Option<Vec<f64>> = g.iter().map(|id| self.photos.get(id).and_then(|p| exposure_ev(p))).collect();
+            match evs.as_deref().and_then(bracket_starts) {
+                Some(starts) => {
+                    let ends = starts.iter().skip(1).copied().chain([g.len()]);
+                    out.extend(starts.iter().copied().zip(ends).map(|(a, b)| g[a..b].to_vec()));
+                }
+                None => out.push(g),
+            }
+        }
+        out
+    }
+
+    /// The time between stacks that keeps every exposure bracket among the unstacked photos of `ids` in a stack of
+    /// its own: the longest wait, in whole seconds, between two consecutive frames of a bracket set. `None` when they
+    /// hold no bracket set (see [`Catalog::bracket_sets`]).
+    pub fn bracket_gap(&self, ids: &[PhotoId]) -> Option<i64> {
+        let loose: Vec<PhotoId> = ids.iter().copied().filter(|id| self.stack_of(*id).is_none()).collect();
+        let mut gap: Option<i64> = None;
+        for set in self.bracket_sets(&loose) {
+            let mut times: Vec<i64> = set.iter().filter_map(|id| self.photos.get(id)).filter_map(|p| iso_seconds(p.captured.as_deref()?)).collect();
+            times.sort_unstable();
+            for w in times.windows(2) {
+                gap = Some(gap.unwrap_or(0).max(w[1] - w[0]));
+            }
+        }
+        gap
+    }
+
     /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
     /// results), then the unstacked ones in capture order, a set running while each starts within about a second of the
     /// previous one's end (its shutter time; capture times are whole seconds). A run is a set when its exposures span at
@@ -260,13 +330,7 @@ impl Catalog {
             .iter()
             .filter_map(|id| self.photos.get(id))
             .filter(|p| !p.deleted && !merged(p))
-            .filter_map(|p| {
-                let t = iso_seconds(p.captured.as_deref()?)?;
-                let s = p.meta.shutter_seconds()?;
-                let n = p.meta.aperture.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(1.0) as f64;
-                let iso = p.meta.iso.filter(|i| *i > 0).unwrap_or(100) as f64;
-                Some((t, p.file_name.as_str(), p.id, s, (s * iso / (n * n)).log2()))
-            })
+            .filter_map(|p| Some((iso_seconds(p.captured.as_deref()?)?, p.file_name.as_str(), p.id, p.meta.shutter_seconds()?, exposure_ev(p)?)))
             .collect();
         timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_name(a.1, b.1)).then(a.2.cmp(&b.2)));
         timed.dedup_by_key(|x| x.2);
@@ -278,6 +342,13 @@ impl Catalog {
             }
         }
         for r in runs {
+            // brackets shot back to back are a set each
+            let evs: Vec<f64> = r.iter().map(|x| x.4).collect();
+            if let Some(starts) = bracket_starts(&evs) {
+                let ends = starts.iter().skip(1).copied().chain([r.len()]);
+                sets.extend(starts.iter().copied().zip(ends).map(|(a, b)| r[a..b].iter().map(|x| x.2).collect::<Vec<_>>()));
+                continue;
+            }
             let (lo, hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
             if r.len() >= 2 && hi - lo >= 0.5 {
                 sets.push(r.iter().map(|x| x.2).collect());
@@ -454,6 +525,57 @@ mod tests {
         let op = c.stack_with_ops(ids[3], &[ids[0], ids[1], ids[2]]).unwrap();
         c.apply(op).unwrap();
         assert_eq!(c.bracket_sets(&[ids[3], ids[0]]), vec![vec![ids[0], ids[1], ids[2]]]);
+    }
+
+    #[test]
+    fn brackets_shot_back_to_back_are_told_apart() {
+        // three brackets of three with no pause between them, then a burst at one exposure, then a bracket and a
+        // single frame left over
+        let shots = [
+            ("2026-12-10T10:00:00", "1/125"),
+            ("2026-12-10T10:00:00", "1/500"),
+            ("2026-12-10T10:00:01", "1/30"),
+            ("2026-12-10T10:00:01", "1/125"),
+            ("2026-12-10T10:00:02", "1/500"),
+            ("2026-12-10T10:00:02", "1/30"),
+            ("2026-12-10T10:00:03", "1/125"),
+            ("2026-12-10T10:00:03", "1/500"),
+            ("2026-12-10T10:00:04", "1/30"),
+            ("2026-12-10T10:05:00", "1/250"),
+            ("2026-12-10T10:05:00", "1/250"),
+            ("2026-12-10T10:05:01", "1/250"),
+            ("2026-12-10T10:09:00", "1/125"),
+            ("2026-12-10T10:09:00", "1/500"),
+            ("2026-12-10T10:09:01", "1/30"),
+            ("2026-12-10T10:09:01", "1/125"),
+        ];
+        let mut c = Catalog::new();
+        let mut ids = Vec::new();
+        for (i, (t, sh)) in shots.iter().enumerate() {
+            let id = c.alloc_photo_id();
+            let mut p = Photo::new(id, Source::Demo { scene: 1 }, &format!("IMG_{i:04}.CR3"), "CR3", 60, 40, "2026-01-01T00:00:00");
+            p.captured = Some((*t).into());
+            p.meta.shutter = (*sh).into();
+            p.meta.iso = Some(100);
+            p.meta.aperture = Some(8.0);
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            ids.push(id);
+        }
+        // by time alone: three runs
+        let by_time = c.auto_stack_groups(&ids, 5.0);
+        assert_eq!(by_time.iter().map(Vec::len).collect::<Vec<_>>(), [9, 3, 4]);
+        // the first run is three brackets; the burst and the run with a frame left over stay whole
+        let split = c.split_brackets(by_time);
+        assert_eq!(split, vec![ids[0..3].to_vec(), ids[3..6].to_vec(), ids[6..9].to_vec(), ids[9..12].to_vec(), ids[12..16].to_vec()]);
+        // HDR for each bracket set tells them apart too, and the fitted gap is the wait inside a bracket
+        let sets = c.bracket_sets(&ids);
+        assert_eq!(&sets[..3], &[ids[0..3].to_vec(), ids[3..6].to_vec(), ids[6..9].to_vec()]);
+        assert_eq!(c.bracket_gap(&ids), Some(1));
+        // photos without an exposure are never split
+        assert_eq!(bracket_starts(&[]), None);
+        assert_eq!(bracket_starts(&[0.0, 2.0, -2.0]), None);
+        assert_eq!(bracket_starts(&[0.0, 2.0, -2.0, 0.0, 2.0, -2.0]), Some(vec![0, 3]));
+        assert_eq!(bracket_starts(&[1.0, 1.0, 1.0]), None);
     }
 
     #[test]

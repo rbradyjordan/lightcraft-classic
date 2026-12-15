@@ -348,9 +348,23 @@ fn stacks_group_collapse_and_replay() {
     let pre = s.execute("stack.auto", &json!({"gap": 1e9, "preview": true})).unwrap();
     assert_eq!(pre["stacks"], 1);
     assert_eq!(s.catalog.stacks().count(), 1, "preview changes nothing");
-    s.execute("stack.auto", &json!({"gap": 1e9})).unwrap();
+    let made = s.execute("stack.auto", &json!({"gap": 1e9})).unwrap();
+    assert_eq!((made["stacks"].as_u64(), made["gap"].as_f64(), made["unstacked"].as_u64()), (Some(1), Some(1e9), Some(0)));
     assert_eq!(s.catalog.stacks().count(), 2);
     assert_eq!(s.visible_cloned().len(), 2);
+    // stack.list: every stack with its photos from the top down; ids narrow it to the stacks those photos are in
+    let listed = s.execute("stack.list", &json!({})).unwrap();
+    let stacks = listed["stacks"].as_array().unwrap();
+    assert_eq!(stacks.len(), 2);
+    for st in stacks {
+        assert_eq!(st["count"].as_u64(), Some(st["photos"].as_array().unwrap().len() as u64));
+        assert_eq!(st["top"], st["photos"][0]["id"]);
+        assert_eq!(st["collapsed"], true);
+        assert!(st["photos"][0]["fileName"].is_string() && st["merged"].as_array().unwrap().is_empty());
+    }
+    let one = s.execute("stack.list", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(one["stacks"].as_array().unwrap().len(), 1);
+    assert_eq!(one["stacks"][0]["top"], json!(c.0));
     s.execute("stack.expandAll", &json!({})).unwrap();
     assert_eq!(s.visible_cloned().len(), n);
     let expect = s.catalog.to_snapshot();
