@@ -32,6 +32,8 @@ pub struct ClassicChoices {
     pub view: String,
     /// "" (Capture Time) | "checked" | "name" | "type"
     pub sort: String,
+    /// Show: "" (All Files) | "raw" | "jpeg". The files it hides aren't imported ([`ImportDialog::importable`]).
+    pub show: String,
     /// Destination ▸ Organize: "" (by date) | "flat" (into one folder).
     pub organize: String,
     /// Destination ▸ Date Format: a key of [`DATE_FORMATS`] ("" = the first).
@@ -119,6 +121,7 @@ const MODES: [(&str, &str, &str); 4] = [
 
 const VIEWS: [(&str, &str, &str); 3] = [("", "all", "All Photos"), ("new", "new", "New Photos"), ("dest", "dest", "Destination Folders")];
 
+const SHOWS: [(&str, &str); 3] = [("", "All Files"), ("raw", "Raw"), ("jpeg", "JPEG")];
 const SORTS: [(&str, &str); 4] = [("", "Capture Time"), ("checked", "Checked State"), ("name", "File Name"), ("type", "Media Type")];
 
 const TOP_H: f32 = 66.0;
@@ -465,7 +468,7 @@ fn pick_source(app: &mut LightcraftApp, d: &mut ImportDialog, paths: Vec<String>
 /// the window's sort.
 fn shown(app: &LightcraftApp, d: &ImportDialog) -> Vec<(Option<String>, Vec<usize>)> {
     use lightcraft_catalog::query::cmp_name;
-    let mut order: Vec<usize> = (0..d.candidates.len()).filter(|i| d.classic.view != "new" || d.importable(*i)).collect();
+    let mut order: Vec<usize> = (0..d.candidates.len()).filter(|i| d.kind_shown(*i) && (d.classic.view != "new" || d.importable(*i))).collect();
     let c = &d.candidates;
     let name = |i: usize| c[i].name.as_str();
     match d.classic.sort.as_str() {
@@ -1021,6 +1024,11 @@ fn centre_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d: &mut 
         if let Some(k) = controls::select(ui, "importSort", "Sort", &d.classic.sort, &SORTS, true) {
             d.classic.sort = k;
         }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(format!("{}:", tr("Show"))).font(t.font(11.5)).color(rgb(0xd4d4d4)));
+        if let Some(k) = controls::select(ui, "importShow", "Show", &d.classic.show, &SHOWS, true) {
+            d.classic.show = k;
+        }
         let room = ui.available_width();
         if room > 180.0 {
             ui.add_space((room - 300.0).max(0.0));
@@ -1058,7 +1066,13 @@ fn grid_area(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d: &mut Imp
     let groups = shown(app, d);
     let order: Vec<usize> = groups.iter().flat_map(|(_, v)| v.iter().copied()).collect();
     if order.is_empty() {
-        say(ui, tr("No new photos"), Some(tr("Every photo here is in the library already").to_string()));
+        let hidden = (0..d.candidates.len()).any(|i| !d.kind_shown(i));
+        if hidden && !(0..d.candidates.len()).any(|i| d.kind_shown(i)) {
+            let what = if d.classic.show == "raw" { "No raw files here" } else { "No JPEGs here" };
+            say(ui, tr(what), Some(tr("Set Show to All Files to see every photo").to_string()));
+        } else {
+            say(ui, tr("No new photos"), Some(tr("Every photo here is in the library already").to_string()));
+        }
         return;
     }
     let mut top = r.top();
@@ -1723,6 +1737,21 @@ mod tests {
     }
 
     /// An Import Preset keeps the choices and gives them back.
+    #[test]
+    fn show_raw_or_jpeg_shows_and_imports_only_those() {
+        use super::super::ImportCandidate;
+        let c = |name: &str| ImportCandidate { path: format!("/card/DCIM/{name}"), name: name.into(), ..Default::default() };
+        let mut d = ImportDialog::new(vec![c("A.CR3"), c("A.JPG"), c("B.dng"), c("B.jpeg"), c("C.HEIC")]);
+        assert!((0..5).all(|i| d.importable(i)), "All Files: everything");
+        d.classic.show = "raw".into();
+        assert_eq!((0..5).filter(|i| d.importable(*i)).collect::<Vec<_>>(), [0, 2], "Raw: the raws, DNG among them");
+        d.classic.show = "jpeg".into();
+        assert_eq!((0..5).filter(|i| d.importable(*i)).collect::<Vec<_>>(), [1, 3], "JPEG: the JPEGs");
+        assert!(d.checked[0], "a hidden file keeps its check mark for when it is shown again");
+        d.classic.show.clear();
+        assert!(d.importable(0) && d.importable(4));
+    }
+
     #[test]
     fn settings_round_trip() {
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });

@@ -445,7 +445,11 @@ fn run_tool(python: &std::path::Path, out: &std::path::Path) -> Result<usize, St
         if out.status.success() {
             Ok(())
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("the tool failed").to_string())
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            log::warn!("Adobe DNG Converter camera data tool failed:\n{}", stderr.trim());
+            // the tool's last line says what went wrong in words
+            let last = stderr.trim().lines().last().unwrap_or("the tool failed");
+            Err(last.strip_prefix("classic-adobe-cameras: ").unwrap_or(last).to_string())
         }
     });
     let _ = std::fs::remove_file(&script);

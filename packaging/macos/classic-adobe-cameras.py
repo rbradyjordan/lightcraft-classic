@@ -389,6 +389,8 @@ class Emu:
         elif name == "__ZNK12dng_negative12ProfileCountEv":
             setret(1)
         elif name == SYM_CRYPT:
+            if s.crypt_key is None:
+                raise Stop("CryptString's key table not found in this converter")
             src, dec = s.cstr_at(x0), not (x2 & 1)
             key = [s.load(s.crypt_key + 4 * i, 4) for i in range(8)]
             out = []
@@ -671,16 +673,34 @@ class Emu:
         s.pc = nxt
 
 
+def crypt_key(img):
+    """The address of CryptString's key table: the first ADRP in the function and the ADD (or LDR) that completes it
+    with the same register, or None when CryptString isn't there or isn't that shape. Read once per image."""
+    if hasattr(img, "_crypt_key"):
+        return img._crypt_key
+    key = None
+    ca = img.sym.get(SYM_CRYPT)
+    if ca:
+        end = min(img.end_of(ca), ca + 0x400)
+        for k in range(ca, end - 4, 4):
+            w = img.word(k)
+            if (w & 0x9F000000) != 0x90000000:  # ADRP
+                continue
+            reg, page = w & 31, (k & ~0xFFF) + (adr_imm(w) << 12)
+            for j in range(k + 4, min(end, k + 0x40), 4):
+                w2 = img.word(j)
+                if (w2 & 0xFFC00000) == 0x91000000 and (w2 >> 5) & 31 == reg:  # ADD Xd, Xreg, #imm
+                    key = page + ((w2 >> 10) & 0xFFF)
+                    break
+            if key is not None:
+                break
+    img._crypt_key = key
+    return key
+
+
 def new_emu(img, exact=False):
     e = Emu(img, exact)
-    ca = img.sym.get(SYM_CRYPT)
-    if ca:  # CryptString's key table: its first ADRP + ADD
-        for k in range(0, 0x100, 4):
-            w = img.word(ca + k)
-            if (w & 0x9F000000) == 0x90000000:
-                w2 = img.word(ca + k + 4)
-                e.crypt_key = ((ca + k) & ~0xFFF) + (adr_imm(w) << 12) + ((w2 >> 10) & 0xFFF)
-                break
+    e.crypt_key = crypt_key(img)
     return e
 
 
@@ -979,13 +999,13 @@ def build(app, log):
     try:
         names = verified_names(img, cams, name_tests(img))
         log("%d cameras with Exif name tests" % len(names))
-    except Stop as ex:
+    except Exception as ex:  # an optional rule: a note, not a failed read
         names = {}
         notes.append(str(ex))
     try:
         fuji_offset, fuji_ids = fujifilm_rule(img, cams)
         log("Fujifilm bias rule: offset %g, %d bodies" % (fuji_offset, len(fuji_ids)))
-    except Stop as ex:
+    except Exception as ex:  # an optional rule: a note, not a failed read
         fuji_offset, fuji_ids = None, set()
         notes.append(str(ex))
     canon = {}
@@ -995,12 +1015,12 @@ def build(app, log):
             if name.startswith("Canon"):
                 try:
                     rule = canon_rule(img, cid, regions)
-                except Stop:
+                except Exception:
                     rule = None
                 if rule:
                     canon[cid] = rule
         log("Canon CR3 rules: %d bodies" % len(canon))
-    except Stop as ex:
+    except Exception as ex:  # an optional rule: a note, not a failed read
         notes.append(str(ex))
     out = []
     for cid in sorted(cams):
@@ -1040,6 +1060,12 @@ def main():
         table = build(a.app, log)
     except (Stop, OSError, struct.error, ValueError, KeyError, IndexError) as ex:
         print("classic-adobe-cameras: %s" % ex, file=sys.stderr)
+        return 1
+    except Exception as ex:  # a converter this tool doesn't know the shape of: the details, then one readable line
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        print("classic-adobe-cameras: this version of Adobe DNG Converter (%s) isn't one this tool can read yet (%s: %s)"
+              % (app_version(a.app) or "unknown version", type(ex).__name__, ex), file=sys.stderr)
         return 1
     out = os.path.expanduser(a.output)
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)

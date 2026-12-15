@@ -136,6 +136,25 @@ fn file_type(c: &ImportCandidate) -> String {
     }
 }
 
+/// Raw formats, by extension (upper case): what the Import window's Show ▸ Raw keeps. DNG counts as raw.
+const RAW_TYPES: &[&str] = &[
+    "DNG", "CR2", "CR3", "CRW", "NEF", "NRW", "ARW", "SR2", "SRF", "RAF", "ORF", "RW2", "RWL", "RAW", "PEF", "SRW", "IIQ", "MRW", "X3F",
+    "KDC", "MOS", "ERF", "3FR", "FFF", "MEF",
+];
+
+/// What kind of file a candidate is, for the Import window's Show filter: "raw", "jpeg" or "" (anything else). Read
+/// from the extension, as a raw beside its JPEG is told apart by name.
+pub fn file_kind(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+    if RAW_TYPES.contains(&ext.as_str()) {
+        "raw"
+    } else if ext == "JPG" || ext == "JPEG" || ext == "JPE" {
+        "jpeg"
+    } else {
+        ""
+    }
+}
+
 impl ImportDialog {
     pub fn new(candidates: Vec<ImportCandidate>) -> Self {
         let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none()).collect();
@@ -171,10 +190,18 @@ impl ImportDialog {
     /// is in Recently Deleted — even with "Leave them", a click picks it (issue #1285). A browsed
     /// photo can't be copied or moved: the engine would add it in place, so copying leaves it out
     /// (and brings in its first twin instead, [`ImportDialog::is_copy_twin`]).
+    ///
+    /// A file the window's Show filter hides (Raw or JPEG only) is never imported, checked or not.
     pub fn importable(&self, i: usize) -> bool {
-        self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
+        (self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
             && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
-            || self.is_copy_twin(i)
+            || self.is_copy_twin(i))
+            && self.kind_shown(i)
+    }
+    /// Candidate `i` passes the window's Show filter (`classic.show`: "" all files, "raw", "jpeg").
+    pub fn kind_shown(&self, i: usize) -> bool {
+        let show = self.classic.show.as_str();
+        show.is_empty() || self.candidates.get(i).is_some_and(|c| file_kind(&c.path) == show)
     }
     /// Copying leaves a browsed photo out, so a file with the same bytes that no library photo has
     /// is what brings that content in: candidate `i` is that file (the scan names the browsed photo
