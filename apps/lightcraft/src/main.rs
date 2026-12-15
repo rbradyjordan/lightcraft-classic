@@ -82,7 +82,7 @@ use launch::{
 };
 #[cfg(test)]
 use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_open_url_command};
-use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, keep_before_classic_reset, load_prefs, prefs_path, repair_shared_prefs, shared_prefs};
+use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, keep_before_classic_reset, load_prefs, prefs_path, shared_prefs};
 #[cfg(test)]
 use prefs::{load_prefs_at, write_atomic};
 use session::{open_session, services};
@@ -538,6 +538,15 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    // LightCraft Classic keeps its own settings folder; the first start of 0.22.8 or later copies Classic's settings
+    // and models out of upstream LightCraft's folder, where earlier versions kept them (`config::separate_from_upstream`).
+    // Not in a `--memory` session, which writes nothing.
+    if !in_memory {
+        let copied = lightcraft_engine::config::separate_from_upstream();
+        if !copied.is_empty() {
+            log::info!("copied LightCraft Classic's settings out of upstream LightCraft's folder: {}", copied.join(", "));
+        }
+    }
     // Nightly has no control server: the option and its port are still consumed, and ignored.
     if !nightly && let Some(value) = control {
         control_port = control_port_from("--control", Some(value));
@@ -582,11 +591,11 @@ fn main() -> eframe::Result {
         *l = restart_library.clone();
     }
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
-    // LightCraft Classic keeps its own settings file (`ui-classic.json`). Without one (a first run, also on a
-    // Mac that had upstream LightCraft or Classic 0.22.0, which wrote upstream's `ui.json`), or with one due
-    // another first run (`classic::needs_reset`), the app starts as a first run: Classic theme and layout,
-    // Setup Assistant. Only the library and machine choices are taken (`classic::carry_over`) from the old
-    // file or, failing that, upstream's.
+    // LightCraft Classic keeps its own settings file (`ui-classic.json`, in its own folder since 0.22.8). Without one
+    // (a first run, also on a Mac that had Classic 0.22.0, which wrote upstream's `ui.json`), or with one due another
+    // first run (`classic::needs_reset`), the app starts as a first run: Classic theme and layout, Setup Assistant.
+    // Only the library and machine choices are taken (`classic::carry_over`) from the old file or, failing that, a
+    // `ui.json` Classic 0.22.0 wrote; upstream's own settings never.
     let reset = prefs.as_ref().is_some_and(lightcraft_ui_egui::classic::needs_reset);
     if reset && !in_memory {
         keep_before_classic_reset();
@@ -595,9 +604,6 @@ fn main() -> eframe::Result {
     let carried = reset_from.or_else(|| (prefs.is_none() && !keep_prefs_file).then(shared_prefs).flatten());
     // a reset is saved even when the old file's panel layout had to be dropped
     let keep_prefs_file = keep_prefs_file && !reset;
-    if !in_memory {
-        repair_shared_prefs();
-    }
     // the saved language from the start, so a failed start is reported in it too
     if let Some(ui) = prefs.as_ref().or(carried.as_ref()) {
         lightcraft_ui_egui::i18n::set_language(ui.language);

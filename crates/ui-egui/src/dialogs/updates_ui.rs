@@ -95,7 +95,11 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     {
         if crate::channel::updates_off() {
             // Also keeps a command-palette or shortcut invocation from asking the stable feed.
-            return Err("LightCraft Nightly is updated by the ArtCraft Launcher".into());
+            return Err(if crate::channel::is_nightly() {
+                "LightCraft Nightly is updated by the ArtCraft Launcher".into()
+            } else {
+                "LightCraft Classic is updated from its download page".into()
+            });
         }
         app.updates_rt.check_requested = true;
         if let Some(ctx) = &app.updates_rt.repaint {

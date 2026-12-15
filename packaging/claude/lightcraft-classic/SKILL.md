@@ -34,7 +34,7 @@ How to use it:
 - After editing, show `render_preview` and say in a line which of their habits you followed and where you departed.
 - The summary is statistics, not rules. A request in the conversation always wins.
 
-The app refreshes the summary once a day while the connector is on and keeps a weekly line of history; it is also on disk at `~/Library/Application Support/LightCraft/classic-style.json` (and `classic-style-history.jsonl`). Numbers and names only: no pixels or file paths.
+The app refreshes the summary once a day while the connector is on and keeps a weekly line of history; it is also on disk at `~/Library/Application Support/LightCraft Classic/classic-style.json` (and `classic-style-history.jsonl`). Numbers and names only: no pixels or file paths.
 
 ## Tools
 

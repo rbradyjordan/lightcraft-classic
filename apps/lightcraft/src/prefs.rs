@@ -56,14 +56,17 @@ pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
     config_dir().map(|d| d.join(CLASSIC_PREFS))
 }
 
-/// `<config>/ui.json`: upstream LightCraft's settings, which LightCraft Classic up to 0.22.0 also wrote.
+/// Upstream LightCraft's `ui.json`, in its own folder (`config::upstream_config_dir`), which LightCraft Classic
+/// up to 0.22.0 also wrote. Classic only reads it, for a first run's library (`shared_prefs`).
 fn shared_prefs_path() -> Option<std::path::PathBuf> {
-    prefs_path().map(|p| p.with_file_name("ui.json"))
+    prefs_path()?;
+    lightcraft_engine::config::upstream_config_dir().map(|d| d.join("ui.json"))
 }
 
-/// The settings a first run of LightCraft Classic starts from when it has no file of its own yet: upstream
-/// LightCraft's (or Classic 0.22.0's) `ui.json`, read and never set aside here, so only what
-/// `classic::carry_over` takes from it (the library, language, GPU and display choices) is used.
+/// The settings a first run of LightCraft Classic starts from when it has no file of its own yet: Classic 0.22.0's,
+/// which it kept in upstream LightCraft's `ui.json` (with the Classic theme), read and never set aside here, so only
+/// what `classic::carry_over` takes from it (the library, language, GPU and display choices) is used. Upstream's own
+/// settings are never taken: Classic doesn't open upstream's library.
 pub(crate) fn shared_prefs() -> Option<UiState> {
     shared_prefs_at(&shared_prefs_path()?, lightcraft_engine::library::default_dir().as_deref())
 }
@@ -75,7 +78,9 @@ pub(crate) fn shared_prefs() -> Option<UiState> {
 pub(crate) fn shared_prefs_at(path: &std::path::Path, default: Option<&std::path::Path>) -> Option<UiState> {
     let read = |p: &std::path::Path| std::fs::read(p).ok().and_then(|b| decode_saved_ui(&b).ok()).map(|(ui, _)| ui.sanitized());
     let own_library = |ui: &UiState| !ui.settings.library_path.is_empty() && default != Some(std::path::Path::new(&ui.settings.library_path));
-    let current = read(path);
+    let by_classic = |ui: &UiState| ui.settings.dark_theme == lightcraft_ui_egui::state::DarkTheme::Classic;
+    // only a file Classic 0.22.0 wrote: upstream's own settings name upstream's library
+    let current = read(path).filter(by_classic);
     if current.as_ref().is_some_and(own_library) {
         return current;
     }
@@ -91,7 +96,7 @@ pub(crate) fn shared_prefs_at(path: &std::path::Path, default: Option<&std::path
         .into_iter()
         .rev()
         .filter_map(|(_, p)| read(&p))
-        .find(|ui| ui.settings.dark_theme == lightcraft_ui_egui::state::DarkTheme::Classic && own_library(ui));
+        .find(|ui| by_classic(ui) && own_library(ui));
     if let Some(ui) = &classic {
         log::info!("first run: the library ({}) comes from Classic 0.22.0's settings that LightCraft set aside", ui.settings.library_path);
     }
@@ -104,12 +109,9 @@ pub(crate) fn shared_prefs_at(path: &std::path::Path, default: Option<&std::path
 /// empty keymap (they would stay upstream's shortcuts: Cmd+C opening Copy Settings…) are taken out again. The
 /// keys come out only when nearly all of them are there exactly as seeded, so a key the user set stays. Not in a
 /// `--memory` session.
-pub(crate) fn repair_shared_prefs() {
-    if let Some(path) = shared_prefs_path() {
-        repair_shared_prefs_at(&path);
-    }
-}
-
+///
+/// Since 0.22.8 Classic writes nothing in upstream's folder, so this runs only in tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn repair_shared_prefs_at(path: &std::path::Path) {
     // only a plain file: a link to a file elsewhere is not replaced by a copy
     if std::fs::symlink_metadata(path).map_or(true, |m| !m.is_file()) {

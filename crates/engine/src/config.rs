@@ -7,8 +7,11 @@
 //!    executable puts everything in `<exe dir>/LightCraftData`, so a copy on a USB stick leaves nothing in
 //!    `%APPDATA%`. If that folder can't be written (read-only medium, Program Files), a warning is logged
 //!    and the platform folder is used.
-//! 3. The platform convention: macOS `~/Library/Application Support/LightCraft`, Windows
-//!    `%APPDATA%\LightCraft`, Linux `$XDG_CONFIG_HOME/lightcraft` or `~/.config/lightcraft`. An empty or
+//! 3. The platform convention: macOS `~/Library/Application Support/LightCraft Classic`, Windows
+//!    `%APPDATA%\LightCraft Classic`, Linux `$XDG_CONFIG_HOME/lightcraft-classic` or `~/.config/lightcraft-classic`.
+//!    LightCraft Classic keeps nothing in upstream LightCraft's folders (`LightCraft`, `lightcraft`), so neither
+//!    upstream nor the ArtCraft Launcher's agent bridge finds it there; [`separate_from_upstream`] copies what
+//!    Classic up to 0.22.7 kept in upstream's folder once. An empty or
 //!    relative `HOME`, `APPDATA` or `XDG_CONFIG_HOME` is ignored, so the folder is never under the launch
 //!    directory; with no usable one there is no settings folder.
 //!
@@ -27,6 +30,13 @@ use crate::Session;
 pub const PORTABLE_MARKERS: [&str; 2] = ["portable.txt", "LightCraft.portable"];
 /// The data folder created beside the executable in portable mode.
 pub const PORTABLE_DATA_DIR: &str = "LightCraftData";
+/// LightCraft Classic's settings and cache folder name on macOS and Windows.
+pub const FOLDER: &str = "LightCraft Classic";
+/// ... and on Linux and other systems.
+pub const FOLDER_LOWER: &str = "lightcraft-classic";
+/// Upstream LightCraft's folder names, where Classic up to 0.22.7 also kept its settings.
+const UPSTREAM_FOLDER: &str = "LightCraft";
+const UPSTREAM_FOLDER_LOWER: &str = "lightcraft";
 
 #[derive(Clone, Copy)]
 enum Platform {
@@ -93,12 +103,203 @@ fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, p
     }
     // Only a fully qualified folder: an empty or relative one would be under the launch directory,
     // and on Windows `\foo` or `C:foo` would follow the current drive or its folder (#2572).
-    let folder = |name: &str| env(name).filter(|dir| fully_qualified(platform, dir)).map(PathBuf::from);
+    platform_config_dir(platform, &env, FOLDER, FOLDER_LOWER)
+}
+
+/// The platform's settings folder named `name` (`lower` on Linux and other systems).
+fn platform_config_dir(platform: Platform, env: &impl Fn(&str) -> Option<OsString>, name: &str, lower: &str) -> Option<PathBuf> {
+    let folder = |var: &str| env(var).filter(|dir| fully_qualified(platform, dir)).map(PathBuf::from);
     match platform {
-        Platform::Mac => folder("HOME").map(|h| h.join("Library/Application Support/LightCraft")),
-        Platform::Windows => folder("APPDATA").map(|a| a.join("LightCraft")),
-        Platform::Other => folder("XDG_CONFIG_HOME").or_else(|| folder("HOME").map(|h| h.join(".config"))).map(|c| c.join("lightcraft")),
+        Platform::Mac => folder("HOME").map(|h| h.join("Library/Application Support").join(name)),
+        Platform::Windows => folder("APPDATA").map(|a| a.join(name)),
+        Platform::Other => folder("XDG_CONFIG_HOME").or_else(|| folder("HOME").map(|h| h.join(".config"))).map(|c| c.join(lower)),
     }
+}
+
+/// What [`separate_from_upstream`] leaves in upstream's folder: upstream's own settings (`ui.json` and the copies
+/// beside it), what only a running app means (its agent connection, token and start markers, locks) and its logs.
+fn upstream_only(name: &str) -> bool {
+    name.starts_with("ui.json")
+        || name.starts_with("nightly-")
+        || name.ends_with(".lock")
+        || name.ends_with(".marker")
+        || matches!(name, "agent-connection.json" | "agent-control.token" | "logs" | "lensfun.download" | ".DS_Store")
+}
+
+/// Upstream LightCraft's settings folder on this machine (`~/Library/Application Support/LightCraft` on macOS),
+/// where LightCraft Classic up to 0.22.7 also kept its settings. Classic only ever reads it, once
+/// ([`separate_from_upstream`] and the first-run carry-over); `None` with `$LIGHTCRAFT_CONFIG_DIR`, in portable mode
+/// or in a Nightly profile, which never shared it.
+pub fn upstream_config_dir() -> Option<PathBuf> {
+    if profile_root().is_some() || std::env::var_os("LIGHTCRAFT_CONFIG_DIR").is_some() || portable_dir().is_some() {
+        return None;
+    }
+    platform_config_dir(current_platform(), &|name: &str| std::env::var_os(name), UPSTREAM_FOLDER, UPSTREAM_FOLDER_LOWER)
+}
+
+fn current_platform() -> Platform {
+    if cfg!(target_os = "macos") {
+        Platform::Mac
+    } else if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Other
+    }
+}
+
+/// LightCraft Classic up to 0.22.7 kept its settings in upstream LightCraft's folder (`ui-classic.json` beside
+/// upstream's `ui.json`), where the ArtCraft Launcher's agent bridge found its window. Until [`config_dir`] has a
+/// `ui-classic.json` of its own, this copies everything Classic used from there (its settings, the downloaded
+/// models, the lens database) and leaves upstream's folder as it was. Nothing happens unless upstream's folder holds
+/// a `ui-classic.json` (a Classic ran there), and never with `$LIGHTCRAFT_NO_PREFS`, `$LIGHTCRAFT_CONFIG_DIR`,
+/// portable mode or a Nightly profile. Copies are clones on APFS, so the models take no more room. One process
+/// copies at a time (a lock file in the new folder); an interrupted copy is finished by the next start. Returns
+/// what was copied.
+pub fn separate_from_upstream() -> Vec<String> {
+    if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
+        return Vec::new();
+    }
+    let (Some(from), Some(to)) = (upstream_config_dir(), config_dir()) else { return Vec::new() };
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let old_default_library = home.map(|h| h.join("Pictures").join(UPSTREAM_DEFAULT_LIBRARY));
+    match copy_classic_settings(&from, &to, old_default_library.as_deref()) {
+        Ok(copied) => copied,
+        Err(e) => {
+            log::warn!("couldn't copy LightCraft Classic's settings from {} to {}: {e}", from.display(), to.display());
+            Vec::new()
+        }
+    }
+}
+
+/// The default library's name before LightCraft Classic had its own (upstream LightCraft's default).
+const UPSTREAM_DEFAULT_LIBRARY: &str = "LightCraft Library";
+/// Held in the new folder while one process copies; an older one is left over from a copy that was stopped.
+const COPY_LOCK: &str = ".copying-from-lightcraft.lock";
+const COPY_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// [`separate_from_upstream`] between two folders. `ui-classic.json` goes last, so an interrupted copy is
+/// finished next time: folders are merged (a file that is missing, or not yet as long as the original, is copied
+/// again) and only top-level files already in `to` are left as they are. When Classic's settings name no library
+/// (it opened the default one) and `old_default_library` exists, the copied settings name it, so the library isn't
+/// lost to the new default name (`library::DEFAULT_NAME`).
+fn copy_classic_settings(from: &Path, to: &Path, old_default_library: Option<&Path>) -> std::io::Result<Vec<String>> {
+    const SETTINGS: &str = "ui-classic.json";
+    if !from.join(SETTINGS).is_file() || to.join(SETTINGS).exists() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(to)?;
+    let Some(_lock) = CopyLock::take(&to.join(COPY_LOCK))? else {
+        log::info!("another LightCraft Classic process is copying its settings to {}", to.display());
+        return Ok(Vec::new());
+    };
+    // another process may have finished while this one waited for the lock
+    if to.join(SETTINGS).exists() {
+        return Ok(Vec::new());
+    }
+    let mut copied = Vec::new();
+    let mut names: Vec<_> = std::fs::read_dir(from)?.filter_map(Result::ok).map(|e| e.file_name()).collect();
+    names.sort();
+    for name in names {
+        let text = name.to_string_lossy().into_owned();
+        if text == SETTINGS || upstream_only(&text) {
+            continue;
+        }
+        let (src, dst) = (from.join(&name), to.join(&name));
+        let is_dir = std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir());
+        // a file the new folder has is its own (`adobe-cameras.json`); a folder is merged, which finishes a copy
+        // a stopped start left half done
+        if !is_dir && std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        if copy_tree(&src, &dst)? {
+            copied.push(text);
+        }
+    }
+    let mut settings = std::fs::read(from.join(SETTINGS))?;
+    if let Some(library) = old_default_library.filter(|l| l.is_dir())
+        && let Ok(mut saved) = serde_json::from_slice::<serde_json::Value>(&settings)
+        && saved.pointer("/settings/libraryPath").and_then(serde_json::Value::as_str).is_none_or(str::is_empty)
+        && let Some(map) = saved.get_mut("settings").and_then(serde_json::Value::as_object_mut)
+    {
+        map.insert("libraryPath".into(), serde_json::Value::String(library.to_string_lossy().into_owned()));
+        if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
+            log::info!("LightCraft Classic's library stays {}", library.display());
+            settings = bytes;
+        }
+    }
+    let partial = to.join(format!("{SETTINGS}.copying"));
+    std::fs::write(&partial, &settings)?;
+    std::fs::rename(&partial, to.join(SETTINGS))?;
+    copied.push(SETTINGS.into());
+    Ok(copied)
+}
+
+/// The copy lock: made with `create_new`, so only one process holds it; removed when dropped.
+struct CopyLock(PathBuf);
+
+impl CopyLock {
+    fn take(path: &Path) -> std::io::Result<Option<Self>> {
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_) => return Ok(Some(Self(path.to_path_buf()))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                    if age.is_some_and(|a| a < COPY_LOCK_STALE) {
+                        return Ok(None);
+                    }
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for CopyLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Copies a file, a symbolic link (as a link to the same place) or a folder with everything in it, into `to`,
+/// merging with what is there: a file already there at full length is kept. Whether anything was copied.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(from)?;
+    let kind = meta.file_type();
+    if kind.is_dir() {
+        std::fs::create_dir_all(to)?;
+        let mut any = false;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            any |= copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(any)
+    } else if kind.is_file() {
+        if std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && m.len() == meta.len()) {
+            return Ok(false);
+        }
+        std::fs::copy(from, to)?;
+        Ok(true)
+    } else if kind.is_symlink() {
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Ok(false);
+        }
+        copy_link(from, to)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+fn copy_link(from: &Path, to: &Path) -> std::io::Result<bool> {
+    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn copy_link(_from: &Path, _to: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Whether `dir` names one folder whatever the current drive and directory, by `platform`'s rules
@@ -118,9 +319,9 @@ fn fully_qualified(platform: Platform, dir: &OsStr) -> bool {
     }
 }
 
-/// LightCraft's per-user cache folder, for data that can be fetched or rebuilt again (map tiles):
-/// `~/Library/Caches/LightCraft` on macOS, `%LOCALAPPDATA%\LightCraft\Cache` on Windows,
-/// `$XDG_CACHE_HOME/lightcraft` (else `~/.cache/lightcraft`) elsewhere. In portable mode it is
+/// LightCraft Classic's per-user cache folder, for data that can be fetched or rebuilt again (map tiles):
+/// `~/Library/Caches/LightCraft Classic` on macOS, `%LOCALAPPDATA%\LightCraft Classic\Cache` on Windows,
+/// `$XDG_CACHE_HOME/lightcraft-classic` (else `~/.cache/lightcraft-classic`) elsewhere. In portable mode it is
 /// `<exe dir>/LightCraftData/Cache`, so tiles stay on the portable medium too.
 pub fn cache_dir() -> Option<PathBuf> {
     let platform = if cfg!(target_os = "macos") {
@@ -139,10 +340,10 @@ fn cache_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, po
     }
     let set = |name: &str| env(name).filter(|v| !v.is_empty());
     match platform {
-        Platform::Mac => set("HOME").map(|h| PathBuf::from(h).join("Library/Caches/LightCraft")),
-        Platform::Windows => set("LOCALAPPDATA").map(|a| PathBuf::from(a).join("LightCraft").join("Cache")),
+        Platform::Mac => set("HOME").map(|h| PathBuf::from(h).join("Library/Caches").join(FOLDER)),
+        Platform::Windows => set("LOCALAPPDATA").map(|a| PathBuf::from(a).join(FOLDER).join("Cache")),
         Platform::Other => {
-            set("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".cache"))).map(|c| c.join("lightcraft"))
+            set("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".cache"))).map(|c| c.join(FOLDER_LOWER))
         }
     }
 }
@@ -353,11 +554,11 @@ mod config_tests {
             "XDG_CACHE_HOME" => Some(OsString::from("")),
             _ => None,
         };
-        assert_eq!(cache_dir_with(Platform::Mac, env, || None), Some(PathBuf::from("/home/u/Library/Caches/LightCraft")));
-        assert_eq!(cache_dir_with(Platform::Windows, env, || None), Some(PathBuf::from("/local").join("LightCraft").join("Cache")));
+        assert_eq!(cache_dir_with(Platform::Mac, env, || None), Some(PathBuf::from("/home/u/Library/Caches/LightCraft Classic")));
+        assert_eq!(cache_dir_with(Platform::Windows, env, || None), Some(PathBuf::from("/local").join("LightCraft Classic").join("Cache")));
         assert_eq!(
             cache_dir_with(Platform::Other, env, || None),
-            Some(PathBuf::from("/home/u/.cache").join("lightcraft")),
+            Some(PathBuf::from("/home/u/.cache").join("lightcraft-classic")),
             "an empty XDG_CACHE_HOME is unset"
         );
         assert_eq!(
@@ -411,17 +612,101 @@ mod config_tests {
         }
         assert_eq!(
             config_dir_from(None, Platform::Windows, |name| (name == "APPDATA").then(|| OsString::from(r"C:\Roaming")), || None),
-            Some(PathBuf::from(r"C:\Roaming").join("LightCraft"))
+            Some(PathBuf::from(r"C:\Roaming").join("LightCraft Classic"))
         );
+    }
+
+    /// Classic's settings come over from upstream's folder once: its own files and the models, never upstream's
+    /// `ui.json`, its agent connection or its logs, and upstream's folder is left as it was.
+    #[test]
+    fn classic_settings_are_copied_out_of_upstreams_folder_once() {
+        let tmp = std::env::temp_dir().join(format!("lcc-separate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (from, to) = (tmp.join("LightCraft"), tmp.join("LightCraft Classic"));
+        std::fs::create_dir_all(from.join("models/sam2")).unwrap();
+        std::fs::create_dir_all(from.join("logs")).unwrap();
+        for (name, text) in [
+            ("ui-classic.json", "classic"),
+            ("ui.json", "upstream"),
+            ("ui.json.bak-before-classic", "upstream"),
+            ("classic-style.json", "style"),
+            ("agent-connection.json", "port"),
+            ("agent-control.token", "secret"),
+            ("window-init.marker", ""),
+            ("lensfun.lock", ""),
+            ("models/sam2/weights.bin", "w"),
+            ("logs/lightcraft.log", "log"),
+        ] {
+            std::fs::write(from.join(name), text).unwrap();
+        }
+        // a file the new folder already has stays as it is
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("adobe-cameras.json"), "mine").unwrap();
+        std::fs::write(from.join("adobe-cameras.json"), "theirs").unwrap();
+
+        let copied = copy_classic_settings(&from, &to, None).unwrap();
+        assert_eq!(copied, ["classic-style.json", "models", "ui-classic.json"]);
+        assert_eq!(std::fs::read_to_string(to.join("ui-classic.json")).unwrap(), "classic");
+        assert_eq!(std::fs::read_to_string(to.join("models/sam2/weights.bin")).unwrap(), "w");
+        assert_eq!(std::fs::read_to_string(to.join("adobe-cameras.json")).unwrap(), "mine");
+        for name in ["ui.json", "ui.json.bak-before-classic", "agent-connection.json", "agent-control.token", "window-init.marker", "lensfun.lock", "logs"] {
+            assert!(!to.join(name).exists(), "{name} is upstream's or the running app's");
+        }
+        assert_eq!(std::fs::read_to_string(from.join("ui-classic.json")).unwrap(), "classic", "upstream's folder is left alone");
+        assert!(from.join("models/sam2/weights.bin").exists());
+
+        // once Classic has its own settings, nothing is copied again
+        std::fs::write(from.join("classic-cards.json"), "later").unwrap();
+        assert!(copy_classic_settings(&from, &to, None).unwrap().is_empty());
+        assert!(!to.join("classic-cards.json").exists());
+        // and a folder no Classic ran in gives nothing
+        let fresh = tmp.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("ui.json"), "upstream").unwrap();
+        assert!(copy_classic_settings(&fresh, &tmp.join("fresh-classic"), None).unwrap().is_empty());
+        assert!(!tmp.join("fresh-classic").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A copy a stopped start left half done is finished, a second process doesn't copy at the same time, and a
+    /// Classic that opened the old default library keeps it under the new default name.
+    #[test]
+    fn a_stopped_copy_is_finished_and_the_old_default_library_is_kept() {
+        let tmp = std::env::temp_dir().join(format!("lcc-separate-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (from, to, library) = (tmp.join("LightCraft"), tmp.join("LightCraft Classic"), tmp.join("LightCraft Library"));
+        std::fs::create_dir_all(from.join("models/pack")).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(from.join("ui-classic.json"), r#"{"settings":{"libraryPath":"","language":"en"}}"#).unwrap();
+        std::fs::write(from.join("models/pack/a.bin"), "aaaa").unwrap();
+        std::fs::write(from.join("models/pack/b.bin"), "bbbb").unwrap();
+        // the stopped start: half of the pack, one file cut short
+        std::fs::create_dir_all(to.join("models/pack")).unwrap();
+        std::fs::write(to.join("models/pack/a.bin"), "aa").unwrap();
+
+        // another process holds the copy
+        std::fs::write(to.join(COPY_LOCK), "").unwrap();
+        assert!(copy_classic_settings(&from, &to, Some(&library)).unwrap().is_empty());
+        assert!(!to.join("ui-classic.json").exists());
+        std::fs::remove_file(to.join(COPY_LOCK)).unwrap();
+
+        assert_eq!(copy_classic_settings(&from, &to, Some(&library)).unwrap(), ["models", "ui-classic.json"]);
+        assert_eq!(std::fs::read_to_string(to.join("models/pack/a.bin")).unwrap(), "aaaa");
+        assert_eq!(std::fs::read_to_string(to.join("models/pack/b.bin")).unwrap(), "bbbb");
+        assert!(!to.join(COPY_LOCK).exists(), "the lock goes when the copy is done");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(to.join("ui-classic.json")).unwrap()).unwrap();
+        assert_eq!(saved["settings"]["libraryPath"], library.to_string_lossy().as_ref());
+        assert_eq!(saved["settings"]["language"], "en");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn config_unset_override_keeps_platform_defaults() {
         let vars = [("HOME", "/user"), ("APPDATA", r"C:\Users\me\AppData\Roaming"), ("XDG_CONFIG_HOME", "/xdg")];
-        assert_eq!(resolve(Platform::Mac, &vars), Some(PathBuf::from("/user/Library/Application Support/LightCraft")));
-        assert_eq!(resolve(Platform::Windows, &vars), Some(PathBuf::from(r"C:\Users\me\AppData\Roaming").join("LightCraft")));
-        assert_eq!(resolve(Platform::Other, &vars), Some(PathBuf::from("/xdg/lightcraft")));
-        assert_eq!(resolve(Platform::Other, &[("HOME", "/user")]), Some(PathBuf::from("/user/.config/lightcraft")));
+        assert_eq!(resolve(Platform::Mac, &vars), Some(PathBuf::from("/user/Library/Application Support/LightCraft Classic")));
+        assert_eq!(resolve(Platform::Windows, &vars), Some(PathBuf::from(r"C:\Users\me\AppData\Roaming").join("LightCraft Classic")));
+        assert_eq!(resolve(Platform::Other, &vars), Some(PathBuf::from("/xdg/lightcraft-classic")));
+        assert_eq!(resolve(Platform::Other, &[("HOME", "/user")]), Some(PathBuf::from("/user/.config/lightcraft-classic")));
         for platform in [Platform::Mac, Platform::Windows, Platform::Other] {
             assert_eq!(resolve(platform, &[]), None);
         }
@@ -441,12 +726,12 @@ mod config_tests {
             assert_eq!(resolve(Platform::Other, &[("XDG_CONFIG_HOME", bad), ("HOME", bad)]), None, "both {bad:?}");
             assert_eq!(
                 resolve(Platform::Other, &[("XDG_CONFIG_HOME", bad), ("HOME", "/user")]),
-                Some(PathBuf::from("/user/.config/lightcraft")),
+                Some(PathBuf::from("/user/.config/lightcraft-classic")),
                 "XDG_CONFIG_HOME={bad:?} falls back to HOME"
             );
             assert_eq!(
                 resolve(Platform::Other, &[("XDG_CONFIG_HOME", "/xdg"), ("HOME", bad)]),
-                Some(PathBuf::from("/xdg/lightcraft")),
+                Some(PathBuf::from("/xdg/lightcraft-classic")),
                 "a usable XDG_CONFIG_HOME doesn't need HOME"
             );
         }
@@ -457,7 +742,7 @@ mod config_tests {
     #[test]
     fn windows_appdata_must_be_fully_qualified() {
         for good in [r"C:\Users\me\AppData\Roaming", "D:/Data", r"\\server\share\Roaming", r"\\?\C:\Users\me\AppData\Roaming"] {
-            assert_eq!(resolve(Platform::Windows, &[("APPDATA", good)]), Some(PathBuf::from(good).join("LightCraft")), "APPDATA={good:?}");
+            assert_eq!(resolve(Platform::Windows, &[("APPDATA", good)]), Some(PathBuf::from(good).join("LightCraft Classic")), "APPDATA={good:?}");
         }
         for bad in [r"\foo", "/roaming", "C:foo", "C:", "c", r"\\"] {
             assert_eq!(resolve(Platform::Windows, &[("APPDATA", bad)]), None, "APPDATA={bad:?}");

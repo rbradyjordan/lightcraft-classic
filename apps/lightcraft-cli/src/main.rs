@@ -194,6 +194,11 @@ fn main() -> ExitCode {
     // Warnings (a GPU render redone on the CPU, an unknown backend name) on stderr; LIGHTCRAFT_LOG
     // or RUST_LOG picks another level (#168).
     lightcraft_engine::logging::install("lightcraft-cli");
+    // (LightCraft Classic: its own settings folder, copied out of upstream LightCraft's once, as the app does, so an
+    // agent that starts before the app finds the agent settings there; only for `mcp`, the one command that reads it)
+    if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
+        let _ = lightcraft_engine::config::separate_from_upstream();
+    }
     let mut args: Vec<String> = Vec::new();
     for (index, arg) in std::env::args_os().skip(1).enumerate() {
         match arg.into_string() {

@@ -26,7 +26,7 @@ SIZE=3439938512
 FILES="config.json vocab.json merges.txt tokenizer.json tokenizer_config.json special_tokens_map.json processor_config.json"
 
 case "$(uname -s)" in
-    Darwin) DEFAULT_DIR="$HOME/Library/Application Support/LightCraft/models/sam3" ;;
+    Darwin) DEFAULT_DIR="$HOME/Library/Application Support/LightCraft Classic/models/sam3" ;;
     *) DEFAULT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lightcraft/models/sam3" ;;
 esac
 DIR="${LIGHTCRAFT_SAM3_DIR:-$DEFAULT_DIR}"

@@ -19,8 +19,10 @@ use serde_json::{Value, json};
 
 use crate::control::ControlRequest;
 
-/// The id the ArtCraft Launcher's app list names LightCraft by (its catalog id).
-pub const LAUNCHER_APP_ID: &str = "lightcraft";
+/// The id the ArtCraft Launcher's agent switch would name this app by. Upstream's is `lightcraft`; LightCraft Classic
+/// has its own, which the launcher's catalog doesn't list, so the launcher's switch never covers Classic and only
+/// Classic's own switch (Help ▸ Setup Assistant…, `classic_agents`) lets agents in.
+pub const LAUNCHER_APP_ID: &str = "lightcraft-classic";
 
 /// The agent link, the switch it follows, the agent settings and the requests of the server it runs.
 #[derive(Default)]

@@ -53,11 +53,11 @@ pub fn classic_program() -> bool {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("LightCraft Classic").exists())).unwrap_or(false)
 }
 
-/// The library the Classic app opens: `$LIGHTCRAFT_LIBRARY`, else `~/Pictures/LightCraft Library`, when it exists.
+/// The library the Classic app opens: `$LIGHTCRAFT_LIBRARY`, else `~/Pictures/LightCraft Classic Library`, when it exists.
 pub fn library() -> Option<PathBuf> {
     let dir = std::env::var_os("LIGHTCRAFT_LIBRARY")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join("LightCraft Library")))?;
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join(crate::library::DEFAULT_NAME)))?;
     dir.is_dir().then_some(dir)
 }

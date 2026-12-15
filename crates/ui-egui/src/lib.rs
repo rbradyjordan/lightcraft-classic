@@ -6,13 +6,23 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-/// LightCraft as craft-update knows it, with its 128 px icon and accent colour: the update
-/// prompt shows both, and an AppImage's menu entry gets the icon.
+/// LightCraft Classic as craft-update knows it, with its icon and accent colour: the update prompt shows both.
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.lightcraft.png")),
+    icon_png: Some(include_bytes!("../../../assets/app-icon/lightcraft-classic-macos-512.png")),
     accent: Some([0xf2, 0xa5, 0x16]),
-    ..craft_update::suite::LIGHTCRAFT
+    // LightCraft Classic's update check is off (`channel::updates_off`): it is updated from its own download page.
+    // Should it be turned on, it reads Classic's own releases, never upstream's (`craft_update::suite::LIGHTCRAFT`,
+    // whose release is upstream LightCraft): its own id, so the ArtCraft Launcher's version pins and update records
+    // don't apply, and the public downloads repository, whose release tags are plain `vX.Y.Z`. Its bundle id stays
+    // craft-update's own (`ai.storyteller.lightcraft-classic`), not the app's, so the updater never takes the running
+    // bundle for one it may replace: a release would be offered as its download page.
+    ..craft_update::app::App::new(
+        "lightcraft-classic",
+        "LightCraft Classic",
+        "Photo library and raw development",
+        "rbradyjordan/lightcraft-classic-releases",
+    )
 };
 
 #[cfg(not(target_arch = "wasm32"))]

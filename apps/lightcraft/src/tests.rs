@@ -1492,8 +1492,11 @@ fn classic_finds_the_library_in_a_file_upstream_set_aside() {
     let carried = prefs::shared_prefs_at(&path, Some(&default)).unwrap();
     assert_eq!(carried.settings.library_path, "/Volumes/Photos/Lib");
     assert_eq!(carried.settings.recent_libraries, ["/Volumes/Photos/Lib"]);
-    // a library of the user's own in ui.json wins
-    write("ui.json", serde_json::json!({"settings": {"libraryPath": "/Volumes/Mine/Lib"}}));
+    // a library of the user's own in a ui.json Classic 0.22.0 wrote wins
+    write("ui.json", serde_json::json!({"settings": {"darkTheme": "classic", "libraryPath": "/Volumes/Mine/Lib"}}));
     assert_eq!(prefs::shared_prefs_at(&path, Some(&default)).unwrap().settings.library_path, "/Volumes/Mine/Lib");
+    // upstream LightCraft's own settings name upstream's library: Classic doesn't take it (0.22.8)
+    write("ui.json", serde_json::json!({"settings": {"darkTheme": "charcoal", "libraryPath": "/Volumes/Upstream/Only"}}));
+    assert_eq!(prefs::shared_prefs_at(&path, Some(&default)).unwrap().settings.library_path, "/Volumes/Photos/Lib");
     let _ = std::fs::remove_dir_all(&d);
 }

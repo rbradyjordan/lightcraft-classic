@@ -9,6 +9,7 @@ mod classic_setup;
 mod classic_film;
 mod classic_shell;
 mod classic_slider_scale;
+mod classic_updates;
 mod classic_wheel;
 mod album_remove;
 mod alt_preview;
