@@ -1163,6 +1163,7 @@ fn classic_bar(app: &LightcraftApp, mut bar: Vec<(String, Vec<MenuNode>)>, title
         MenuNode::Item { id, enabled, .. } if id == "develop.paste" && !cmd_v => Some(*enabled),
         _ => None,
     });
+    classic_stacking(app, &mut bar);
     let mut made: Vec<(&str, Vec<MenuNode>)> = Vec::new();
     if titles.contains(&"Develop") {
         let mut develop = lift(&mut bar, "Photo", &["dialog.createPreset", "version.create", "photo.virtualCopy", "---"]);
@@ -1180,7 +1181,7 @@ fn classic_bar(app: &LightcraftApp, mut bar: Vec<(String, Vec<MenuNode>)>, title
     } else {
         let mut library = lift(&mut bar, "View", &["view.filterBar", "library.toggleFilters", "library.clearFilter", "---"]);
         library.extend(lift(&mut bar, "Photo", &["library.findSimilar", "dialog.cull", "---", "@Add to Album"]));
-        library.extend(lift(&mut bar, "View", &["---", "@Sort", "@Stacks", "view.people"]));
+        library.extend(lift(&mut bar, "View", &["---", "@Sort", "view.people"]));
         made.push(("Library", library));
         let mut metadata = Vec::new();
         for node in lift(&mut bar, "Photo", &["@Metadata"]) {
@@ -1214,6 +1215,65 @@ fn classic_bar(app: &LightcraftApp, mut bar: Vec<(String, Vec<MenuNode>)>, title
             (title.to_string(), items)
         })
         .collect()
+}
+
+/// Lightroom Classic's Photo ▸ Stacking: upstream's Stack submenu under Lightroom's name, in its order and with its
+/// names, and with Collapse / Expand All Stacks in it (upstream keeps those two under View ▸ Stacks). Photo Merge
+/// lists its dialogs first, as Lightroom's does.
+fn classic_stacking(app: &LightcraftApp, bar: &mut [(String, Vec<MenuNode>)]) {
+    let all: Vec<MenuNode> = lift(bar, "View", &["@Stacks"])
+        .into_iter()
+        .flat_map(|n| match n {
+            MenuNode::Submenu { children, .. } => children,
+            other => vec![other],
+        })
+        .collect();
+    let Some((_, photo)) = bar.iter_mut().find(|(t, _)| t == "Photo") else { return };
+    if let Some(MenuNode::Submenu { children, .. }) = photo.iter_mut().find(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Photo Merge")) {
+        // (a stable sort: each group keeps its own order)
+        children.retain(|n| *n != MenuNode::Separator);
+        children.sort_by_key(|n| !matches!(n, MenuNode::Item { id, .. } if id.starts_with("dialog.")));
+        let dialogs = children.iter().filter(|n| matches!(n, MenuNode::Item { id, .. } if id.starts_with("dialog."))).count();
+        if dialogs > 0 && dialogs < children.len() {
+            children.insert(dialogs, MenuNode::Separator);
+        }
+    }
+    let Some(at) = photo.iter().position(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Stack")) else { return };
+    let MenuNode::Submenu { children, .. } = photo.remove(at) else { return };
+    let mut pool: Vec<MenuNode> = children.into_iter().chain(all).collect();
+    let open = app.session.active().and_then(|a| app.session.catalog.stack_of(a)).is_some_and(|st| !st.collapsed);
+    let order: [(&str, Option<&str>); 14] = [
+        ("stack.group", None),
+        ("stack.ungroup", Some("Unstack")),
+        ("stack.remove", None),
+        ("stack.split", None),
+        ("---", None),
+        ("stack.toggle", Some(if open { "Collapse Stack" } else { "Expand Stack" })),
+        ("stack.collapseAll", None),
+        ("stack.expandAll", None),
+        ("---", None),
+        ("stack.setTop", Some("Move to Top of Stack")),
+        ("stack.moveUp", None),
+        ("stack.moveDown", None),
+        ("---", None),
+        ("dialog.autoStack", None),
+    ];
+    let mut made = Vec::new();
+    for (want, name) in order {
+        if want == "---" {
+            made.push(MenuNode::Separator);
+            continue;
+        }
+        let Some(i) = pool.iter().position(|n| matches!(n, MenuNode::Item { id, .. } if id == want)) else { continue };
+        let mut node = pool.remove(i);
+        if let (Some(name), MenuNode::Item { label, .. }) = (name, &mut node) {
+            *label = crate::i18n::tr(name).to_string();
+        }
+        made.push(node);
+    }
+    // (a command upstream adds to the submenu later still shows, after Lightroom's)
+    made.extend(pool.into_iter().filter(|n| *n != MenuNode::Separator));
+    photo.insert(at, MenuNode::Submenu { label: "Stacking".into(), children: made });
 }
 
 /// Lightroom Classic's items that LightCraft's menus have no place for: the Quick Collection (File, Photo), New

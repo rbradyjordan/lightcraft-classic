@@ -836,7 +836,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
     let img_rect = if let Some(index) = classic {
-        crate::classic::shell::grid_cell(p, &t, r, index, state)
+        crate::classic::shell::grid_cell(p, &t, r, index, state, crate::classic::stacking::in_open_stack(app, stack))
     } else if square {
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
@@ -1605,14 +1605,16 @@ fn context_menu_file_actions(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    Menu::submenu_row(ui, crate::i18n::tr("Stack"), |ui, _| {
+    // LightCraft Classic: Lightroom's names (Stacking, Unstack, Move to Top of Stack) and its two All Stacks rows
+    let classic = crate::classic::layout::on(app);
+    Menu::submenu_row(ui, crate::i18n::tr(if classic { "Stacking" } else { "Stack" }), |ui, _| {
         let stacked = app.session.catalog.stack_of(id).is_some();
         let several = app.session.selection.ids.len() > 1;
         for (label, cmd, on) in [
             ("Group into Stack", "stack.group", several),
-            ("Ungroup Stack", "stack.ungroup", stacked),
+            (if classic { "Unstack" } else { "Ungroup Stack" }, "stack.ungroup", stacked),
             ("Remove from Stack", "stack.remove", stacked),
-            ("Set as Top of Stack", "stack.setTop", stacked),
+            (if classic { "Move to Top of Stack" } else { "Set as Top of Stack" }, "stack.setTop", stacked),
             ("Move Up in Stack", "stack.moveUp", stacked),
             ("Move Down in Stack", "stack.moveDown", stacked),
             ("Split Stack", "stack.split", stacked),
@@ -1620,6 +1622,14 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
         ] {
             if Row::new(crate::i18n::tr(label)).enabled(on).show(ui) {
                 let _ = app.run(cmd, json!({}));
+            }
+        }
+        if classic {
+            let any = app.session.catalog.stacks().next().is_some();
+            for (label, cmd) in [("Collapse All Stacks", "stack.collapseAll"), ("Expand All Stacks", "stack.expandAll")] {
+                if Row::new(crate::i18n::tr(label)).enabled(any).show(ui) {
+                    let _ = app.run(cmd, json!({}));
+                }
             }
         }
         divider(ui);
@@ -1643,8 +1653,10 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
     }
     Menu::submenu_row(ui, crate::i18n::tr("Photo Merge"), |ui, _| {
         let n = app.session.selected().len();
+        // LightCraft Classic: a collapsed stack stands for its photos, so one selected can be merged
+        let stacks = crate::classic::stacking::can_merge(app);
         for (id, label) in [("dialog.mergeHdr", "HDR…"), ("dialog.mergePanorama", "Panorama…"), ("dialog.mergeHdrPanorama", "HDR Panorama…")] {
-            if Row::new(crate::i18n::tr(label)).enabled(n >= 2).show(ui) {
+            if Row::new(crate::i18n::tr(label)).enabled(n >= 2 || (stacks && id == "dialog.mergeHdr")).show(ui) {
                 let _ = app.run(id, json!({}));
             }
         }

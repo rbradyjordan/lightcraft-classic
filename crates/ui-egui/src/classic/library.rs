@@ -447,11 +447,15 @@ pub(crate) fn filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 /// Lightroom's grid cell under a thumbnail: a flat grey tile, lighter when it is selected, its index large and
 /// faint in the corner, a dark line and a light one where it meets its neighbours. Returns where the photo goes.
-pub(crate) fn grid_cell(p: &egui::Painter, t: &Tokens, r: Rect, index: usize, state: SelectionState) -> Rect {
-    let bg: u8 = match state {
-        SelectionState::Active => 0xcb,
-        SelectionState::Selected => 0xb0,
-        SelectionState::NotSelected => 0x92,
+pub(crate) fn grid_cell(p: &egui::Painter, t: &Tokens, r: Rect, index: usize, state: SelectionState, open_stack: bool) -> Rect {
+    // (the photos of an open stack sit on a darker tile, so the stack reads as one group)
+    let bg: u8 = match (state, open_stack) {
+        (SelectionState::Active, false) => 0xcb,
+        (SelectionState::Selected, false) => 0xb0,
+        (SelectionState::NotSelected, false) => 0x92,
+        (SelectionState::Active, true) => 0xb9,
+        (SelectionState::Selected, true) => 0x9a,
+        (SelectionState::NotSelected, true) => 0x6c,
     };
     let cell = p.with_clip_rect(r.intersect(p.clip_rect()));
     cell.rect_filled(r, 0.0, Color32::from_gray(bg));

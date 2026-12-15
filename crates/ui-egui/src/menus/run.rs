@@ -1581,7 +1581,11 @@ fn ui_commands_8(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "dialog.autoStack" => {
-            app.ui.dialog = Some(Dialog::AutoStack { gap: p.get("gap").and_then(Value::as_f64).unwrap_or(60.0) as f32 });
+            // LightCraft Classic opens it at the gap last used, or one fitted to the shoot's brackets
+            let gap = p.get("gap").and_then(Value::as_f64).map(|g| g as f32);
+            let gap = gap.unwrap_or_else(|| if crate::classic::layout::on(app) { crate::classic::stacking::opening_gap(app) } else { 60.0 });
+            crate::classic::stacking::opened();
+            app.ui.dialog = Some(Dialog::AutoStack { gap });
             Ok(Value::Null)
         }
         "dialog.allMetadata" => {

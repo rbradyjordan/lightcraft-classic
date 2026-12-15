@@ -60,6 +60,7 @@ pub mod setup;
 pub mod remove;
 pub mod setup_icons;
 pub mod shell;
+pub mod stacking;
 pub mod wheel;
 
 use crate::shortcuts::Keymap;
@@ -409,6 +410,9 @@ pub const KEYS: &[(&str, &str)] = &[
     // Develop: `.` / `,` choose the next / previous Basic setting (`=` / `-` move it)
     ("classic.nextSetting", "Period"),
     ("classic.previousSetting", "Comma"),
+    // Photo ▸ Stacking: ⇧[ and ⇧] move a photo up and down its stack (S opens and closes it, ⇧S moves it to the top)
+    ("stack.moveUp", "Shift+["),
+    ("stack.moveDown", "Shift+]"),
     // Photo ▸ Delete Rejected Photos…
     ("classic.deleteRejected", "Cmd+Delete"),
     ("dialog.export", "Cmd+Shift+E"),

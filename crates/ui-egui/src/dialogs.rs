@@ -8,7 +8,7 @@ use crate::state::Dialog;
 use crate::theme::Tokens;
 
 mod confirm;
-mod cull;
+pub(crate) mod cull;
 mod export;
 mod frame;
 mod keyword_set;
@@ -999,6 +999,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
             "Merge Keywords"
         }
         Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } => "Rename",
+        Dialog::AutoStack { .. } if crate::classic::layout::on(app) => "Stack",
         Dialog::AutoStack { .. } => "Create Stacks",
         Dialog::CaptureTime { .. } => "Change Time",
         Dialog::Cull { .. } => "Cull",
@@ -1183,6 +1184,10 @@ pub fn keeps_open(app: &LightcraftApp, dlg: &Dialog) -> bool {
 /// The body of the AutoStack dialog.
 fn auto_stack_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::AutoStack { gap } = dlg else { return };
+    if crate::classic::layout::on(app) {
+        // LightCraft Classic: Lightroom's dialog (Time Between Stacks)
+        return crate::classic::stacking::auto_stack_body(app, ui, t, gap);
+    }
     ui.label(egui::RichText::new(crate::i18n::tr("Stack photos taken within this time of each other:")).color(t.text_label));
     cull::gap_control(
         ui,

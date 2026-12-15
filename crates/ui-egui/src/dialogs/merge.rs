@@ -126,6 +126,9 @@ pub struct MergeState {
     pub ids: Vec<PhotoId>,
     /// HDR for Each Bracket Set: the sets still to merge after the running one.
     pub batch: std::collections::VecDeque<Vec<PhotoId>>,
+    /// LightCraft Classic, Photo Merge ▸ HDR on several collapsed stacks: the batch is one of stacks (each result
+    /// goes on top of its stack), with what it has made so far.
+    pub batch_stacks: Option<crate::classic::stacking::StackBatch>,
     /// A finished panorama's list of omitted photos, waiting for the dialog open when it finished to close.
     pub pending_result: Option<crate::state::Dialog>,
 }
@@ -195,6 +198,10 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
 
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
+    // LightCraft Classic: collapsed stacks stand for their photos (one opens on them, several merge one HDR each)
+    if let Some(r) = crate::classic::stacking::merge_hdr(app, command, false) {
+        return r;
+    }
     let ids = app.session.selected();
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
@@ -232,6 +239,9 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
 /// Merge the selection without the dialog, with the options last used for `command` (the
 /// defaults the first time).
 pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
+    if let Some(r) = crate::classic::stacking::merge_hdr(app, command, true) {
+        return r;
+    }
     let ids = app.session.selected();
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
@@ -239,6 +249,42 @@ pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, Strin
     set_ids(app, ids);
     let opts = last_options(app, command);
     start_final(app, &opts)
+}
+
+/// The merge of `ids` in place of the selection (LightCraft Classic: the photos of a collapsed stack): its dialog, or
+/// with `last` the merge itself, with the options last used.
+pub(crate) fn open_on(app: &mut LightcraftApp, command: &str, ids: Vec<PhotoId>, last: bool) -> Result<Value, String> {
+    if ids.len() < 2 {
+        return Err("select at least 2 photos to merge".into());
+    }
+    set_ids(app, ids);
+    // (the HDR of a stack goes on top of that stack unless the dialog's Create Stack is switched off)
+    let mut opts = last_options(app, command);
+    opts.stack = true;
+    if last {
+        return start_final(app, &opts);
+    }
+    app.merge.error = None;
+    app.merge.failed_options = None;
+    app.ui.dialog = Some(crate::state::Dialog::Merge { opts });
+    Ok(json!({"photos": app.merge.ids.len()}))
+}
+
+/// One HDR for each of `sets` (LightCraft Classic: the collapsed stacks selected), one after the other in the
+/// background, with the options last used for HDR; each result goes on top of its stack.
+pub(crate) fn start_sets(app: &mut LightcraftApp, sets: Vec<Vec<PhotoId>>) -> Result<Value, String> {
+    if app.merge.final_task.is_some() {
+        return Err("a merge is already running".into());
+    }
+    let n = sets.len();
+    app.merge.batch = sets.into();
+    app.merge.batch_stacks = Some(crate::classic::stacking::StackBatch { total: n, ..Default::default() });
+    if let Err(e) = next_in_batch(app) {
+        app.merge.batch.clear();
+        app.merge.batch_stacks = None;
+        return Err(e);
+    }
+    Ok(json!({"started": true, "sets": n, "stacks": true}))
 }
 
 /// HDR for Each Bracket Set (`merge.hdrBatch`): merge each bracket set among the photos in the background, one after
@@ -262,8 +308,18 @@ pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
 fn next_in_batch(app: &mut LightcraftApp) -> Result<(), String> {
     let Some(ids) = app.merge.batch.pop_front() else { return Ok(()) };
     set_ids(app, ids);
-    let opts = last_options(app, "merge.hdr");
-    start_final(app, &opts).map(|_| ())
+    let last = last_options(app, "merge.hdr");
+    let mut opts = last.clone();
+    opts.stack |= app.merge.batch_stacks.is_some();
+    let started = start_final(app, &opts).map(|_| ());
+    if opts != last {
+        // (Create Stack stays as the dialog last left it: a batch of stacks stacks its results whatever it says)
+        app.session.last_merge.insert(last.command.clone(), last.params());
+        if let Err(e) = app.session.save_prefs() {
+            log::warn!("merge: {e}");
+        }
+    }
+    started
 }
 
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
@@ -350,13 +406,24 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     "HDR"
                 });
                 match r.map_err(lightcraft_engine::EngineError::Other).and_then(|out| app.session.finish_merge(&t.job, out)) {
-                    Ok(v) => finished(app, ctx, what, v),
+                    Ok(v) => match &mut app.merge.batch_stacks {
+                        // (a batch of stacks says what it made once, at its end)
+                        Some(batch) => {
+                            batch.done.extend(v["id"].as_u64().map(PhotoId));
+                            app.merge.last_result = Some(v);
+                        }
+                        None => finished(app, ctx, what, v),
+                    },
                     Err(_) if t.cancel.load(Ordering::Relaxed) => {
                         // cancelling one merge of a batch stops the batch
                         app.merge.batch.clear();
+                        app.merge.batch_stacks = None;
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what))
                     }
                     Err(e) => {
+                        if let Some(batch) = &mut app.merge.batch_stacks {
+                            batch.failed += 1;
+                        }
                         app.ui.status = e.to_string();
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
                     }
@@ -365,8 +432,19 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 while !app.merge.batch.is_empty() {
                     match next_in_batch(app) {
                         Ok(()) => break,
-                        Err(e) => app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what)),
+                        Err(e) => {
+                            if let Some(batch) = &mut app.merge.batch_stacks {
+                                batch.failed += 1;
+                            }
+                            app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what))
+                        }
                     }
+                }
+                // LightCraft Classic: a batch of stacks says what it made once its last stack is done
+                if app.merge.final_task.is_none()
+                    && let Some(batch) = app.merge.batch_stacks.take()
+                {
+                    batch.finish(app, ctx);
                 }
             }
             Err(_) => {
@@ -374,7 +452,10 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 if let Some(guard) = &t.guard {
                     let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
                     guard.progress((f * 1000.0) as u64, 1000);
-                    guard.detail(crate::i18n::tr(&stage));
+                    match &app.merge.batch_stacks {
+                        Some(batch) => guard.detail(&batch.progress(crate::i18n::tr(&stage))),
+                        None => guard.detail(crate::i18n::tr(&stage)),
+                    }
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -669,6 +750,32 @@ fn choices(ui: &mut egui::Ui, id: &str, label: &str, options: &[(&str, &str)], v
 /// Only the draft is written here: no preference save, merge job, selection or file operation.
 fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
     let mut draft = opts.clone();
+    if draft.command == "merge.hdr" && crate::classic::shell_on_in(ui.ctx()) {
+        // LightCraft Classic: Lightroom's HDR Options, in its order
+        Text::new(crate::i18n::tr("HDR Options").to_owned()).show(ui);
+        ui.add_space(4.0);
+        check(ui, "check:merge.align", "Auto Align", &mut draft.align, true);
+        check(ui, "check:merge.autoSettings", "Auto Settings", &mut draft.auto_settings, true);
+        ui.add_space(4.0);
+        choices(
+            ui,
+            "mergeDeghost",
+            "Deghost Amount",
+            &[("none", "None"), ("low", "Low"), ("medium", "Medium"), ("high", "High")],
+            &mut draft.deghost,
+            true,
+        );
+        let enabled = draft.deghost != "none";
+        check(ui, "check:merge.showOverlay", "Show Deghost Overlay", &mut draft.show_overlay, enabled);
+        ui.add_space(4.0);
+        check(ui, "check:merge.stack", "Create Stack", &mut draft.stack, true);
+        ui.add_space(8.0);
+        Text::new(crate::i18n::tr_format!("{} photos", photo_count)).shade(Shade::Muted).show(ui);
+        if !measuring(ui) {
+            *opts = draft;
+        }
+        return;
+    }
     if draft.is_pano() {
         choices(
             ui,

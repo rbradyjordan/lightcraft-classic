@@ -190,6 +190,9 @@ pub struct AppSettings {
     pub classic_seed: u32,
     /// LightCraft Classic's Import ▸ File Handling: Build Previews and Build Smart Previews.
     pub classic_import: crate::classic::import::ImportPrefs,
+    /// LightCraft Classic's Auto-Stack by Capture Time: the time between stacks last used, in seconds (`None`
+    /// until the dialog has stacked once; it then opens fitted to the shoot's brackets).
+    pub classic_stack_gap: Option<f32>,
     /// LightCraft Classic's Crop & Straighten panel: Tool Overlay, the Aspect Ratios guide, the level's hint.
     pub classic_crop: crate::classic::shell::CropPrefs,
     /// LightCraft Classic's Import ▸ Cameras and Cards: what a card put in does (a notice in the identity plate by
@@ -281,6 +284,7 @@ impl Default for AppSettings {
             classic_layout: false,
             classic_seed: 0,
             classic_import: Default::default(),
+            classic_stack_gap: None,
             classic_crop: Default::default(),
             classic_cards: Default::default(),
             appearance_mode: AppearanceMode::Dark,

@@ -620,6 +620,10 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
 /// its icon, then the `i/` of `i/n`, on a narrow photo, and is never painted outside the photo.
 /// Returns the badge's rectangle (as laid out, before clipping) and its response.
 fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, sid: StackId, pos: usize) -> Option<(Rect, egui::Response)> {
+    if th.surface == Surface::Grid && crate::classic::layout::on(app) {
+        // LightCraft Classic: Lightroom's count box (the filmstrip draws its own)
+        return crate::classic::stacking::grid_badge(app, ui, t, th.rect, th.photo.id, (sid, pos), th.hot);
+    }
     let m = th.surface.metrics();
     let st = app.session.catalog.stack(sid)?;
     let (n, collapsed) = (st.photos.len(), st.collapsed);

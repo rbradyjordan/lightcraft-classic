@@ -176,7 +176,14 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             r
         }
         Dialog::MergeKeywords { from, into } => app.run("keyword.merge", json!({"from": from, "into": into})),
-        Dialog::AutoStack { gap } => app.run("stack.auto", json!({"gap": gap})),
+        Dialog::AutoStack { gap } => {
+            // LightCraft Classic leaves the new stacks open, as Lightroom does (Collapse All Stacks closes them)
+            let classic = crate::classic::layout::on(app);
+            if classic {
+                crate::classic::stacking::remember_gap(app, *gap);
+            }
+            app.run("stack.auto", json!({"gap": gap, "collapsed": !classic}))
+        }
         Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::install(app, info, *accepted),
         Dialog::FaceModel { path, info, accepted } => crate::panels::faces::install(app, path, info, *accepted),
         Dialog::AllMetadata { .. } | Dialog::SystemInfo { .. } | Dialog::WhatsNew | Dialog::Welcome { .. } => Ok(serde_json::Value::Null),

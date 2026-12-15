@@ -284,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto-Stack by Capture Time",
             [],
             None,
-            "{gap?: seconds between consecutive captures (default 60), ids? (default: the selection if several photos, else the current view), preview?: bool} → {stacks, photos}",
+            "{gap?: seconds between consecutive captures (default 60), ids? (default: the selection if several photos, else the current view), collapsed?: bool (default true; false leaves the new stacks open), preview?: bool} → {stacks, photos}",
             always,
             |s, p| {
                 let gap = f64_or(p, "gap", 60.0).max(0.0);
@@ -295,9 +295,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 if bool_or(p, "preview", false) {
                     return Ok(json!({"stacks": groups.len(), "photos": photos}));
                 }
+                let collapsed = bool_or(p, "collapsed", true);
                 let mut ops = Vec::new();
                 for g in &groups {
-                    ops.extend(s.catalog.group_ops(g[0], g, true));
+                    ops.extend(s.catalog.group_ops(g[0], g, collapsed));
                 }
                 commit_ops(s, "Auto-Stack", ops)?;
                 fix_active(s);
