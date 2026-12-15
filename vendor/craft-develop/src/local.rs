@@ -10,6 +10,22 @@ use crate::colorops::luminance_2020;
 use crate::raster::blur::{gauss_taps, gaussian};
 use crate::raster::{Plane, Rgb32f, par_join, par_rows as for_rows};
 
+/// LightCraft Classic: the white of a Kelvin-scale temperature and tint on a raw (Camera Raw's numbers,
+/// [`crate::dng_temp`]); the relative scale keeps the locus it was written on (`cct`).
+pub fn kelvin_xy(t: f64, tint: f64) -> Xy {
+    crate::dng_temp::temp_tint_to_xy(t, tint)
+}
+
+/// The Kelvin-scale temperature and tint of a raw's white `xy` (inverse of [`kelvin_xy`]).
+pub fn kelvin_of(xy: Xy) -> (f64, f64) {
+    crate::dng_temp::xy_to_temp_tint(xy)
+}
+
+/// The white `(t, tint)` names on the scale `info` is edited on.
+fn scale_xy(info: &WbSource, t: f64, tint: f64) -> Xy {
+    if info.raw && !info.relative_wb { kelvin_xy(t, tint) } else { temp_tint_to_xy(t, tint) }
+}
+
 /// Legacy (V1..V9) unchecked Bradford white-balance matrix.
 fn wb_matrix_legacy(space: &RgbSpace, src: Xy) -> Mat3 {
     let (Some(s_xyz), Some(d_xyz), Some(inv)) = (src.to_xyz(), space.white.to_xyz(), BRADFORD.inverse()) else {
@@ -73,15 +89,15 @@ pub fn wb_matrix_for_with(info: &WbSource, s: &DevelopSettings, rebalance: Optio
     if (t - info.as_shot_temp).abs() < 1e-6 && (tint - info.as_shot_tint).abs() < 1e-6 {
         return None;
     }
-    if let Some(m) = rebalance.filter(|_| info.raw && !info.relative_wb).and_then(|f| f(temp_tint_to_xy(t, tint))) {
+    if let Some(m) = rebalance.filter(|_| info.raw && !info.relative_wb).and_then(|f| f(kelvin_xy(t, tint))) {
         return Some(m.to_f32());
     }
     let checked = checked_wb(s);
     let set = if checked { wb_matrix_checked(&REC2020, effective_white(info, s)) } else { wb_matrix_legacy(&REC2020, effective_white(info, s)) };
     let shot = if checked {
-        wb_matrix_checked(&REC2020, temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint))
+        wb_matrix_checked(&REC2020, scale_xy(info, info.as_shot_temp, info.as_shot_tint))
     } else {
-        wb_matrix_legacy(&REC2020, temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint))
+        wb_matrix_legacy(&REC2020, scale_xy(info, info.as_shot_temp, info.as_shot_tint))
     };
     let m = set.mul(&shot.inverse().unwrap_or(Mat3::IDENTITY));
     // Normalize so neutral luminance is preserved (WB shouldn't change exposure).
@@ -131,7 +147,7 @@ fn effective_white(info: &WbSource, s: &DevelopSettings) -> Xy {
         return xy;
     }
     let (t, tint) = effective_wb(info, s);
-    temp_tint_to_xy(t, tint)
+    scale_xy(info, t, tint)
 }
 
 /// Whether `s` holds a white balance written on the relative scale for a source that is edited in Kelvin today.
@@ -152,8 +168,10 @@ pub fn legacy_white(temp: f64, tint: f64, as_shot: (f64, f64)) -> Option<Xy> {
     if !(temp.is_finite() && tint.is_finite() && as_shot.0.is_finite() && as_shot.1.is_finite()) {
         return None;
     }
+    // (the relative values on their own locus; the as-shot white is a Kelvin-scale one, LightCraft Classic)
     let cones = |t: f64, tint: f64| temp_tint_to_xy(t, tint).to_xyz().map(|xyz| BRADFORD.apply(xyz));
-    let (old, reference, shot) = (cones(temp, tint)?, cones(6500.0, 0.0)?, cones(as_shot.0, as_shot.1)?);
+    let kelvin_cones = |t: f64, tint: f64| kelvin_xy(t, tint).to_xyz().map(|xyz| BRADFORD.apply(xyz));
+    let (old, reference, shot) = (cones(temp, tint)?, cones(6500.0, 0.0)?, kelvin_cones(as_shot.0, as_shot.1)?);
     let inverse = BRADFORD.inverse()?;
     let mut new = [0.0; 3];
     for i in 0..3 {
@@ -176,7 +194,7 @@ pub fn legacy_to_kelvin(temp: f64, tint: f64, as_shot: (f64, f64)) -> (f64, f64)
         // the relative scale's as-shot reference, exactly (a Custom value left where As Shot was stays as shot)
         return as_shot;
     }
-    match legacy_white(temp, tint, as_shot).map(xy_to_temp_tint) {
+    match legacy_white(temp, tint, as_shot).map(kelvin_of) {
         Some((t, tint)) if t.is_finite() && tint.is_finite() => (t, tint),
         _ => (temp, tint),
     }
@@ -197,7 +215,8 @@ pub fn kelvin_to_legacy(temp: f64, tint: f64, as_shot: (f64, f64)) -> Option<(f6
         return Some((6500.0, 0.0));
     }
     let cones = |t: f64, tint: f64| temp_tint_to_xy(t, tint).to_xyz().map(|xyz| BRADFORD.apply(xyz));
-    let (target, reference, shot) = (cones(temp, tint)?, cones(6500.0, 0.0)?, cones(as_shot.0, as_shot.1)?);
+    let kelvin_cones = |t: f64, tint: f64| kelvin_xy(t, tint).to_xyz().map(|xyz| BRADFORD.apply(xyz));
+    let (target, reference, shot) = (kelvin_cones(temp, tint)?, cones(6500.0, 0.0)?, kelvin_cones(as_shot.0, as_shot.1)?);
     let inverse = BRADFORD.inverse()?;
     let mut old = [0.0; 3];
     for i in 0..3 {
@@ -1215,9 +1234,9 @@ mod tests {
                 for tint in [-150.0, -40.0, 0.0, 33.0, 150.0] {
                     let (lt, ltint) = controls_relative(pct, tint);
                     let (kt, ktint) = legacy_to_kelvin(lt, ltint, as_shot);
-                    // past the Kelvin parametrisation's own reach (its search runs 1000–50000 K) the forward
-                    // conversion has already clamped, so the pair is not expected to come back
-                    if !(1050.0..=49_000.0).contains(&kt) {
+                    // past the Kelvin parametrisation's own reach (the DNG SDK's isotemperature lines end at 600
+                    // mired, 1667 K) the forward conversion has already clamped, so the pair is not expected to come back
+                    if !(1700.0..=49_000.0).contains(&kt) {
                         continue;
                     }
                     let back = kelvin_to_legacy(kt, ktint, as_shot).unwrap();
@@ -1243,8 +1262,8 @@ mod tests {
                         continue;
                     }
                     let (kt2, ktint2) = legacy_to_kelvin(lt, ltint, as_shot);
-                    let (x1, y1) = xy_to_uv(temp_tint_to_xy(kt, ktint));
-                    let (x2, y2) = xy_to_uv(temp_tint_to_xy(kt2, ktint2));
+                    let (x1, y1) = xy_to_uv(kelvin_xy(kt, ktint));
+                    let (x2, y2) = xy_to_uv(kelvin_xy(kt2, ktint2));
                     assert!(
                         (x1 - x2).hypot(y1 - y2) < 1e-3,
                         "as shot {as_shot:?}: kelvin ({kt}, {ktint}) -> relative ({lt}, {ltint}) -> ({kt2}, {ktint2})"

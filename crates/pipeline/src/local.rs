@@ -52,12 +52,33 @@ pub fn checked_wb(s: &DevelopSettings) -> bool {
     craft_develop::local::checked_wb(&crate::bridge::to_craft_settings(s))
 }
 
-/// The white-balance matrix (linear Rec.2020) for the settings, or `None` when the as-shot white
-/// is kept.
+/// The white-balance matrix (linear Rec.2020) the linear stage applies for the settings, or `None` when the as-shot
+/// white is kept. (LightCraft Classic: on a raw decoded with its profile's tables, only the part of the white balance
+/// that goes there, [`wb_ahead_of_tables`]; the rest is in the finish stage's table, `calib_pre`.)
 pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
+    let m = wb_rebalance(info, s)?;
+    match (&info.decode_tables, ahead_of_tables(info)) {
+        (Some(t), true) => Some(t.wb_linear(&m)),
+        _ => Some(m),
+    }
+}
+
+/// (LightCraft Classic) The white balance Camera Raw applies ahead of the profile's tables (the raw's own colour
+/// re-evaluated at the new white, linear Rec.2020 on the decoded colour), when the source was decoded with tables that
+/// it goes ahead of (`crate::calib_pre`); `None` as shot, or on another source.
+pub fn wb_ahead_of_tables(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
+    (info.decode_tables.is_some() && ahead_of_tables(info)).then(|| wb_rebalance(info, s)).flatten()
+}
+
+fn ahead_of_tables(info: &SourceInfo) -> bool {
+    info.camera_color.is_some() && info.raw && !info.relative_wb
+}
+
+/// The whole white-balance matrix (linear Rec.2020) for the settings, or `None` when the as-shot white is kept.
+pub fn wb_rebalance(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
     let rebalance = |target: craft_color_transform::Xy| {
         let cc = info.camera_color.as_deref()?;
-        lightcraft_raw::color::rebalance(&cc.tags, cc.developed_for, crate::bridge::from_craft_xy(target)).map(crate::bridge::to_craft_mat3)
+        lightcraft_raw::color::rebalance(&cc.tags, cc.developed_for, cc.own_white(crate::bridge::from_craft_xy(target))).map(crate::bridge::to_craft_mat3)
     };
     let cb: Option<&dyn Fn(craft_color_transform::Xy) -> Option<craft_color_transform::Mat3>> =
         (info.camera_color.is_some() && info.raw && !info.relative_wb).then_some(&rebalance);

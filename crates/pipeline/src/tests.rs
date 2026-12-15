@@ -724,6 +724,11 @@ fn legacy_relative_white_balance_renders_as_before_on_a_kelvin_raw() {
             // tint parametrisation (whose seam at 4000 K costs up to 0.01 %)
             let (kt, ktint) = legacy_to_kelvin(temp, tint, (as_t, as_tint));
             assert_eq!(effective_wb(&new_info, &s), (kt, ktint));
+            // (a white warmer than the Kelvin scale's end, 1667 K where the DNG SDK's isotemperature lines stop, has
+            // no Kelvin value: Camera Raw clamps it there too, so only the composed render above is kept)
+            if kt < 1700.0 {
+                continue;
+            }
             let mut k = s.clone();
             (k.wb.temp, k.wb.tint, k.wb.scale) = (kt, ktint, WbScale::Kelvin);
             assert!(near(old, wb_matrix_for(&new_info, &k), 3e-4), "as shot {as_t}/{as_tint}, {temp}/{tint} → {kt}/{ktint}");
@@ -807,7 +812,7 @@ fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
         ],
         ..Default::default()
     };
-    std::sync::Arc::new(crate::CameraColor { tags, developed_for: lightcraft_color::cct::temp_tint_to_xy(temp, tint) })
+    std::sync::Arc::new(crate::CameraColor { tags, developed_for: lightcraft_color::cct::temp_tint_to_xy(temp, tint), kelvin_tags: None })
 }
 
 /// Camera-space white balance: a raw source with its colour model is re-developed for the chosen
@@ -816,7 +821,6 @@ fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
 #[test]
 fn custom_white_balance_redevelops_in_camera_space() {
     use crate::local::wb_matrix_for;
-    use lightcraft_color::cct::temp_tint_to_xy;
     use lightcraft_develop::WbMode;
     let cc = camera_color(5500.0, 0.0);
     let info = SourceInfo { raw: true, as_shot_temp: 5500.0, as_shot_tint: 0.0, camera_color: Some(cc.clone()), ..Default::default() };
@@ -824,7 +828,8 @@ fn custom_white_balance_redevelops_in_camera_space() {
     (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, 3200.0, 10.0);
     // a grey card lit by 3200 K / +10, as the camera records it, developed for the as-shot white
     let a = lightcraft_raw::color::camera_transform_of(&cc.tags, cc.developed_for);
-    let n = lightcraft_raw::color::camera_neutral(&cc.tags, temp_tint_to_xy(3200.0, 10.0));
+    // (a raw's Kelvin scale is Camera Raw's: the DNG SDK's temperature and tint)
+    let n = lightcraft_raw::color::camera_neutral(&cc.tags, lightcraft_color::dng_temp::temp_tint_to_xy(3200.0, 10.0));
     let card = a.matrix.apply(std::array::from_fn(|i| n[i] * a.wb[i] as f64)).map(|v| v as f32);
     let apply = |m: [[f32; 3]; 3], c: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| m[r][0] * c[0] + m[r][1] * c[1] + m[r][2] * c[2]) };
     let m = wb_matrix_for(&info, &s).unwrap();
@@ -848,11 +853,11 @@ fn custom_white_balance_redevelops_in_camera_space() {
 #[test]
 fn cpu_white_balance_stages_redevelop_the_dual_illuminant_card() {
     use crate::local::{scene_linear_pre, wb_matrix_for, white_balance};
-    use lightcraft_color::cct::temp_tint_to_xy;
     use lightcraft_develop::{Process, WbMode};
 
     let cc = camera_color(5500.0, 0.0);
-    let target = temp_tint_to_xy(3200.0, 10.0);
+    // (a raw's Kelvin scale is Camera Raw's: the DNG SDK's temperature and tint)
+    let target = lightcraft_color::dng_temp::temp_tint_to_xy(3200.0, 10.0);
     let neutral = lightcraft_raw::color::camera_neutral(&cc.tags, target);
     let developed_at = |xy| {
         let t = lightcraft_raw::color::camera_transform_of(&cc.tags, xy);

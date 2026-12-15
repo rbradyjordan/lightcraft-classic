@@ -9,6 +9,14 @@
 //! linear ProPhoto ([`CalibTable`]), rebuilt when the sliders change. `T⁻¹` at the table's nodes depends only on
 //! the camera's tables, and is solved once for all the sources decoded with them ([`DecodeTables::shared`]).
 //!
+//! White balance goes there too (LightCraft Classic, Dec 14 2026): Camera Raw balances the camera's colour before
+//! the tables, and Adobe Standard's hue / saturation map scales a near-neutral's saturation by 1.5 to 1.8, so a
+//! Temperature or Tint change moved a grey half again as far there as the same change applied after the decode
+//! (+500 K on a 3000 K Canon raw: b* +4.7 in Camera Raw, +3.2 here). The white balance `W` (linear Rec.2020,
+//! `local::wb_rebalance`) is split in two: a matrix the linear stage applies as before ([`DecodeTables::wb_linear`],
+//! `W` with each channel scaled so a mid grey lands where `T(W·T⁻¹(grey))` puts it) and the rest, folded into the
+//! same table as the primaries ([`DecodeTables::table_for_wb`]).
+//!
 //! The CPU ([`CalibTable::apply`]) and the GPU (`finish.wgsl`, `calt_apply`) read the table the same way.
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,12 +40,22 @@ pub struct DecodeTables {
     /// `T⁻¹` at every node of a [`CalibTable`] (linear Rec.2020), with what it decodes to (the node itself, or the
     /// nearest the tables reach); `None` where the search failed.
     inverse: OnceLock<Vec<Option<([f32; 3], [f32; 3])>>>,
-    /// The tables last built, with the matrix each was built for (most recent last).
-    recent: Mutex<Vec<([[f32; 3]; 3], Arc<CalibTable>)>>,
+    /// The tables last built, with the primaries' matrix and white balance each was built for (most recent last).
+    recent: Mutex<Vec<(TableKey, Arc<CalibTable>)>>,
 }
 
 /// How many built tables a [`DecodeTables`] keeps (photos of one camera edited with a few calibrations).
 const RECENT: usize = 6;
+
+type M3 = [[f32; 3]; 3];
+
+/// What a [`CalibTable`] was built for: the primaries' ProPhoto matrix and the white balance (identity: none).
+type TableKey = (M3, M3);
+
+const IDENTITY: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// A mid grey (linear Rec.2020) the white balance's linear part is fitted on ([`DecodeTables::wb_linear`]).
+const WB_GREY: f32 = 0.18;
 
 impl std::fmt::Debug for DecodeTables {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,8 +101,31 @@ impl DecodeTables {
 
     /// The table for the primaries' ProPhoto matrix `m`.
     pub fn table_for(&self, m: &[[f32; 3]; 3]) -> Arc<CalibTable> {
+        self.table_for_wb(Some(m), None)
+    }
+
+    /// The white balance `w` (linear Rec.2020, on the decoded colour) as Camera Raw applies it, ahead of the
+    /// tables: the matrix the linear stage applies instead of `w`. It is `w` with each output channel scaled so that
+    /// a mid grey comes out as `T(w·T⁻¹(grey))` (so the saturation the tables add to a balanced grey is in it); the
+    /// rest is in [`Self::table_for_wb`]'s table. `w` itself when the grey has nowhere to go.
+    pub fn wb_linear(&self, w: &M3) -> M3 {
+        let g = [WB_GREY; 3];
+        let Some(x) = self.invert_from(g, g) else { return *w };
+        let f = self.decode(x, Some(&prophoto_of(w)));
+        let wg = mul(w, g);
+        if !(0..3).all(|i| f[i].is_finite() && f[i] > 0.0 && wg[i].is_finite() && wg[i] > 0.0) {
+            return *w;
+        }
+        std::array::from_fn(|i| w[i].map(|v| v * f[i] / wg[i]))
+    }
+
+    /// The table for the primaries' ProPhoto matrix `m` (`None`: none) and the white balance `w` (`None`: as shot) ahead
+    /// of the decode's tables, over the colour the linear stage leaves: `T(m · w · T⁻¹(W⁻¹ y))` for a colour `y` that
+    /// stage balanced with `W` = [`Self::wb_linear`]`(w)`.
+    pub fn table_for_wb(&self, m: Option<&M3>, w: Option<&M3>) -> Arc<CalibTable> {
+        let key: TableKey = (m.copied().unwrap_or(IDENTITY), w.copied().unwrap_or(IDENTITY));
         if let Ok(mut recent) = self.recent.lock()
-            && let Some(i) = recent.iter().position(|(key, _)| key == m)
+            && let Some(i) = recent.iter().position(|(k, _)| *k == key)
         {
             let hit = recent.remove(i);
             let t = hit.1.clone();
@@ -92,9 +133,26 @@ impl DecodeTables {
             return t;
         }
         let inverse = self.inverse.get_or_init(|| self.solve_inverse());
-        let (to, _) = pro();
+        let (to, from) = pro();
+        // (the white balance's linear part, and the matrix ahead of the tables: the primaries after the balance)
+        let wb = w.and_then(|w| {
+            let linear = self.wb_linear(w);
+            Some((linear, inv3_f32(&linear)?, matmul(&key.0, &prophoto_of(w))))
+        });
+        let pre = wb.as_ref().map_or(key.0, |(_, _, pre)| *pre);
+        let m = &pre;
         let node = |n: usize| -> Option<[f32; 3]> {
-            let (x, reached) = inverse[n]?;
+            let (x, reached) = match &wb {
+                None => inverse[n]?,
+                Some((linear, back, _)) => {
+                    // the decoded colour the linear stage turned into this node, and what it decodes from
+                    let (h, s, v) = self.dims.node_hsv(n);
+                    let y = mul(back, mul(from, hsv_to_rgb(h, s, v)));
+                    let start = inverse[n].map_or(y, |(x, _)| x);
+                    let x = self.invert_from(y, start)?;
+                    (x, mul(linear, self.decode(x, None)))
+                }
+            };
             // (the change from what `x` decodes to, so a node the tables can't quite reach still gets their change)
             let (h, s, v) = rgb_to_hsv(mul(to, reached));
             let (h2, s2, v2) = rgb_to_hsv(mul(to, self.decode(x, Some(m))));
@@ -124,7 +182,7 @@ impl DecodeTables {
             if recent.len() >= RECENT {
                 recent.remove(0);
             }
-            recent.push((*m, t.clone()));
+            recent.push((key, t.clone()));
         }
         t
     }
@@ -150,10 +208,18 @@ impl DecodeTables {
     fn invert_node(&self, n: usize) -> Option<([f32; 3], [f32; 3])> {
         let (h, s, v) = self.dims.node_hsv(n);
         let (_, from) = pro();
-        let y = mul(from, hsv_to_rgb(h, s, v)).map(f64::from);
+        let y = mul(from, hsv_to_rgb(h, s, v));
+        let x = self.invert_from(y, y)?;
+        Some((x, self.decode(x, None)))
+    }
+
+    /// `T⁻¹(y)`: Newton steps from `start` with the decode's Jacobian there (the closest found; `None` when none
+    /// is finite).
+    fn invert_from(&self, y: [f32; 3], start: [f32; 3]) -> Option<[f32; 3]> {
+        let y = y.map(f64::from);
         let t = |x: [f64; 3]| self.decode(x.map(|v| v as f32), None).map(f64::from);
         let scale = y.iter().fold(0.0f64, |a, b| a.max(b.abs())).max(1e-6);
-        let mut x = y;
+        let mut x = start.map(f64::from);
         let mut best = (f64::INFINITY, x);
         for _ in 0..16 {
             let fx = t(x);
@@ -185,9 +251,22 @@ impl DecodeTables {
                 break;
             }
         }
-        let x = best.1.map(|v| v as f32);
-        best.0.is_finite().then(|| (x, self.decode(x, None)))
+        best.0.is_finite().then(|| best.1.map(|v| v as f32))
     }
+}
+
+/// `w` (linear Rec.2020) as a matrix on linear ProPhoto.
+fn prophoto_of(w: &M3) -> M3 {
+    let (to, from) = pro();
+    matmul(to, &matmul(w, from))
+}
+
+fn matmul(a: &M3, b: &M3) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]))
+}
+
+fn inv3_f32(m: &M3) -> Option<M3> {
+    inv3(m.map(|r| r.map(f64::from))).map(|m| m.map(|r| r.map(|v| v as f32)))
 }
 
 fn inv3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
@@ -381,6 +460,45 @@ mod tests {
         // the same matrix again is the same table
         assert!(Arc::ptr_eq(&t, &dt.table_for(&m)));
     }
+
+    /// A white balance split into the linear stage's part and the table's renders as balancing ahead of the tables
+    /// does (Camera Raw's order), with and without calibration primaries; balancing after them does not.
+    #[test]
+    fn white_balance_ahead_of_the_tables_matches_decoding_with_it() {
+        let dt = DecodeTables::new(tables(), 1.2);
+        // (a warmer white: red up, blue down, as `wb_rebalance` gives for +1000 K)
+        let w: M3 = [[1.18, 0.03, -0.01], [-0.02, 1.0, 0.01], [0.0, -0.04, 0.8]];
+        let primaries: M3 = [[0.94, 0.04, 0.02], [0.05, 0.93, 0.02], [0.01, -0.02, 1.01]];
+        for m in [None, Some(&primaries)] {
+            let linear = dt.wb_linear(&w);
+            let t = dt.table_for_wb(m, Some(&w));
+            let pre = matmul(m.unwrap_or(&IDENTITY), &prophoto_of(&w));
+            let (mut worst, mut after) = (0.0f32, 0.0f32);
+            // (colours inside the gamut after the balance: a red the balance pushes to ProPhoto's edge, [0.3, 0.1,
+            // 0.05] here, is off by 5 % of its red in its near-zero blue, the table's saturation ending at 1)
+            for x in [[0.3f32, 0.12, 0.08], [0.05, 0.2, 0.4], [0.2, 0.25, 0.1], [0.4, 0.38, 0.36], [0.03, 0.02, 0.025], [0.15, 0.3, 0.3], [0.18, 0.18, 0.18]] {
+                let want = dt.decode(x, Some(&pre));
+                let got = t.apply(mul(&linear, dt.decode(x, None)));
+                let late = mul(&w, dt.decode(x, m));
+                let top = want.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+                for i in 0..3 {
+                    worst = worst.max((got[i] - want[i]).abs() / top);
+                    after = after.max((late[i] - want[i]).abs() / top);
+                }
+            }
+            assert!(worst < 0.02, "relative error {worst} (primaries: {})", m.is_some());
+            assert!(after > 2.0 * worst, "balancing after the tables is no different: {after} against {worst}");
+        }
+        // the mid grey the linear part is fitted on lands where Camera Raw puts it with the linear part alone
+        let g = dt.invert_from([WB_GREY; 3], [WB_GREY; 3]).expect("a grey");
+        let want = dt.decode(g, Some(&prophoto_of(&w)));
+        let got = mul(&dt.wb_linear(&w), [WB_GREY; 3]);
+        for i in 0..3 {
+            assert!((got[i] - want[i]).abs() < 1e-3 * want[i].abs().max(0.01), "{got:?} against {want:?}");
+        }
+        // as shot: the primaries' table is the one `table_for` builds
+        assert!(Arc::ptr_eq(&dt.table_for_wb(Some(&primaries), None), &dt.table_for(&primaries)));
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +544,26 @@ mod real_tests {
                 let mean = errs.iter().sum::<f32>() / errs.len() as f32;
                 eprintln!("{dims:?} {name}: mean {mean:.3} p90 {:.2} p99 {:.2} max {:.2} (8-bit, gamma 2.2), build {ms:.1} ms", errs[errs.len() * 9 / 10], errs[errs.len() * 99 / 100], errs[errs.len() - 1]);
             }
+            // a white balance ahead of the tables (a warmer white, as `wb_rebalance` gives about +1000 K)
+            let w: M3 = [[1.16, 0.02, -0.01], [-0.01, 1.0, 0.0], [0.0, -0.03, 0.82]];
+            let t0 = std::time::Instant::now();
+            let (linear, t) = (dt.wb_linear(&w), dt.table_for_wb(None, Some(&w)));
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let (_, from) = pro();
+            let mut errs = Vec::new();
+            for hi in 0..120 {
+                for s in [0.05f32, 0.15, 0.3, 0.45, 0.6] {
+                    for v in [0.03f32, 0.08, 0.15, 0.3, 0.6] {
+                        let x = mul(from, hsv_to_rgb(hi as f32 * 3.0 + 0.7, s, v));
+                        let want = dt.decode(x, Some(&prophoto_of(&w))).map(enc);
+                        let got = t.apply(mul(&linear, dt.decode(x, None))).map(enc);
+                        errs.push((0..3).map(|i| (want[i] - got[i]).abs()).fold(0.0f32, f32::max));
+                    }
+                }
+            }
+            errs.sort_by(f32::total_cmp);
+            let mean = errs.iter().sum::<f32>() / errs.len() as f32;
+            eprintln!("{dims:?} white balance: mean {mean:.3} p90 {:.2} p99 {:.2} max {:.2} (8-bit, gamma 2.2), build {ms:.1} ms", errs[errs.len() * 9 / 10], errs[errs.len() * 99 / 100], errs[errs.len() - 1]);
         }
     }
 }

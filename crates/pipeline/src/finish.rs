@@ -387,11 +387,14 @@ impl FinishParams {
             None
         };
         let calibration = s.section_enabled("calibration");
-        let calib_pre = if calibration {
-            info.decode_tables.as_ref().and_then(|t| crate::colorops::calibration_prophoto(&s.calibration).map(|m| t.table_for(&m)))
-        } else {
-            None
-        };
+        // (the primaries, and on a raw decoded as Camera Raw decodes it the white balance, ahead of its tables)
+        let primaries = if calibration && info.decode_tables.is_some() { crate::colorops::calibration_prophoto(&s.calibration) } else { None };
+        let wb_pre = crate::local::wb_ahead_of_tables(info, s);
+        let calib_pre = info
+            .decode_tables
+            .as_ref()
+            .filter(|_| primaries.is_some() || wb_pre.is_some())
+            .map(|t| t.table_for_wb(primaries.as_ref(), wb_pre.as_ref()));
         let peak = s.hdr.peak();
         let l = &s.light;
         let lr = crate::proraw::active(s, info);
@@ -411,7 +414,7 @@ impl FinishParams {
             peak,
             // the channel mixer and the calibration primaries, composed (each only when its section is on); the
             // primaries go ahead of the decode's tables instead when it has some (`calib_pre`)
-            calib: if calib_pre.is_some() { crate::colorops::scene_colour_matrix_without_calibration(s) } else { crate::colorops::scene_colour_matrix(s) },
+            calib: if primaries.is_some() { crate::colorops::scene_colour_matrix_without_calibration(s) } else { crate::colorops::scene_colour_matrix(s) },
             calib_pre,
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),

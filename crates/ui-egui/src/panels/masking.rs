@@ -366,6 +366,13 @@ fn classic_group_head(ui: &mut egui::Ui, t: &Tokens, title: &str) -> bool {
     open
 }
 
+/// A Classic mask slider's drag: the value it has reached before clamping, and where the pointer was last.
+#[derive(Clone, Copy)]
+struct ClassicDrag {
+    raw: f64,
+    last_x: f32,
+}
+
 /// What happened to a [`classic_row`] this pass.
 struct ClassicRow {
     /// The value the pointer asks for (snapped to the step, inside the range).
@@ -390,16 +397,39 @@ fn classic_row(ui: &mut egui::Ui, id: egui::Id, hits: &[String], spec: &ControlS
     let resp = ui.interact(track.expand2(vec2(7.0, 0.0)), id, Sense::click_and_drag());
     let name_resp = ui.interact(name, id.with("name"), Sense::click());
     let snap = |v: f64| ((v / spec.step).round() * spec.step).clamp(spec.min, spec.max);
-    let at = |x: f32| snap(spec.min + (spec.max - spec.min) * f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0)));
+    let at = |x: f32| snap(spec.value_at(f64::from((x - track.left()) / track.width())));
     if enabled {
         let q = resp.interact_pointer_pos();
+        // As Lightroom Classic's: a press on the knob takes it where it is and it then follows the pointer one to one
+        // (Shift: a tenth as far); a press beside it on the track puts it under the pointer first.
+        let drag_key = id.with("classic-mask-drag");
         if resp.double_clicked() || name_resp.double_clicked() {
             out.value = Some(spec.default);
-        } else if resp.drag_started() || resp.dragged() || resp.clicked() {
-            out.started = resp.drag_started();
+        } else if resp.drag_started()
+            && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(q)
+        {
+            out.started = true;
+            let knob = track.left() + track.width() * spec.position(current) as f32;
+            let raw = if (q.x - knob).abs() <= 7.0 { current } else { at(q.x) };
+            ui.data_mut(|d| d.insert_temp(drag_key, ClassicDrag { raw, last_x: q.x }));
+            out.value = Some(snap(raw));
+        } else if resp.dragged()
+            && let Some(q) = q
+        {
+            let shift = ui.input(|i| i.modifiers.shift);
+            let mut drag = ui.data(|d| d.get_temp::<ClassicDrag>(drag_key)).unwrap_or(ClassicDrag { raw: current, last_x: q.x });
+            let rate = (spec.max - spec.min) / f64::from(track.width().max(1.0)) * if shift { 0.1 } else { 1.0 };
+            drag.raw += f64::from(q.x - drag.last_x) * rate;
+            drag.last_x = q.x;
+            ui.data_mut(|d| d.insert_temp(drag_key, drag));
+            out.value = Some(snap(drag.raw));
+        } else if resp.clicked() {
             out.value = q.map(|q| at(q.x));
         }
         out.stopped = resp.drag_stopped();
+        if out.stopped {
+            ui.data_mut(|d| d.remove::<ClassicDrag>(drag_key));
+        }
     }
     let shown_at = out.value.unwrap_or(current);
     let frac = ((shown_at - spec.min) / (spec.max - spec.min)).clamp(0.0, 1.0) as f32;

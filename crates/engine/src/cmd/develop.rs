@@ -823,6 +823,12 @@ pub fn specs() -> Vec<CommandSpec> {
                         m[2][0] * sample[0] + m[2][1] * sample[1] + m[2][2] * sample[2],
                     ]
                 });
+                // (LightCraft Classic) on a raw whose white balance goes ahead of its profile's tables, the rest of
+                // the white balance is in the finish stage's table (`calib_pre`): the colour at the mixer has it too
+                let c = match (info.decode_tables.as_ref(), lightcraft_pipeline::local::wb_ahead_of_tables(&info, &d.effective())) {
+                    (Some(t), Some(w)) => t.table_for_wb(None, Some(&w)).apply(c),
+                    _ => c,
+                };
                 // The pick means the mixer, even with its section's eye off: instead of computing from
                 // the identity (nine values the render would never show), the same undo step switches
                 // the section on and the pick computes from the stored mixer — the one that will

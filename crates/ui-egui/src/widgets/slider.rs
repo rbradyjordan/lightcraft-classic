@@ -153,6 +153,8 @@ struct RowProps<'a> {
     name: String,
     id: egui::Id,
     scrub_rate: f64,
+    /// Under the Classic shell (Lightroom Classic's row and keys): a row built for the other look is built again.
+    classic: bool,
     events: Outbox<'a, EditEvents<f64>>,
 }
 
@@ -186,6 +188,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
         name: name.clone(),
         id,
         scrub_rate,
+        classic: crate::classic::compact_sliders(ui.ctx()),
         events: Outbox::new(&mut sent),
     };
     // The record stays outside the view: a replay adds the settled row's parts to it, so every pass still names them.
@@ -239,7 +242,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
             && row.enabled
             && ui.is_enabled()
         {
-            let after = super::nudged(spec, row.value, f64::from(steps));
+            let after = super::nudged_by(spec, row.value, f64::from(steps), crate::classic::compact_sliders(ui.ctx()));
             if after != row.value {
                 events.push(EditEvent::set(Mixed::Same(row.value), after, spec.label.into(), None));
                 let marker = Announce { before: row.value, pass: ui.ctx().cumulative_pass_nr(), announced: None };
@@ -257,9 +260,19 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     let spec = &props.spec;
     let number_spec = props.spec;
     let nudge = super::nudge_unit(spec);
-    // Lightroom's keys: a nudge is about 1/200 of the range on the control's steps, Shift five, on the hovered or
-    // the focused row; a wheel notch is a nudge too.
-    let policy = ScalarKeyPolicy::new(nudge).model_step(spec.step).shift_factor(5.0).trigger(ScalarKeyTrigger::HoveredOrFocused);
+    // Lightroom's keys on the hovered or the focused row: a nudge is about 1/200 of the range on the control's steps,
+    // Shift five; a wheel notch is a nudge too. LightCraft Classic: Lightroom Classic's own amounts (Contrast 5, Shift
+    // 20; Exposure 0.10, Shift 0.33; Temp 50 K, Shift 200 K; `widgets::lrc_key_steps`). Option's finer amount is
+    // taken before the framework sees the key (`panels::edit::value_keys`).
+    let policy = if props.classic {
+        let (_, plain, large) = super::lrc_key_steps(spec);
+        let step = spec.step.max(1e-9);
+        ScalarKeyPolicy::new(f64::from(plain) * step).shift_factor(f64::from(large) / f64::from(plain.max(1)))
+    } else {
+        ScalarKeyPolicy::new(nudge).shift_factor(5.0)
+    }
+    .model_step(spec.step)
+    .trigger(ScalarKeyTrigger::HoveredOrFocused);
     let (id, enabled, value, scrub_rate) = (props.id, props.enabled, props.value, props.scrub_rate);
     let name = props.name.clone();
     // A vertical wheel edits only a row a press selected; a sideways swipe edits the row under the pointer.

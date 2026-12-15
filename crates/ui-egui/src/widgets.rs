@@ -478,8 +478,45 @@ pub(crate) fn nudge_unit(spec: &ControlSpec) -> f64 {
 /// `value` moved by `steps` keyboard nudges: one nudge is about 1/200 of the range, a whole
 /// number of the control's steps (exposure 0.05, most sliders 1, temperature 50 K).
 pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
+    nudged_by(spec, value, steps, false)
+}
+
+/// LightCraft Classic: Lightroom Classic's arrow-key amounts on a slider, in the control's own steps: (Option, plain,
+/// Shift). Reported by Lightroom Classic users and experts (Adobe Community): most sliders 1 / 5 / 20, Exposure
+/// 0.02 / 0.10 / 0.33, Temp 5 / 50 / 200 K. A control Lightroom has no reported amounts for keeps LightCraft's own
+/// nudge (about 1/200 of the range on its steps) as the plain amount, Shift five of them, Option one step.
+pub(crate) fn lrc_key_steps(spec: &ControlSpec) -> (i32, i32, i32) {
     let step = spec.step.max(1e-9);
-    let unit = nudge_unit(spec);
+    match spec.id {
+        "light.exposure" => (2, 10, 33),
+        "wb.temp" => (5, 50, 200),
+        _ if spec.step == 1.0 && spec.max - spec.min >= 100.0 => (1, 5, 20),
+        _ => {
+            let plain = ((spec.max - spec.min) / 200.0 / step).round().max(1.0) as i32;
+            (1, plain, plain.saturating_mul(5))
+        }
+    }
+}
+
+/// How many key units one Up/Down press moves `spec` by: Lightroom Classic's amounts under the Classic shell
+/// (`classic`, units of the control's step; Option is the fine amount), else LightCraft's (one nudge, Shift five;
+/// Option keys are not a nudge there and give `None`).
+pub(crate) fn key_steps(spec: &ControlSpec, classic: bool, shift: bool, alt: bool) -> Option<i32> {
+    if classic {
+        let (fine, plain, large) = lrc_key_steps(spec);
+        Some(if alt { fine } else if shift { large } else { plain })
+    } else if alt {
+        None
+    } else {
+        Some(if shift { 5 } else { 1 })
+    }
+}
+
+/// `value` moved by `steps` key units ([`key_steps`]): the control's own step under the Classic shell, LightCraft's
+/// nudge elsewhere. On the control's steps and inside its range.
+pub fn nudged_by(spec: &ControlSpec, value: f64, steps: f64, classic: bool) -> f64 {
+    let step = spec.step.max(1e-9);
+    let unit = if classic { step } else { nudge_unit(spec) };
     (((value + unit * steps) / step).round() * step).clamp(spec.min, spec.max)
 }
 
@@ -847,6 +884,38 @@ mod tests {
         assert_eq!(nudged(&spec("light.contrast", -100.0, 100.0, 1.0), 10.0, -5.0), 5.0);
         assert_eq!(nudged(&spec("wb.temp", 2000.0, 50000.0, 1.0), 6500.0, 1.0), 6550.0);
         assert_eq!(nudged(&spec("light.contrast", -100.0, 100.0, 1.0), 99.0, 5.0), 100.0, "clamped");
+    }
+
+    /// LightCraft Classic's keys: Lightroom Classic's amounts in the control's own steps, Option the fine one.
+    #[test]
+    fn classic_keys_move_by_lightrooms_amounts() {
+        let find = |id| lightcraft_develop::controls::find(id).unwrap();
+        let (exposure, contrast, temp, tint) = (find("light.exposure"), find("light.contrast"), find("wb.temp"), find("wb.tint"));
+        let moved = |spec: &ControlSpec, from: f64, shift: bool, alt: bool| {
+            nudged_by(spec, from, f64::from(key_steps(spec, true, shift, alt).unwrap()), true) - from
+        };
+        for (spec, from, plain, large, fine) in [
+            (contrast, 0.0, 5.0, 20.0, 1.0),
+            (tint, 3.0, 5.0, 20.0, 1.0),
+            (exposure, 0.0, 0.10, 0.33, 0.02),
+            (temp, 5500.0, 50.0, 200.0, 5.0),
+            (find("effects.clarity"), -10.0, 5.0, 20.0, 1.0),
+            (find("mixer.red.hue"), 0.0, 5.0, 20.0, 1.0),
+            (find("detail.sharpenRadius"), 1.0, 0.1, 0.5, 0.1),
+        ] {
+            for (shift, alt, want) in [(false, false, plain), (true, false, large), (false, true, fine)] {
+                let got = moved(spec, from, shift, alt);
+                assert!((got - want).abs() < 1e-9, "{} from {from}, shift {shift} alt {alt}: {got}, Lightroom {want}", spec.id);
+            }
+        }
+        // at the ends the keys stop; a value between steps lands on them
+        assert_eq!(nudged_by(contrast, 98.0, 5.0, true), 100.0);
+        assert_eq!(nudged_by(temp, 49990.0, 200.0, true), 50000.0);
+        assert!((nudged_by(exposure, 0.333, 10.0, true) - 0.43).abs() < 1e-9);
+        // LightCraft's own keys stay as they were: a nudge of about 1/200 of the range, Shift five, Option none
+        assert_eq!(key_steps(contrast, false, true, false), Some(5));
+        assert_eq!(key_steps(contrast, false, false, true), None);
+        assert!((nudged_by(exposure, 0.0, 1.0, false) - 0.05).abs() < 1e-9);
     }
 
     /// Shift-drag moves a tenth of the pointer's way along the track, also on the Kelvin track (where a pixel of

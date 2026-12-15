@@ -1,7 +1,7 @@
 use super::colour::bin_factor;
 use super::preview::{fit_box, load_embedded_preview};
 use super::probe::preview_reason;
-use super::{Arc, CameraColourModel, DcpProfile, DenoiseSpec, Filter, HIGHLIGHT_CLIP, Orientation, Rgb32f, SourceInfo, fit, xy_to_temp_tint};
+use super::{Arc, CameraColourModel, DcpProfile, DenoiseSpec, Filter, HIGHLIGHT_CLIP, Orientation, Rgb32f, SourceInfo, fit};
 use crate::media::RawDecode;
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
@@ -241,7 +241,7 @@ pub(super) fn prepare(
         // the camera's measured matrices (`Photo::relative_wb` decides the same from the catalog's camera)
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         let scale = match &own_scale {
-            Some(own) => scale.keeping_classification_of(own),
+            Some(own) => scale.keeping_classification_of(own).own_colour_only(),
             None => scale,
         };
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
@@ -372,7 +372,7 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
         let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lightcraft_raw::RawFormat::Dng))
             .then(|| {
                 let tags = lightcraft_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
-                Arc::new(lightcraft_pipeline::CameraColor { tags, developed_for: xy })
+                Arc::new(lightcraft_pipeline::CameraColor { tags, developed_for: xy, kelvin_tags: scale.kelvin_tags().map(|t| Box::new(t.clone())) })
             });
         let camera_tone = camera_tone_of(
             *has_dcp,
@@ -436,6 +436,9 @@ pub(crate) struct WbScaleOf {
     pub(super) scale_white: Option<lightcraft_color::Xy>,
     /// The camera's measured matrices, when they give the scale.
     camera: Option<&'static lightcraft_raw::spectral::Camera>,
+    /// (LightCraft Classic) A DNG's colour tags with the matrices of Camera Raw's Adobe Standard profile of its camera,
+    /// when the scale reads through them rather than the file's own ([`dng_adobe_standard`]).
+    kelvin_tags: Option<Box<lightcraft_raw::ColorData>>,
 }
 
 /// (LightCraft Classic) Where Camera Raw keeps its Adobe Standard camera profiles (`LIGHTCRAFT_ADOBE_PROFILES`
@@ -466,14 +469,35 @@ fn adobe_standard_names(make: Option<&str>, model: &str) -> Vec<String> {
             models.push(format!("{head} Mark {roman}"));
         }
     }
+    // (Camera Raw takes a camera's "Adobe Standard v2" where there is one: the EOS R's, Dec 2026)
     let mut out = Vec::new();
-    for m in models {
-        if !brand.is_empty() && !m.to_ascii_lowercase().starts_with(&brand.to_ascii_lowercase()) {
-            out.push(format!("{brand} {m} adobe standard.dcp").to_ascii_lowercase());
+    for suffix in ["adobe standard v2.dcp", "adobe standard.dcp"] {
+        for m in &models {
+            if !brand.is_empty() && !m.to_ascii_lowercase().starts_with(&brand.to_ascii_lowercase()) {
+                out.push(format!("{brand} {m} {suffix}").to_ascii_lowercase());
+            }
+            out.push(format!("{m} {suffix}").to_ascii_lowercase());
         }
-        out.push(format!("{m} adobe standard.dcp").to_ascii_lowercase());
     }
     out
+}
+
+/// (LightCraft Classic) An Adobe Standard profile named for a product with the camera model in brackets ("DJI AIR 2S
+/// (FC3411) Adobe Standard.dcp" for a DNG whose model is FC3411), v2 first.
+fn bracketed_profile<'a>(listing: &'a std::collections::HashMap<String, std::path::PathBuf>, make: Option<&str>, model: &str) -> Option<&'a std::path::PathBuf> {
+    let model = model.trim().to_ascii_lowercase();
+    let brand = make.and_then(|m| m.split_whitespace().next()).unwrap_or("").to_ascii_lowercase();
+    if model.is_empty() {
+        return None;
+    }
+    let tags = [format!("({model})"), format!("({brand} {model})")];
+    [" adobe standard v2.dcp", " adobe standard.dcp"].iter().find_map(|suffix| {
+        listing
+            .iter()
+            .filter(|(name, _)| name.ends_with(suffix) && (brand.is_empty() || name.starts_with(&brand)) && tags.iter().any(|t| name.contains(t.as_str())))
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, path)| path)
+    })
 }
 
 /// (LightCraft Classic) Camera Raw's installed Adobe Standard profile of a camera, read once per model.
@@ -502,7 +526,7 @@ pub(crate) fn adobe_standard_profile(make: Option<&str>, model: &str) -> Option<
     cache
         .entry(key)
         .or_insert_with(|| {
-            let path = adobe_standard_names(make, model).into_iter().find_map(|n| listing.get(&n))?;
+            let path = adobe_standard_names(make, model).into_iter().find_map(|n| listing.get(&n)).or_else(|| bracketed_profile(listing, make, model))?;
             let profile = lightcraft_raw::dcp::parse_dcp(&std::fs::read(path).ok()?).ok()?;
             lightcraft_raw::color::has_matrix(&profile.color).then(|| Arc::new(profile))
         })
@@ -528,6 +552,9 @@ struct AdobeExposure {
     /// Only for a raw that records its own exposure bias (a stand-in value for a Fujifilm body that was not measured:
     /// it holds for the bodies whose raws record the bias, and the others shift by their dynamic-range setting).
     needs_bias: bool,
+    /// For a CR2 raw: the white level Adobe DNG Converter measures the file's own white against (its `BaselineExposure`
+    /// is the camera's value plus log2 of the file's white over it, above black).
+    cr2_white: Option<f64>,
 }
 
 /// Fujifilm bodies of the generations whose raws record `RawExposureBias` and that Camera Raw reads the
@@ -565,6 +592,9 @@ fn camera_raw_exposure_of(make: Option<&str>, model: &str) -> Option<AdobeExposu
         "X-T30 II" if brand.starts_with("FUJIFILM") => AdobeExposure::per_iso(&[(0, -0.60)]),
         "X-T4" | "X-T3" if brand.starts_with("FUJIFILM") => AdobeExposure::per_iso(&[(0, -0.65)]),
         m if brand.starts_with("FUJIFILM") && fujifilm_bias_body(m) => AdobeExposure { needs_bias: true, ..AdobeExposure::per_iso(&[(0, -0.65)]) },
+        // (ten CR2s from ISO 100 to 2500, Dec 14 2026: whites 10749 / 11892 / 14338 over blacks 512 / 2048 gave -0.18 to
+        // +0.32, every one log2 of its white over 11892, to 0.01)
+        "Canon EOS 80D" if brand.starts_with("CANON") => AdobeExposure { cr2_white: Some(11892.0), ..AdobeExposure::per_iso(&[(0, 0.0)]) },
         _ => return None,
     };
     Some(rows)
@@ -572,7 +602,7 @@ fn camera_raw_exposure_of(make: Option<&str>, model: &str) -> Option<AdobeExposu
 
 impl AdobeExposure {
     const fn per_iso(by_iso: &'static [(u32, f64)]) -> Self {
-        AdobeExposure { by_iso, linear: None, needs_bias: false }
+        AdobeExposure { by_iso, linear: None, needs_bias: false, cr2_white: None }
     }
 }
 
@@ -634,6 +664,10 @@ fn camera_raw_exposure_for(raw: &lightcraft_raw::RawImage, forced: Option<f64>) 
         if row.needs_bias && raw.color.baseline_exposure == 0.0 {
             return None;
         }
+        if raw.format == lightcraft_raw::RawFormat::Cr2 {
+            let (black, white) = (f64::from(raw.black.mean()), f64::from(raw.white_at(0)));
+            return row.cr2_white.and_then(|n| canon_cr2(camera_raw_exposure(make, model, raw.metadata.iso, false)?, n, black, white, raw.color.baseline_exposure));
+        }
         camera_raw_exposure(make, model, raw.metadata.iso, linear)
     };
     let (ev, source) = if let Some(ev) = exposure_source_on("adobe").then(|| crate::adobe_cameras::exposure(raw)).flatten() {
@@ -654,6 +688,16 @@ fn camera_raw_exposure_for(raw: &lightcraft_raw::RawImage, forced: Option<f64>) 
         );
     }
     Some((ev, source))
+}
+
+/// Camera Raw's exposure for a Canon CR2: Adobe DNG Converter keeps the file's own black and white level in the DNG and
+/// adds log2 of that white over `nominal` (above black) to the camera's value `v`, rounded to 0.01 (ten EOS 80D CR2s
+/// from ISO 100 to 2500, Dec 14 2026). The decoder may report a raised white (16383 for an 80D file stating 14338) with
+/// the difference as the file's baseline exposure `file_ev`, so the stated white is recovered from the two. `None` for
+/// levels that make no sense.
+fn canon_cr2(v: f64, nominal: f64, black: f64, white: f64, file_ev: f64) -> Option<f64> {
+    let stated = black + (white - black) / 2f64.powf(file_ev);
+    (stated > black && nominal > black && stated.is_finite()).then(|| ((v + ((stated - black) / (nominal - black)).log2()) * 100.0).round() / 100.0)
 }
 
 /// [`camera_raw_exposure_for`]'s source for an exposure estimated from the camera's JPEGs.
@@ -780,7 +824,117 @@ fn sony_calibration([ref_r, ref_b]: [f64; 2], preset: [f64; 3]) -> Option<[f64; 
     cal.iter().all(|c| (0.8..=1.25).contains(c)).then_some(cal)
 }
 
-/// (LightCraft Classic) The colour tags a covered Sony raw ([`camera_raw_base_covers`]) gets as Camera Raw reads it:
+/// (LightCraft Classic) Which of a Canon or Fujifilm unit's own white-balance presets Camera Raw calibrates it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitPreset {
+    /// Canon's Daylight preset (5200 K, `WB_RGGBLevelsDaylight`).
+    Daylight,
+    /// Fujifilm's D65 entry of `WB_GRBLevelsStandard` (tag 0xf00c).
+    D65,
+    /// Canon's Fluorescent preset (`WB_RGGBLevelsFluorescent`, read from the raw by [`canon_fluorescent`]: the raw
+    /// decoder leaves it out of the Kelvin presets).
+    Fluorescent,
+}
+
+/// (LightCraft Classic) A Canon or Fujifilm body's reference for the colour calibration Camera Raw gives each camera
+/// unit, as [`sony_calibration_reference`] is a Sony body's: red and blue over green of a preset ([`UnitPreset`]) of the
+/// unit Adobe's matrices stand for. Camera Raw calibrates a unit by this over the unit's own preset (`CameraCalibration`
+/// with signature `com.adobe`, which Adobe Standard's matrices take). Measured Dec 2026 from Adobe DNG Converter's
+/// output of 39 raws: where there were two units (EOS R5 Mark II, EOS R5 C, X-T30 II) they agree to 0.0005, the
+/// EOS R5 and R5 C share one, and the X-T4's equals the X-T30 II's. (The EOS R50 V fits no preset this way: none.)
+///
+/// The EOS R7's red follows its Fluorescent preset instead, and its blue its Daylight one. DNG Converter's output of two
+/// R7 units (serials 023032001483 and 012031000212, whose presets differ) gives red references 1.7813 and 1.7783 by
+/// Daylight but 1.5070 and 1.5070 by Fluorescent, and blue 1.5059 and 1.5058 by Daylight. With the Daylight average
+/// the first unit read 4900 K As Shot where Lightroom Classic reads 4950 K.
+fn unit_calibration_reference(model: &str) -> Option<([UnitPreset; 2], [f64; 2])> {
+    let model = model.trim();
+    let model = model.strip_prefix("Canon ").unwrap_or(model);
+    if model == "EOS R7" {
+        return Some(([UnitPreset::Fluorescent, UnitPreset::Daylight], [1.507_0, 1.505_9]));
+    }
+    let (which, reference) = match model {
+        "EOS R5m2" => (UnitPreset::Daylight, [1.875_0, 1.540_1]),
+        "EOS R5 C" => (UnitPreset::Daylight, [1.924_9, 1.868_1]),
+        "EOS R5" => (UnitPreset::Daylight, [1.924_8, 1.868_2]),
+        "EOS R" => (UnitPreset::Daylight, [1.984_3, 1.462_8]),
+        "EOS R6" => (UnitPreset::Daylight, [1.865_3, 1.570_3]),
+        "EOS R6m2" => (UnitPreset::Daylight, [1.892_7, 1.499_0]),
+        "EOS 80D" => (UnitPreset::Daylight, [1.768_5, 1.665_0]),
+        "X-T30 II" => (UnitPreset::D65, [2.076_2, 1.572_9]),
+        "X-T4" => (UnitPreset::D65, [2.076_1, 1.572_9]),
+        "X100VI" => (UnitPreset::D65, [2.036_4, 1.652_3]),
+        _ => return None,
+    };
+    Some(([which; 2], reference))
+}
+
+/// The EOS R7's red reference by its Daylight preset (the two measured units' average), used when its Fluorescent
+/// preset can't be read.
+const R7_DAYLIGHT_RED: f64 = 1.779_8;
+
+/// (LightCraft Classic) A Canon raw's Fluorescent preset (R, G, B with green = 1), from its `ColorData` record list:
+/// 5-word records `R G G B Kelvin` in the order Daylight (5200 K), Shade (7000), Cloudy (6000), Tungsten (3200),
+/// Fluorescent, little-endian. Found by that run of stated temperatures; `None` without exactly one such run.
+fn canon_fluorescent(bytes: &[u8]) -> Option<[f64; 3]> {
+    let word = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let mut found = None;
+    for i in 0..bytes.len().saturating_sub(50) {
+        // (a cheap first test on Daylight's 5200 K before the rest)
+        if bytes[i + 8] != 0x50 || bytes[i + 9] != 0x14 {
+            continue;
+        }
+        if word(i + 18) != 7000 || word(i + 28) != 6000 || word(i + 38) != 3200 {
+            continue;
+        }
+        let [r, g1, g2, b, k] = [40, 42, 44, 46, 48].map(|o| word(i + o));
+        if !(2500..=5000).contains(&k) || r == 0 || b == 0 || g1 == 0 || g2 == 0 || found.is_some() {
+            return None;
+        }
+        let g = (f64::from(g1) + f64::from(g2)) / 2.0;
+        found = Some([f64::from(r) / g, 1.0, f64::from(b) / g]);
+    }
+    found
+}
+
+/// (LightCraft Classic) The `CameraCalibration` Camera Raw gives a Canon or Fujifilm unit ([`unit_calibration_reference`])
+/// from the presets its raw carries; `None` for another camera, a raw without the preset, or a calibration outside the
+/// range Camera Raw uses (0.8 to 1.25).
+fn unit_calibration(
+    model: &str,
+    presets: Option<&lightcraft_raw::kelvin_presets::KelvinPresets>,
+    fluorescent: impl FnOnce() -> Option<[f64; 3]>,
+) -> Option<lightcraft_color::Mat3> {
+    let (which, reference) = unit_calibration_reference(model)?;
+    let presets = presets?;
+    let mut fluorescent = Some(fluorescent);
+    let mut fluorescent_preset = None;
+    let mut preset = |which: UnitPreset| -> Option<[f64; 3]> {
+        Some(match which {
+            UnitPreset::Daylight => presets.points().iter().find(|(k, _)| (k - 5200.0).abs() < 1.0).map(|(_, m)| m.map(f64::from))?,
+            UnitPreset::D65 => presets.neutral_pair()?[1].map(f64::from),
+            UnitPreset::Fluorescent => {
+                if let Some(read) = fluorescent.take() {
+                    fluorescent_preset = read();
+                }
+                fluorescent_preset?
+            }
+        })
+    };
+    // (each channel against its own preset, in the range Camera Raw uses: 0.8 to 1.25)
+    let channel = |reference: f64, level: f64, green: f64| Some(reference * green / level).filter(|c| (0.8..=1.25).contains(c));
+    let red = match preset(which[0]) {
+        Some(p) => channel(reference[0], p[0], p[1])?,
+        // (no Fluorescent preset to hand: the R7's red by Daylight, the two units' average, one As Shot step out at most)
+        None if which[0] == UnitPreset::Fluorescent => preset(UnitPreset::Daylight).and_then(|p| channel(R7_DAYLIGHT_RED, p[0], p[1]))?,
+        None => return None,
+    };
+    let blue = preset(which[1]).and_then(|p| channel(reference[1], p[2], p[1]))?;
+    Some(lightcraft_color::Mat3::diag(red, 1.0, blue))
+}
+
+/// (LightCraft Classic) The colour tags a covered raw ([`camera_raw_base_covers`]) gets as Camera Raw reads it: a Canon
+/// or Fujifilm unit's colour calibration ([`unit_calibration`]), and for a Sony one:
 /// - its unit's colour calibration ([`sony_calibration_reference`]; Camera Raw uses one from 0.8 to 1.25 only);
 /// - a raw stored as linear RGB comes already balanced with unit multipliers, and its own tags say how
 ///   ([`lightcraft_raw::sony_white`]: `AnalogBalance` and `AsShotNeutral`, as Adobe DNG Converter writes them). Without
@@ -793,7 +947,15 @@ pub(crate) fn camera_raw_white(
     wb_multipliers: Option<[f32; 3]>,
     bytes: &[u8],
 ) {
-    if format != lightcraft_raw::RawFormat::Arw {
+    use lightcraft_raw::RawFormat;
+    // (a Canon or Fujifilm unit's calibration from its own presets, as for a Sony one)
+    if matches!(format, RawFormat::Cr3 | RawFormat::Cr2 | RawFormat::Raf) {
+        if let Some(m) = unit_calibration(model, color.kelvin_presets.as_ref(), || canon_fluorescent(bytes)) {
+            color.camera_calibration = [Some(m), Some(m)];
+        }
+        return;
+    }
+    if format != RawFormat::Arw {
         return;
     }
     if let Some(ref_rb) = sony_calibration_reference(model.trim())
@@ -957,7 +1119,13 @@ fn adobe_color_look() -> Option<Arc<crate::adobe_table::Look>> {
 /// balance tags are filled in as Camera Raw reads them ([`camera_raw_white`]). A raw of a camera with the profile but
 /// no exposure yet is offered to the JPEG estimate ([`crate::exposure_estimate::offer`]) and develops as before.
 fn camera_raw_base(raw: &mut lightcraft_raw::RawImage, bytes: &[u8], forced: Option<f64>) -> Option<CameraRawBase> {
-    if adobe_base_off() || !crate::camera_preview::file_local_look(raw.format) || lightcraft_raw::color::has_matrix(&raw.color) {
+    if adobe_base_off() {
+        return None;
+    }
+    if raw.format == lightcraft_raw::RawFormat::Dng {
+        return camera_raw_base_dng(raw, forced);
+    }
+    if !crate::camera_preview::file_local_look(raw.format) || lightcraft_raw::color::has_matrix(&raw.color) {
         return None;
     }
     let model = raw.metadata.model.clone()?;
@@ -971,6 +1139,20 @@ fn camera_raw_base(raw: &mut lightcraft_raw::RawImage, bytes: &[u8], forced: Opt
     let profile = adobe_standard_profile(make.as_deref(), &model)?;
     camera_raw_white(raw.format, raw.cpp, &model, &mut raw.color, raw.wb_multipliers, bytes);
     Some(CameraRawBase { profile, exposure, look: adobe_color_look() })
+}
+
+/// [`camera_raw_base`] for a DNG: Camera Raw renders a mosaic DNG of a camera it has an Adobe Standard profile for with
+/// that profile and the Adobe Color look, at the file's own `BaselineExposure` (Adobe DNG Converter's output and in-camera
+/// DNGs alike: the DJI Air 2S's and the Pentax 645D's read "Adobe Standard" in Camera Raw 19, Dec 2026), so nothing is
+/// added to the exposure. A linear DNG (Apple ProRAW, merges, denoised copies) keeps its own profile, as does one with a
+/// gain table map (ProRAW's local tone mapping belongs to its embedded profile).
+fn camera_raw_base_dng(raw: &lightcraft_raw::RawImage, forced: Option<f64>) -> Option<CameraRawBase> {
+    if raw.cpp != 1 || raw.color.profile.gain_table_map.is_some() || !lightcraft_raw::color::has_matrix(&raw.color) {
+        return None;
+    }
+    let model = raw.metadata.model.as_deref()?;
+    let profile = adobe_standard_profile(raw.metadata.make.as_deref(), model)?;
+    Some(CameraRawBase { profile, exposure: forced.unwrap_or(0.0) + exposure_trial(), look: adobe_color_look() })
 }
 
 /// Camera Raw's base curve for a profile without a tone curve of its own (Adobe Standard), as the profile curve of
@@ -1015,13 +1197,35 @@ fn adobe_standard_white(make: Option<&str>, model: &str, color: &lightcraft_raw:
     let c = lightcraft_raw::ColorData {
         illuminant: found.color.illuminant,
         color_matrix: found.color.color_matrix,
-        camera_calibration: color.camera_calibration,
+        // (the unit's calibration, as Camera Raw reads it, when the raw's tags have none yet: [`unit_calibration`])
+        camera_calibration: match color.camera_calibration {
+            [None, None] => unit_calibration(model, color.kelvin_presets.as_ref(), || None).map_or([None, None], |m| [Some(m), Some(m)]),
+            own => own,
+        },
         analog_balance: color.analog_balance,
         as_shot_neutral: color.as_shot_neutral,
         as_shot_white_xy: color.as_shot_white_xy,
         ..Default::default()
     };
     Some(lightcraft_raw::color::as_shot_white_of(&c, wb_multipliers))
+}
+
+/// (LightCraft Classic) A DNG's colour tags as Camera Raw reads its white balance: Camera Raw takes its installed Adobe
+/// Standard profile of the camera over the file's own matrices (the DJI Air 2S's and the Pentax 645D's DNGs read
+/// 5450 K / +14 and 5300 K / +25 there, against 5161 K / -7 and 5397 K / +11 through their own; Dec 2026), keeping
+/// the file's neutral, analog balance and calibration. `None` when there is no such profile (Apple ProRAW).
+fn dng_adobe_standard(make: Option<&str>, model: &str, color: &lightcraft_raw::ColorData) -> Option<Box<lightcraft_raw::ColorData>> {
+    let found = adobe_standard_profile(make, model)?;
+    Some(Box::new(lightcraft_raw::ColorData {
+        illuminant: found.color.illuminant,
+        color_matrix: found.color.color_matrix,
+        forward_matrix: found.color.forward_matrix,
+        camera_calibration: color.camera_calibration,
+        analog_balance: color.analog_balance,
+        as_shot_neutral: color.as_shot_neutral,
+        as_shot_white_xy: color.as_shot_white_xy,
+        ..Default::default()
+    }))
 }
 
 /// The white balance a DNG of a raw's camera RGB (Photo Merge) declares so that it shows as its source does
@@ -1061,7 +1265,29 @@ impl WbScaleOf {
             None => None,
         };
         let covered = camera.is_some() || presets || adobe.is_some();
-        WbScaleOf { own_matrix, relative: fitted && !covered, legacy_relative: fitted && covered, scale_white, camera }
+        let kelvin_tags = (format == lightcraft_raw::RawFormat::Dng && own_matrix)
+            .then(|| meta.model.as_deref().and_then(|model| dng_adobe_standard(meta.make.as_deref(), model, color)))
+            .flatten();
+        let scale_white = match &kelvin_tags {
+            Some(tags) => Some(lightcraft_raw::color::as_shot_white_of(tags, wb_multipliers)),
+            None => scale_white,
+        };
+        WbScaleOf { own_matrix, relative: fitted && !covered, legacy_relative: fitted && covered, scale_white, camera, kelvin_tags }
+    }
+
+    /// This scale read through the file's own colour alone (a DNG developed with a camera profile chosen for it: the
+    /// profile's matrices are the colour, so they give the scale too).
+    pub(super) fn own_colour_only(self) -> Self {
+        match self.kelvin_tags {
+            Some(_) => WbScaleOf { kelvin_tags: None, scale_white: None, ..self },
+            None => self,
+        }
+    }
+
+    /// The colour tags a Kelvin-scale white names a camera neutral through, when they are not the file's own
+    /// (`lightcraft_pipeline::CameraColor::kelvin_tags`).
+    pub(super) fn kelvin_tags(&self) -> Option<&lightcraft_raw::ColorData> {
+        self.kelvin_tags.as_deref()
     }
 
     /// This scale (a raw's, with an imported camera profile's colour model) on the white-balance scale `own` (the
@@ -1090,12 +1316,14 @@ impl WbScaleOf {
     /// the measured matrices or the presets, else `own` (the white the file's own tags give). Whole numbers, as the
     /// catalog keeps them. A covered camera whose file names no white (no multipliers, or no presets) falls back to
     /// `own`, D65.
+    /// (LightCraft Classic) Read as Camera Raw reads it: the DNG SDK's temperature and tint
+    /// ([`lightcraft_color::dng_temp`]), the temperature on the Temperature slider's step and the tint whole.
     pub(super) fn as_shot(&self, own: lightcraft_color::Xy) -> (f64, f64) {
         if self.relative {
             return (6500.0, 0.0);
         }
-        let (t, tint) = xy_to_temp_tint(self.scale_white.unwrap_or(own));
-        (t.round(), tint.round())
+        let (t, tint) = lightcraft_color::dng_temp::xy_to_temp_tint(self.scale_white.unwrap_or(own));
+        (lightcraft_color::dng_temp::camera_raw_temperature(t), tint.round())
     }
 }
 
@@ -1416,10 +1644,171 @@ mod camera_raw_tests {
     }
 
     #[test]
+    fn a_canon_cr2_is_read_against_its_stated_white_as_dng_converter_writes_it() {
+        // Adobe DNG Converter 18 on EOS 80D CR2s: BaselineExposure log2((white − black) / (11892 − black)), to 0.01
+        assert_eq!(canon_cr2(0.0, 11892.0, 2048.0, 14338.0, 0.0), Some(0.32), "ISO 100..1250");
+        assert_eq!(canon_cr2(0.0, 11892.0, 512.0, 11892.0, 0.0), Some(0.0), "a white at the nominal one");
+        assert_eq!(canon_cr2(0.0, 11892.0, 2048.0, 10749.0, 0.0), Some(-0.18), "below it");
+        assert_eq!(canon_cr2(0.0, 11892.0, 512.0, 14338.0, 0.0), Some(0.28));
+        // the decoder raising the white to 16383 with the difference as the file's exposure gives the same value
+        let raised = ((16383.0 - 2048.0) / (14338.0 - 2048.0f64)).log2();
+        assert_eq!(canon_cr2(0.0, 11892.0, 2048.0, 16383.0, raised), Some(0.32));
+        // levels that make no sense: none
+        assert_eq!(canon_cr2(0.0, 11892.0, 14338.0, 14338.0, 0.0), None);
+        assert_eq!(canon_cr2(0.0, 1000.0, 2048.0, 14338.0, 0.0), None);
+        let row = camera_raw_exposure_of(Some("Canon"), "Canon EOS 80D").expect("the 80D is measured");
+        assert_eq!(row.cr2_white, Some(11892.0));
+        assert_eq!(camera_raw_exposure(Some("Canon"), "Canon EOS 80D", Some(3200), false), Some(0.0));
+        assert!(camera_raw_exposure_of(Some("Canon"), "Canon EOS R5m2").is_some_and(|r| r.cr2_white.is_none()), "CR3 bodies have no CR2 white");
+    }
+
+    #[test]
+    fn only_a_mosaic_dng_with_its_own_matrices_can_take_camera_raws_base() {
+        let raw = |cpp: usize, matrix: bool| {
+            let area = lightcraft_raw::Rect::new(0, 0, 2, 2);
+            let mut color = lightcraft_raw::ColorData::default();
+            if matrix {
+                color.color_matrix[0] = Some(lightcraft_raw::Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]));
+            }
+            lightcraft_raw::RawImage {
+                format: lightcraft_raw::RawFormat::Dng,
+                width: 2,
+                height: 2,
+                cpp,
+                data: lightcraft_raw::RawData::U16(vec![0; 4 * cpp]),
+                cfa: None,
+                bits: 14,
+                black: Default::default(),
+                white: vec![16383.0],
+                active_area: area,
+                crop: area,
+                orientation: Default::default(),
+                color,
+                wb_multipliers: None,
+                linearized: false,
+                pixel_aspect: 1.0,
+                opcodes: Default::default(),
+                metadata: lightcraft_raw::Metadata { make: Some("Canon".into()), model: Some("Canon EOS R5m2".into()), ..Default::default() },
+                lens_metadata: Default::default(),
+            }
+        };
+        // a linear DNG (ProRAW, merges, denoised copies) and one without colour matrices keep their own rendering,
+        // whatever profiles are installed
+        assert!(camera_raw_base_dng(&raw(3, true), None).is_none());
+        assert!(camera_raw_base_dng(&raw(1, false), None).is_none());
+        let unnamed = lightcraft_raw::RawImage { metadata: Default::default(), ..raw(1, true) };
+        assert!(camera_raw_base_dng(&unnamed, None).is_none(), "no model, no profile to look up");
+    }
+
+    #[test]
     fn the_base_curve_rises_to_white() {
         assert!(CAMERA_RAW_BASE.windows(2).all(|w| w[1] >= w[0]));
         assert!(CAMERA_RAW_BASE[0] >= 0.0 && CAMERA_RAW_BASE[127] > 0.999 && CAMERA_RAW_BASE[127] <= 1.0);
         let tone = camera_raw_tone(0.4, &[[0.18; 3]; 16], None).expect("a tone");
         assert_eq!(tone.look_curve(), Some(&[[0.0, 0.0], [1.0, 1.0]][..]), "no look installed: an identity curve, still Camera Raw's chain");
+    }
+}
+
+#[cfg(test)]
+mod unit_calibration_tests {
+    use super::*;
+    use lightcraft_raw::kelvin_presets::KelvinPresets;
+
+    fn canon(daylight: [f32; 4]) -> KelvinPresets {
+        let [r, g, _, b] = daylight;
+        let (r, b) = (r / g, b / g);
+        KelvinPresets::new([(3200.0, [r * 0.7, 1.0, b * 1.5]), (5200.0, [r, 1.0, b]), (7000.0, [r * 1.2, 1.0, b * 0.8])]).expect("presets")
+    }
+
+    fn fujifilm(d65_grb: [f32; 3]) -> KelvinPresets {
+        let [g, r, b] = d65_grb;
+        KelvinPresets::from_neutral_pair([1.2, 1.0, 2.8], [r / g, 1.0, b / g]).expect("presets")
+    }
+
+    fn diag(m: lightcraft_color::Mat3) -> [f64; 3] {
+        [m.0[0][0], m.0[1][1], m.0[2][2]]
+    }
+
+    /// The calibration Camera Raw gives each unit, from the unit's own preset, is what Adobe DNG Converter wrote into
+    /// these units' DNGs (`CameraCalibration1`, rounded to 4 places as it writes them; Dec 2026).
+    #[test]
+    fn canon_and_fujifilm_units_calibrate_as_adobe_dng_converter_does() {
+        for (model, presets, want) in [
+            ("Canon EOS R5m2", canon([1913.0, 1024.0, 1024.0, 1603.0]), [1.0037, 1.0, 0.9838]),
+            ("Canon EOS R5 C", canon([1978.0, 1024.0, 1024.0, 1820.0]), [0.9965, 1.0, 1.0511]),
+            ("X-T30 II", fujifilm([302.0, 616.0, 504.0]), [1.0179, 1.0, 0.9425]),
+            ("X100VI", fujifilm([302.0, 605.0, 487.0]), [1.0165, 1.0, 1.0246]),
+        ] {
+            let got = diag(unit_calibration(model, Some(&presets), || None).unwrap_or_else(|| panic!("{model}: a calibration")));
+            for i in 0..3 {
+                assert!((got[i] - want[i]).abs() < 1.5e-3, "{model}: {got:?} against {want:?}");
+            }
+        }
+    }
+
+    /// Two EOS R7 units (their presets as the raws carry them): red by the Fluorescent preset, blue by Daylight, as
+    /// DNG Converter wrote them.
+    #[test]
+    fn eos_r7_units_calibrate_red_by_fluorescent_and_blue_by_daylight() {
+        for (daylight, fluorescent, want) in [
+            ([1799.0, 1024.0, 1024.0, 1570.0], [1522.0, 1024.0, 1024.0, 2241.0], [1.0139, 1.0, 0.9822]),
+            ([1783.0, 1024.0, 1024.0, 1618.0], [1511.0, 1024.0, 1024.0, 2294.0], [1.0213, 1.0, 0.9530]),
+        ] {
+            let [r, g, _, b] = fluorescent;
+            let got = diag(unit_calibration("Canon EOS R7", Some(&canon(daylight)), || Some([r / g, 1.0, b / g])).expect("a calibration"));
+            for i in 0..3 {
+                assert!((got[i] - want[i]).abs() < 1e-4, "{got:?} against {want:?}");
+            }
+        }
+        // (no Fluorescent preset: red by Daylight, as before)
+        let got = diag(unit_calibration("Canon EOS R7", Some(&canon([1799.0, 1024.0, 1024.0, 1570.0])), || None).expect("a calibration"));
+        assert!((got[0] - 1.779_8 * 1024.0 / 1799.0).abs() < 1e-9 && (got[2] - 0.9822).abs() < 1e-4, "{got:?}");
+    }
+
+    /// The Fluorescent record is found by the run of stated temperatures before it, wherever the colour data sits.
+    #[test]
+    fn a_canon_fluorescent_preset_is_found_in_the_raw() {
+        let records: [u16; 25] = [
+            1799, 1024, 1024, 1570, 5200, 2097, 1024, 1024, 1339, 7000, 1942, 1024, 1024, 1450, 6000, 1241, 1024, 1024, 2383, 3200, 1522,
+            1024, 1024, 2241, 3723,
+        ];
+        let mut bytes = vec![7u8; 1001];
+        bytes.extend(records.iter().flat_map(|w| w.to_le_bytes()));
+        bytes.extend([0u8; 64]);
+        let got = canon_fluorescent(&bytes).expect("found");
+        assert!((got[0] - 1522.0 / 1024.0).abs() < 1e-9 && got[1] == 1.0 && (got[2] - 2241.0 / 1024.0).abs() < 1e-9);
+        let twice = [bytes.clone(), bytes].concat();
+        assert_eq!(canon_fluorescent(&twice), None, "two runs: ambiguous");
+        assert_eq!(canon_fluorescent(&[0u8; 200]), None);
+    }
+
+    #[test]
+    fn no_calibration_outside_camera_raws_range_or_for_an_unknown_body() {
+        // (a unit whose preset is a third off the body's: Camera Raw uses none)
+        assert_eq!(unit_calibration("Canon EOS R5m2", Some(&canon([1300.0, 1024.0, 1024.0, 1603.0])), || None), None);
+        assert_eq!(unit_calibration("Canon EOS R50 V", Some(&canon([1913.0, 1024.0, 1024.0, 1603.0])), || None), None);
+        assert_eq!(unit_calibration("Canon EOS R5m2", None, || None), None);
+        // (a Canon body's presets have no D65 pair, a Fujifilm body's no 5200 K point)
+        assert_eq!(unit_calibration("X-T30 II", Some(&canon([1913.0, 1024.0, 1024.0, 1603.0])), || None), None);
+    }
+
+    /// A DNG of a product named with its camera model in brackets finds that profile, v2 first; another make's does not.
+    #[test]
+    fn a_profile_named_with_the_model_in_brackets_is_found() {
+        let listing: std::collections::HashMap<String, std::path::PathBuf> = [
+            "dji air 2s (fc3411) adobe standard.dcp",
+            "dji mini 2 (fc7303) adobe standard.dcp",
+            "dji mini 2 (fc7303) adobe standard v2.dcp",
+            "leica q (typ 116) adobe standard.dcp",
+        ]
+        .into_iter()
+        .map(|n| (n.to_string(), std::path::PathBuf::from(n)))
+        .collect();
+        let found = |make, model| bracketed_profile(&listing, make, model).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(found(Some("DJI"), "FC3411").as_deref(), Some("dji air 2s (fc3411) adobe standard.dcp"));
+        assert_eq!(found(Some("DJI"), "FC7303").as_deref(), Some("dji mini 2 (fc7303) adobe standard v2.dcp"));
+        assert_eq!(found(Some("Hasselblad"), "FC3411"), None, "another make");
+        assert_eq!(found(Some("DJI"), "FC9999"), None);
+        assert_eq!(found(Some("DJI"), ""), None);
     }
 }

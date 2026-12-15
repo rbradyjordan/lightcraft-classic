@@ -1636,6 +1636,7 @@ fn smart_previews_keep_the_decoder_facts_offline_edits_need() {
             ..Default::default()
         },
         developed_for: lightcraft_color::Xy { x: 0.32, y: 0.35 },
+        kelvin_tags: None,
     };
     let mut mattes = Mattes::default();
     mattes.push(

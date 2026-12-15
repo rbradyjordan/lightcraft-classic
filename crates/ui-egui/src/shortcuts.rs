@@ -924,7 +924,8 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
     // LightCraft Classic: in Develop `+` / `-` (Shift: further) move the chosen Basic setting
     if matches!(id, "view.thumbSizeUp" | "view.thumbSizeDown") {
         let big = params.get("classicBig").and_then(serde_json::Value::as_bool).unwrap_or(false) || ctx.input(|i| i.modifiers.shift);
-        if crate::classic::keys::nudge_setting(app, id == "view.thumbSizeUp", big) {
+        let fine = params.get("classicFine").and_then(serde_json::Value::as_bool).unwrap_or(false) || ctx.input(|i| i.modifiers.alt);
+        if crate::classic::keys::nudge_setting(app, id == "view.thumbSizeUp", big, fine) {
             return;
         }
     }
@@ -979,7 +980,8 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     // LightCraft Classic: B (Quick Collection) everywhere, ⌘N by module, `=` / `-` in Develop
     if (f == "album.toggleTarget" && crate::classic::keys::quick_key(app, ctx))
         || crate::classic::keys::cmd_n_skipped(app, f)
-        || (matches!(f, "view.thumbSizeUp" | "view.thumbSizeDown") && crate::classic::keys::nudge_setting(app, f == "view.thumbSizeUp", false))
+        || (matches!(f, "view.thumbSizeUp" | "view.thumbSizeDown")
+            && crate::classic::keys::nudge_setting(app, f == "view.thumbSizeUp", ctx.input(|i| i.modifiers.shift), ctx.input(|i| i.modifiers.alt)))
     {
         return;
     }

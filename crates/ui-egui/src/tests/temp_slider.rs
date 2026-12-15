@@ -1,6 +1,6 @@
-//! Headless tests of the Temp slider's scale: the Kelvin temperature of a raw follows Lightroom's track
-//! (2000–7000 K on the left half, logarithmic up to 50000 K on the right); the relative temperature of a
-//! rendered photo and every other slider stay linear.
+//! Headless tests of the Temp slider's scale: the Kelvin temperature of a raw follows Lightroom Classic's track
+//! (`lightcraft_develop::controls::KELVIN_TRACK`: 50 K a position up to 7900 K, then 100, 250 and 1000 K, 7000 K in
+//! the middle); the relative temperature of a rendered photo and every other slider stay linear.
 
 use std::time::Duration;
 
@@ -61,12 +61,12 @@ fn set(h: &mut Headless, control: &str, value: f64) {
     h.settle(SETTLE);
 }
 
-/// The thumb sits where Lightroom puts it (within 1 % of the model fitted to Lightroom's positions), clicking or
+/// The thumb sits where Lightroom puts it (within 1 % of Lightroom Classic's track), clicking or
 /// dragging to the middle of the track gives 7000 K, and the far end is still 50000 K.
 #[test]
 fn the_kelvin_temp_slider_has_lightrooms_scale() {
     let mut h = edit_panel(true);
-    for (kelvin, model) in [(3650.0, 0.165), (5400.0, 0.34), (7000.0, 0.5), (15000.0, 0.79), (20000.0, 0.849)] {
+    for (kelvin, model) in [(3650.0, 0.165), (5400.0, 0.34), (7000.0, 0.5), (7900.0, 0.59), (10000.0, 0.695), (15000.0, 0.795), (20000.0, 0.85)] {
         set(&mut h, "wb.temp", kelvin);
         assert_eq!(develop(&h).wb.temp, kelvin);
         let at = thumb(&h, "wb.temp");

@@ -12,30 +12,27 @@
 //! "camera RGB ≈ linear sRGB" model and are flagged with `matrix_is_fallback`.
 
 use super::{ColorData, Mat3, RawImage};
-use craft_color_transform::{D50, D65, REC2020, SRGB, Xy, bradford, cct};
+use craft_color_transform::{D50, D65, REC2020, SRGB, Xy, bradford};
 use craft_raw::Matrix3;
 use serde::{Deserialize, Serialize};
 
 /// Correlated colour temperature (K) of an Exif `LightSource` / DNG `CalibrationIlluminant` code.
+///
+/// LightCraft Classic: the DNG SDK's values (`dng_camera_profile`'s illuminant temperatures), the ones Camera Raw
+/// weighs a profile's two calibrations by: A 2850 K, D65 6500 K, a fluorescent the middle of its range.
 pub fn illuminant_temperature(code: u16) -> Option<f64> {
     Some(match code {
-        1 | 4 | 9 => 5500.0,
-        2 | 14 => 4150.0,
-        3 => 2850.0,
-        10 => 6500.0,
-        11 => 7500.0,
-        12 => 6430.0,
-        13 => 5000.0,
-        15 => 3450.0,
-        16 => 2940.0,
-        17 => 2856.0,
-        18 => 4874.0,
-        19 => 6774.0,
-        20 => 5503.0,
-        21 => 6504.0,
-        22 => 7504.0,
-        23 => 5003.0,
+        3 | 17 => 2850.0,
         24 => 3200.0,
+        23 => 5000.0,
+        1 | 4 | 9 | 18 | 20 => 5500.0,
+        10 | 19 | 21 => 6500.0,
+        11 | 22 => 7500.0,
+        12 => 6400.0,
+        13 => 5050.0,
+        2 | 14 => 4150.0,
+        15 => 3525.0,
+        16 => 2925.0,
         _ => return None,
     })
 }
@@ -51,9 +48,10 @@ fn lerp(a: &Mat3, b: &Mat3, g: f64) -> Mat3 {
 }
 
 /// Weight of calibration 1 for white `xy` (1 = use matrix 1 only).
+/// (LightCraft Classic: the white's temperature as the DNG SDK reads it, `crate::dng_temp`)
 pub fn illuminant_weight(color: &ColorData, white: Xy) -> f64 {
-    let t = cct::xy_to_temp_tint(white).0;
-    let (t1, t2) = (illuminant_temperature(color.illuminant[0]).unwrap_or(2856.0), illuminant_temperature(color.illuminant[1]).unwrap_or(6504.0));
+    let t = crate::dng_temp::xy_to_temp_tint(white).0;
+    let (t1, t2) = (illuminant_temperature(color.illuminant[0]).unwrap_or(2850.0), illuminant_temperature(color.illuminant[1]).unwrap_or(6500.0));
     if (t1 - t2).abs() < 1.0 {
         return 1.0;
     }
@@ -107,23 +105,29 @@ pub fn wb_multipliers(color: &ColorData, white: Xy) -> [f64; 3] {
 }
 
 /// Convert a camera neutral to a white xy (DNG spec iteration: xy → XYZtoCamera(xy) → xy until stable).
+///
+/// LightCraft Classic: `dng_color_spec::NeutralToXY` step for step: from D50, at most 30 passes, done when x and y
+/// together move less than 1e-7, and the mean of the last two when it never settles (a two-value oscillation).
 pub fn neutral_to_xy(color: &ColorData, neutral: [f64; 3]) -> Xy {
-    let mut xy = D50;
-    for _ in 0..50 {
-        let Some(inv) = xyz_to_camera(color, xy).inverse() else { return xy };
-        let xyz = inv.apply(neutral);
-        let Some(next) = Xy::from_xyz(xyz) else { return xy };
+    const PASSES: usize = 30;
+    let mut last = D50;
+    for pass in 0..PASSES {
+        let Some(inv) = xyz_to_camera(color, last).inverse() else { return last };
+        let Some(mut next) = Xy::from_xyz(inv.apply(neutral)) else { return last };
         if !(next.x.is_finite() && next.y.is_finite()) || next.y <= 0.0 {
-            return xy;
+            return last;
         }
-        let next = Xy::new(next.x.clamp(0.1, 0.7), next.y.clamp(0.1, 0.7));
-        let done = (next.x - xy.x).abs() < 1e-9 && (next.y - xy.y).abs() < 1e-9;
-        xy = next;
-        if done {
-            break;
+        // (kept inside the chromaticities a white can have, so a broken neutral cannot run off)
+        next = Xy::new(next.x.clamp(0.05, 0.8), next.y.clamp(0.05, 0.8));
+        if (next.x - last.x).abs() + (next.y - last.y).abs() < 1e-7 {
+            return next;
         }
+        if pass == PASSES - 1 {
+            next = Xy::new((last.x + next.x) * 0.5, (last.y + next.y) * 0.5);
+        }
+        last = next;
     }
-    xy
+    last
 }
 
 /// The as-shot white point: `AsShotWhiteXY`, `AsShotNeutral`, vendor multipliers, else D65.
@@ -259,6 +263,7 @@ pub fn grey_world(img: &crate::raster::Rgb32f) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_color_transform::cct;
 
     /// A plausible camera: XYZ → camera matrix (rows sum to something sensible), invertible.
     fn cam_a() -> Matrix3 {
@@ -333,7 +338,8 @@ mod tests {
         assert_eq!(illuminant_weight(&color, cct::temp_tint_to_xy(10000.0, 0.0)), 0.0);
         let mid = cct::temp_tint_to_xy(4000.0, 0.0);
         let g = illuminant_weight(&color, mid);
-        let expect = (1.0 / 4000.0 - 1.0 / 6504.0) / (1.0 / 2856.0 - 1.0 / 6504.0);
+        // (the DNG SDK's temperatures of A and D65: 2850 K and 6500 K)
+        let expect = (1.0 / 4000.0 - 1.0 / 6500.0) / (1.0 / 2850.0 - 1.0 / 6500.0);
         assert!((g - expect).abs() < 0.02, "{g} vs {expect}");
         let m = xyz_to_camera(&color, mid);
         let l = lerp(&Mat3(cam_a()), &Mat3(cam_b()), g);
@@ -412,8 +418,11 @@ mod tests {
 
     #[test]
     fn illuminant_codes() {
-        assert_eq!(illuminant_temperature(21), Some(6504.0));
-        assert_eq!(illuminant_temperature(17), Some(2856.0));
+        // (the DNG SDK's temperatures for the codes, which its matrix interpolation uses)
+        assert_eq!(illuminant_temperature(21), Some(6500.0));
+        assert_eq!(illuminant_temperature(17), Some(2850.0));
+        assert_eq!(illuminant_temperature(23), Some(5000.0));
+        assert_eq!(illuminant_temperature(4), Some(5500.0));
         assert_eq!(illuminant_temperature(0), None);
         assert_eq!(illuminant_temperature(255), None);
     }

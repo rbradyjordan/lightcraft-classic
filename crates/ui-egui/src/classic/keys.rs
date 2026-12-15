@@ -303,9 +303,10 @@ pub(crate) fn step_setting(app: &mut LightcraftApp, step: i32) -> Result<Value, 
     Ok(json!({"setting": id}))
 }
 
-/// `=` / `-` (with Shift: five steps) in Develop: move the chosen Basic setting (Exposure when none is chosen yet).
-/// Whether the key was used.
-pub(crate) fn nudge_setting(app: &mut LightcraftApp, up: bool, big: bool) -> bool {
+/// `=` / `-` in Develop: move the chosen Basic setting (Exposure when none is chosen yet) by Lightroom Classic's
+/// amount, Shift (`big`) its larger one and Option (`fine`) its smaller one (`widgets::lrc_key_steps`: Contrast 5,
+/// 20 and 1; Exposure 0.10, 0.33 and 0.02; Temp 50, 200 and 5 K). Whether the key was used.
+pub(crate) fn nudge_setting(app: &mut LightcraftApp, up: bool, big: bool, fine: bool) -> bool {
     if !basic_live(app) {
         return false;
     }
@@ -319,8 +320,9 @@ pub(crate) fn nudge_setting(app: &mut LightcraftApp, up: bool, big: bool) -> boo
     };
     let (Some(active), Some(spec)) = (app.session.active(), lightcraft_develop::controls::find(id)) else { return true };
     let Some(now) = app.session.develop_of(active).and_then(|d| lightcraft_develop::controls::get(&d, id)) else { return true };
-    let steps = if big { 5.0 } else { 1.0 } * if up { 1.0 } else { -1.0 };
-    let delta = crate::widgets::nudged(spec, now, steps) - now;
+    let amount = crate::widgets::key_steps(spec, true, big, fine).unwrap_or(1);
+    let steps = f64::from(amount) * if up { 1.0 } else { -1.0 };
+    let delta = crate::widgets::nudged_by(spec, now, steps, true) - now;
     if delta.abs() > 1e-9 {
         let _ = app.run("develop.adjust", json!({"control": id, "delta": delta}));
     }

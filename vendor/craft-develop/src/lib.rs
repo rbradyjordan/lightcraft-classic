@@ -9,6 +9,8 @@ pub mod color;
 pub mod colorops;
 pub mod crystal;
 pub mod curve;
+// LightCraft Classic: Camera Raw's temperature and tint (the DNG SDK's Robertson lines)
+pub mod dng_temp;
 pub mod finish;
 pub mod inpaint;
 pub mod light_v3;

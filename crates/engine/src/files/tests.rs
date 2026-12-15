@@ -88,8 +88,8 @@ fn white_balance_scale_follows_the_files_matrices_then_the_cameras() {
     let bare = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), None, &meta("SONY", "ILCE-7M3"));
     assert!(bare.legacy_relative && bare.scale_white.is_none());
     assert_eq!(bare.as_shot(d65), {
-        let (t, tint) = xy_to_temp_tint(d65);
-        (t.round(), tint.round())
+        let (t, tint) = lightcraft_color::dng_temp::xy_to_temp_tint(d65);
+        (lightcraft_color::dng_temp::camera_raw_temperature(t), tint.round())
     });
     // a camera without measured matrices: relative, whatever the multipliers
     let a7m2 = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "ILCE-7M2"));
@@ -139,7 +139,7 @@ fn white_balance_scale_follows_the_files_matrices_then_the_cameras() {
     // JPEG-fitted look applies
     let d60 = WbScaleOf::new(RawFormat::Crw, &ColorData::default(), Some([2.362, 1.0, 1.298]), &meta("Canon", "Canon EOS D60"));
     assert!(!d60.own_matrix && !d60.relative && d60.legacy_relative && d60.scale_white.is_some());
-    let ((t, tint), (t50, tint50)) = (d60.as_shot(d65), xy_to_temp_tint(lightcraft_color::D50));
+    let ((t, tint), (t50, tint50)) = (d60.as_shot(d65), lightcraft_color::dng_temp::xy_to_temp_tint(lightcraft_color::D50));
     assert!((t - t50).abs() < 50.0 && (tint - tint50).abs() < 2.0, "{t} {tint} vs D50 {t50} {tint50}");
     assert!(!lightcraft_catalog::relative_wb_camera("CRW", "Canon Canon EOS D60"));
     let crw = WbScaleOf::new(RawFormat::Crw, &ColorData::default(), mul, &meta("Canon", "Canon EOS 10D"));

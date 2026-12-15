@@ -86,9 +86,30 @@ pub struct CameraColor {
     pub tags: lightcraft_raw::ColorData,
     /// The white the source pixels were developed for.
     pub developed_for: lightcraft_color::Xy,
+    /// (LightCraft Classic) The tags a Kelvin-scale white is read through when they are not `tags` (a DNG whose
+    /// camera has an Adobe Standard profile, which Camera Raw reads its white balance through): a white on the scale
+    /// is the camera neutral these give it, and that neutral's white through `tags` is what the render balances for.
+    #[serde(default)]
+    pub kelvin_tags: Option<Box<lightcraft_raw::ColorData>>,
 }
 
 impl CameraColor {
+    /// A white on the Kelvin scale as a white of `tags` (the same camera neutral).
+    pub fn own_white(&self, kelvin: lightcraft_color::Xy) -> lightcraft_color::Xy {
+        match &self.kelvin_tags {
+            Some(k) => lightcraft_raw::color::neutral_to_xy(&self.tags, lightcraft_raw::color::camera_neutral(k, kelvin)),
+            None => kelvin,
+        }
+    }
+
+    /// A white of `tags` as a white on the Kelvin scale (inverse of [`Self::own_white`]).
+    pub fn kelvin_white(&self, own: lightcraft_color::Xy) -> lightcraft_color::Xy {
+        match &self.kelvin_tags {
+            Some(k) => lightcraft_raw::color::neutral_to_xy(k, lightcraft_raw::color::camera_neutral(&self.tags, own)),
+            None => own,
+        }
+    }
+
     /// Retained camera model and heap tables, including spare vector capacity. Charge shared
     /// models conservatively to each cached source so independent decodes cannot evade eviction.
     pub fn bytes(&self) -> usize {
@@ -104,6 +125,7 @@ impl CameraColor {
             .saturating_add(p.tone_curve.as_ref().map_or(0, |t| t.points.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>())))
             .saturating_add(p.gain_table_map.as_ref().map_or(0, |m| m.gains.capacity().saturating_mul(std::mem::size_of::<f32>())))
             .saturating_add(self.tags.kelvin_presets.as_ref().map_or(0, |p| p.bytes()))
+            .saturating_add(self.kelvin_tags.as_ref().map_or(0, |_| std::mem::size_of::<lightcraft_raw::ColorData>()))
     }
 }
 

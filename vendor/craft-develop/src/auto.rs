@@ -173,14 +173,19 @@ pub fn auto_wb_with(src: &Rgb32f, info: &WbSource, neutral_white: Option<&dyn Fn
     let seen = match neutral_white.filter(|_| info.raw && !info.relative_wb).and_then(|f| f(avg)) {
         Some(white) => white,
         None => {
-            let shot = craft_color_transform::cct::temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint);
+            // (LightCraft Classic: a raw's Kelvin scale is Camera Raw's, `crate::dng_temp`)
+            let shot = if info.raw && !info.relative_wb {
+                crate::local::kelvin_xy(info.as_shot_temp, info.as_shot_tint)
+            } else {
+                craft_color_transform::cct::temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint)
+            };
             let Some(white) = Xy::from_xyz(bradford(REC2020.white, shot).apply(REC2020.to_xyz().apply(avg))) else {
                 return (info.as_shot_temp, info.as_shot_tint);
             };
             white
         }
     };
-    let (t, tint) = xy_to_temp_tint(seen);
+    let (t, tint) = if info.raw && !info.relative_wb { crate::local::kelvin_of(seen) } else { xy_to_temp_tint(seen) };
     (t.clamp(2000.0, 50000.0).round(), tint.clamp(-150.0, 150.0).round())
 }
 

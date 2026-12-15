@@ -67,7 +67,7 @@ fn camera_color_with_spare_tables() -> lightcraft_pipeline::CameraColor {
     let mut tags = lightcraft_raw::ColorData::default();
     tags.profile.hue_sat_map = [Some(table()), Some(table())];
     tags.profile.look_table = Some(table());
-    lightcraft_pipeline::CameraColor { tags, developed_for: lightcraft_color::D65 }
+    lightcraft_pipeline::CameraColor { tags, developed_for: lightcraft_color::D65, kelvin_tags: None }
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn retained_camera_color_and_local_tone_count_gain_capacity() {
             gains,
         }
     };
-    let mut color = lightcraft_pipeline::CameraColor { tags: lightcraft_raw::ColorData::default(), developed_for: lightcraft_color::D65 };
+    let mut color = lightcraft_pipeline::CameraColor { tags: lightcraft_raw::ColorData::default(), developed_for: lightcraft_color::D65, kelvin_tags: None };
     color.tags.profile.gain_table_map = Some(map());
     let mut source = DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(SourceInfo::default()));
     let before = source.bytes();

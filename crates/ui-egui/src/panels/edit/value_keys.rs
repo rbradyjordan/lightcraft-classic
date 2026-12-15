@@ -1,4 +1,5 @@
-//! Arrow keys while the pointer rests on an enabled Develop value readout (`sliderValue:*`) in the Edit panel:
+//! Arrow keys while the pointer rests on an enabled Develop value readout (`sliderValue:*`) in the Edit panel (under
+//! the Classic shell: anywhere on the row, with Lightroom Classic's amounts and Option for a fine one):
 //! Up/Down (Shift: five) nudge that value, wherever the keyboard focus is, and Left/Right keep navigating the
 //! photos instead of moving a focused slider. Without a hovered readout the keys keep their usual owners.
 //!
@@ -46,9 +47,21 @@ fn available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
         && !(app.ui.dragging_control.is_some() && ctx.input(|input| input.pointer.any_down()))
 }
 
+/// How far left of a Classic row's track its name reaches (the row gives the name at most 92 pt, `widgets::slider`).
+const ROW_NAME_W: f32 = 92.0;
+
 /// A Develop control's readout: a control spec, or one of the white balance rows that have none.
 fn develop_control(name: &str) -> bool {
-    controls::find(name).is_some() || matches!(name, "wb.tempRel" | "wb.tintRel")
+    control_spec(name).is_some()
+}
+
+/// The spec of a Develop control's row: the white balance rows of rendered photos have their own.
+fn control_spec(name: &str) -> Option<&'static lightcraft_develop::ControlSpec> {
+    match name {
+        "wb.tempRel" => Some(&super::sliders::REL_TEMP),
+        "wb.tintRel" => Some(&super::sliders::REL_TINT),
+        _ => controls::find(name),
+    }
 }
 
 /// Runs first among the Edit panel's key hooks (see `edit::prepare_keys`). A nudge belongs to this one host pass.
@@ -76,22 +89,39 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
         }
     }
     let Some(pos) = pointer else { return };
+    // LightCraft Classic: as in Lightroom Classic, the pointer anywhere on a slider's row (its name, track or value)
+    // takes Up and Down, with Lightroom's amounts and Option for the fine one (`widgets::key_steps`)
+    // (the input hooks run before the shell draws, so they ask whether the shell is on, not whether rows are compact)
+    let classic = crate::classic::shell_on_in(ctx);
     let hovered = app.widget_hits.iter().rev().find_map(|(id, hit)| {
-        let name = id.strip_prefix("sliderValue:")?;
+        let name = id.strip_prefix("sliderValue:").or_else(|| if classic { id.strip_prefix("slider:") } else { None })?;
         (develop_control(name) && hit.enabled && crate::control::widget_target_visible(ctx, Some(*hit), pos)).then_some(name)
     });
+    // the row's name, left of its track, registers no target of its own
+    let hovered = hovered.or_else(|| {
+        if !classic {
+            return None;
+        }
+        app.widget_hits.iter().rev().find_map(|(id, hit)| {
+            let name = id.strip_prefix("slider:")?;
+            let track = ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |to_global| to_global * hit.interact_rect);
+            let label = egui::Rect::from_min_max(egui::pos2(track.left() - ROW_NAME_W, track.top()), egui::pos2(track.left(), track.bottom()));
+            (develop_control(name) && hit.enabled && label.contains(pos) && ctx.layer_id_at(pos) == Some(hit.layer_id)).then_some(name)
+        })
+    });
     let Some(control) = hovered else { return };
+    let Some(spec) = control_spec(control) else { return };
     let mut steps = 0i32;
     let mut horizontal = Vec::new();
     raw.events.retain(|event| {
         let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
         match key {
             egui::Key::ArrowUp | egui::Key::ArrowDown => {
-                if modifiers.command || modifiers.ctrl || modifiers.alt {
+                if modifiers.command || modifiers.ctrl {
                     return true;
                 }
+                let Some(amount) = crate::widgets::key_steps(spec, classic, modifiers.shift, modifiers.alt) else { return true };
                 if *pressed {
-                    let amount = if modifiers.shift { 5 } else { 1 };
                     steps = steps.saturating_add(if *key == egui::Key::ArrowUp { amount } else { -amount });
                 }
                 false

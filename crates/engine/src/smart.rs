@@ -106,7 +106,11 @@ pub const SOURCE_VERSION: u32 = 1 + CLASSIC_SOURCE * 1000;
 /// Canon base before it had no bump here.
 /// 2: the white balance each camera on Camera Raw's base is stored with is classified per camera (Fujifilm and the
 /// others no longer keep relative white balance in the stored source), so proxies stamped at 1 are rebuilt.
-const CLASSIC_SOURCE: u32 = 2;
+/// 3: white balance and colour as Camera Raw reads them (Dec 14 2026, `CLASSIC_RENDER` 14 and 15): Canon and Fujifilm
+/// units calibrated, the DNG SDK's illuminant temperatures and temperature / tint (the stored As Shot facts), the DNG
+/// Kelvin scale through Adobe Standard (`CameraColor::kelvin_tags`), and mosaic DNGs, the EOS 80D's CR2s and the EOS
+/// R6 Mark II decoded on Camera Raw's base.
+const CLASSIC_SOURCE: u32 = 3;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";

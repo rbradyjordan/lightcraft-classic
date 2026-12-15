@@ -110,14 +110,17 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
         focused.as_ref().and_then(|rec| (0..NUMERIC.len()).find(|&index| tracks[index] == Some(rec.stop.id) && visible(index).is_some()))
     });
     let Some(index) = target else { return };
+    let classic = crate::classic::shell_on_in(ctx);
+    let key_spec = spec(NUMERIC[index]);
     let mut steps = 0i32;
     raw.events.retain(|event| {
         let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
-        if modifiers.command || modifiers.ctrl || modifiers.alt || !matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown) {
+        if modifiers.command || modifiers.ctrl || !matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown) {
             return true;
         }
+        // LightCraft Classic: Lightroom Classic's amounts, Option the fine one (`widgets::key_steps`)
+        let Some(amount) = key_spec.and_then(|spec| crate::widgets::key_steps(spec, classic, modifiers.shift, modifiers.alt)) else { return true };
         if *pressed {
-            let amount = if modifiers.shift { 5 } else { 1 };
             steps = steps.saturating_add(if *key == egui::Key::ArrowUp { amount } else { -amount });
         }
         false
@@ -159,7 +162,7 @@ pub(super) fn apply_pending(app: &mut LightcraftApp, ctx: &egui::Context) {
         } else {
             controls::get(&settings, id).unwrap_or(spec.default)
         };
-        let after = crate::widgets::nudged(spec, before, f64::from(steps));
+        let after = crate::widgets::nudged_by(spec, before, f64::from(steps), crate::classic::shell_on_in(ctx));
         if after == before {
             continue;
         }

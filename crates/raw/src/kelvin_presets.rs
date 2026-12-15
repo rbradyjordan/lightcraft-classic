@@ -126,6 +126,17 @@ fn locus_uv(t: f64) -> (f64, f64) {
 }
 
 impl KelvinPresets {
+    /// The presets as (Kelvin, multipliers with green = 1), ascending in Kelvin (for a neutral pair, the line between
+    /// its two at five temperatures).
+    pub fn points(&self) -> &[(f32, [f32; 3])] {
+        &self.points
+    }
+
+    /// The Illuminant A and D65 multipliers (green = 1) of [`Self::from_neutral_pair`].
+    pub fn neutral_pair(&self) -> Option<[[f32; 3]; 2]> {
+        self.pair
+    }
+
     /// Heap storage retained by the calibrated temperature/multiplier points.
     pub fn bytes(&self) -> usize {
         self.points.capacity().saturating_mul(std::mem::size_of::<(f32, [f32; 3])>())
@@ -254,10 +265,12 @@ impl KelvinPresets {
         Some((t, tint.clamp(-MAX_TINT, MAX_TINT)))
     }
 
-    /// The as-shot white of a file through its presets: [`Self::temp_tint`] of its multipliers as a chromaticity.
+    /// The as-shot white of a file through its presets: [`Self::temp_tint`] of its multipliers as a chromaticity
+    /// (LightCraft Classic: on the raw Kelvin scale's locus, [`lightcraft_color::dng_temp`], so it reads back as the
+    /// presets' temperature).
     pub fn as_shot_white(&self, wb_multipliers: Option<[f32; 3]>) -> Option<Xy> {
         let (t, tint) = self.temp_tint(wb_multipliers?)?;
-        Some(cct::temp_tint_to_xy(t, tint))
+        Some(lightcraft_color::dng_temp::temp_tint_to_xy(t, tint))
     }
 }
 

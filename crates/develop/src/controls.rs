@@ -108,43 +108,52 @@ impl ControlSpec {
         if v > 0.0 && self.min < 0.0 { format!("+{s}") } else { s }
     }
     /// Where `v` sits on the slider track, from 0 (left end) to 1 (right end). Linear, except for the Kelvin
-    /// temperature, which follows Lightroom's scale: 2000–7000 K fill the left half evenly (100 K per 1 %), and
-    /// the right half grows logarithmically up to 50000 K, so everyday temperatures aren't crowded into the
-    /// left sixth of the track. The relative temperature of rendered files (−100…+100, already in mireds) stays
-    /// linear.
+    /// temperature, which follows Lightroom Classic's track: [`KELVIN_TRACK`], straight lines between knots over 200
+    /// positions (50 K a position up to 7900 K, then 100, 250 and 1000 K). The relative temperature of rendered files
+    /// (−100…+100, already in mireds) stays linear.
     pub fn position(&self, v: f64) -> f64 {
         let v = self.clamp(v);
-        let p = match self.kelvin_scale() {
-            Some((centre, right)) if v > centre => 0.5 + 0.5 * (1.0 + (v - centre) / KELVIN_KNEE).ln() / right,
-            Some((centre, _)) => 0.5 * (v - self.min) / (centre - self.min),
-            None => (v - self.min) / (self.max - self.min).max(1e-9),
-        };
+        let p = if self.kelvin_scale() { kelvin_position(v) } else { (v - self.min) / (self.max - self.min).max(1e-9) };
         if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
     }
     /// The value at track position `p` (0…1): the inverse of [`ControlSpec::position`], not yet on the steps.
     pub fn value_at(&self, p: f64) -> f64 {
         let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
-        let v = match self.kelvin_scale() {
-            Some(_) if p >= 1.0 => self.max,
-            Some((centre, right)) if p > 0.5 => centre + KELVIN_KNEE * (((2.0 * p - 1.0) * right).exp() - 1.0),
-            Some((centre, _)) => self.min + 2.0 * p * (centre - self.min),
-            None => self.min + p * (self.max - self.min),
-        };
+        let v = if self.kelvin_scale() { kelvin_at(p) } else { self.min + p * (self.max - self.min) };
         self.clamp(v)
     }
-    /// The Kelvin temperature's track centre and `ln` of its right half's span (see [`ControlSpec::position`]);
-    /// `None` for every other control, or a range the centre isn't inside.
-    fn kelvin_scale(&self) -> Option<(f64, f64)> {
-        let centre = KELVIN_CENTRE;
-        (self.id == "wb.temp" && self.min < centre && centre < self.max).then(|| (centre, (1.0 + (self.max - centre) / KELVIN_KNEE).ln()))
+    /// Whether the control is the Kelvin temperature on Lightroom's full 2000–50000 K track; every other control
+    /// (and a Kelvin spec with another range) is linear.
+    fn kelvin_scale(&self) -> bool {
+        let (first, last) = (KELVIN_TRACK[0], KELVIN_TRACK[KELVIN_TRACK.len() - 1]);
+        self.id == "wb.temp" && self.min == first.1 && self.max == last.1
     }
 }
 
-/// The Kelvin temperature at the middle of its track, as in Lightroom.
-const KELVIN_CENTRE: f64 = 7000.0;
-/// Where the right half of the Kelvin track turns logarithmic: 1000 K gives it close to the left half's slope
-/// just past the centre (76 K against 100 K per 1 % of the track), so the thumb moves evenly across it.
-const KELVIN_KNEE: f64 = 1000.0;
+/// Lightroom Classic's Temp track for raw files: (position out of 200, Kelvin) knots joined by straight lines.
+/// Measured in Lightroom Classic 15 (Dec 14 2026, Canon EOS R7 raw): a click on the track sets the slider's
+/// accessibility value, which runs evenly along the track, and the panel shows the temperature it gives; 28 clicks
+/// from 3849 K to 43930 K all fall on these lines within the display's rounding. The slopes are 50 K a position up
+/// to 7900 K, 100 K to 10000 K, 250 K to 17000 K and 1000 K to 50000 K, so 7000 K sits in the middle.
+pub const KELVIN_TRACK: [(f64, f64); 5] = [(0.0, 2000.0), (118.0, 7900.0), (139.0, 10000.0), (167.0, 17000.0), (200.0, 50000.0)];
+
+/// Where `kelvin` sits along Lightroom's Temp track, 0…1 ([`KELVIN_TRACK`]).
+pub fn kelvin_position(kelvin: f64) -> f64 {
+    let last = KELVIN_TRACK.len() - 1;
+    let k = kelvin.clamp(KELVIN_TRACK[0].1, KELVIN_TRACK[last].1);
+    let i = (1..last).find(|&i| k < KELVIN_TRACK[i].1).unwrap_or(last);
+    let ((a0, k0), (a1, k1)) = (KELVIN_TRACK[i - 1], KELVIN_TRACK[i]);
+    (a0 + (a1 - a0) * (k - k0) / (k1 - k0)) / KELVIN_TRACK[last].0
+}
+
+/// The Kelvin temperature at `p` (0…1) along Lightroom's Temp track: the inverse of [`kelvin_position`].
+pub fn kelvin_at(p: f64) -> f64 {
+    let last = KELVIN_TRACK.len() - 1;
+    let a = p.clamp(0.0, 1.0) * KELVIN_TRACK[last].0;
+    let i = (1..last).find(|&i| a < KELVIN_TRACK[i].0).unwrap_or(last);
+    let ((a0, k0), (a1, k1)) = (KELVIN_TRACK[i - 1], KELVIN_TRACK[i]);
+    k0 + (k1 - k0) * (a - a0) / (a1 - a0)
+}
 
 macro_rules! controls {
     ($( $id:literal => $($field:ident).+ , $label:literal, $section:ident, $min:expr, $max:expr, $def:expr, $step:expr, $dec:expr, $track:expr; )*) => {
@@ -177,7 +186,7 @@ use Track::*;
 
 controls! {
     "profile.amount" => profile.amount, "Amount", Profile, 0, 200, 100, 1, 0, Plain;
-    "wb.temp" => wb.temp, "Temp", Color, 2000, 50000, 6500, 50, 0, Temp;
+    "wb.temp" => wb.temp, "Temp", Color, 2000, 50000, 6500, 1, 0, Temp;
     "wb.tint" => wb.tint, "Tint", Color, -150, 150, 0, 1, 0, Tint;
     "light.exposure" => light.exposure, "Exposure", Light, -5, 5, 0, 0.01, 2, Centered;
     "light.contrast" => light.contrast, "Contrast", Light, -100, 100, 0, 1, 0, Centered;
@@ -613,28 +622,43 @@ mod tests {
         assert_eq!(find("wb.temp").unwrap().format(5500.0), "5500");
     }
 
-    /// The Kelvin temperature's track follows Lightroom's (positions measured in Lightroom Classic against
-    /// the linear Tint slider; the model is within 2 % of them); every other control stays linear.
+    /// The Kelvin temperature's track is Lightroom Classic's: its knots, the clicks measured in Lightroom Classic 15
+    /// on it, the positions upstream measured against the linear Tint slider, and exact round trips; every other
+    /// control stays linear.
     #[test]
     fn the_kelvin_track_is_lightrooms_and_others_stay_linear() {
         let temp = find("wb.temp").unwrap();
-        for (k, lightroom, model) in [
-            (2000.0, 0.0, 0.0),
-            (3650.0, 0.167, 0.165),
-            (5400.0, 0.333, 0.34),
-            (7000.0, 0.5, 0.5),
-            (15000.0, 0.79, 0.79),
-            (20000.0, 0.853, 0.849),
-            (30000.0, 0.90, 0.92),
-            (50000.0, 1.0, 1.0),
-        ] {
-            let p = temp.position(k);
-            assert!((p - model).abs() < 0.001, "{k} K at {p}, the model says {model}");
-            assert!((p - lightroom).abs() <= 0.021, "{k} K at {p}, Lightroom at {lightroom}");
+        assert_eq!((temp.min, temp.max, temp.default, temp.step), (2000.0, 50000.0, 6500.0, 1.0));
+        // the knots (position out of 200) and the middle of the track
+        for (a, k) in [(0.0, 2000.0), (100.0, 7000.0), (118.0, 7900.0), (139.0, 10000.0), (167.0, 17000.0), (200.0, 50000.0)] {
+            assert!((temp.position(k) * 200.0 - a).abs() < 1e-9, "{k} K at {}", temp.position(k) * 200.0);
+            assert!((temp.value_at(a / 200.0) - k).abs() < 1e-6, "position {a}: {}", temp.value_at(a / 200.0));
         }
-        // every 50 K step survives value → position → value, and the track never runs backwards
+        // Lightroom Classic 15's own clicks (position out of 200 → the Kelvin it showed), Dec 14 2026
+        for (a, shown) in [
+            (36.98, 3849.0),
+            (85.76, 6288.0),
+            (117.57, 7879.0),
+            (119.70, 8070.0),
+            (138.78, 9978.0),
+            (140.91, 10476.0),
+            (166.36, 16839.0),
+            (168.48, 18479.0),
+            (193.93, 43930.0),
+        ] {
+            // (the positions were written to two decimals: half a hundredth of a position, plus the shown rounding)
+            let k = temp.value_at(a / 200.0);
+            let slope = temp.value_at((a + 0.5) / 200.0) - temp.value_at((a - 0.5) / 200.0);
+            assert!((k - shown).abs() <= 0.5 + 0.005 * slope, "position {a}: {k} K, Lightroom showed {shown}");
+        }
+        // upstream's earlier measurement against the linear Tint slider (within 2 % of the track)
+        for (k, lightroom) in [(3650.0, 0.167), (5400.0, 0.333), (15000.0, 0.79), (20000.0, 0.853), (30000.0, 0.90)] {
+            let p = temp.position(k);
+            assert!((p - lightroom).abs() <= 0.01, "{k} K at {p}, Lightroom at {lightroom}");
+        }
+        // every whole Kelvin survives value → position → value, and the track never runs backwards
         let mut last = -1.0;
-        for k in (2000..=50000).step_by(50).map(f64::from) {
+        for k in (2000..=50000).map(f64::from) {
             let p = temp.position(k);
             assert!(p > last, "{k} K");
             last = p;
@@ -650,7 +674,7 @@ mod tests {
         // the relative temperature of rendered files (its own spec, centred on 0) isn't a Kelvin scale
         let relative = ControlSpec { id: "wb.tempRel", min: -100.0, max: 100.0, default: 0.0, step: 1.0, ..*temp };
         assert_eq!((relative.position(-50.0), relative.value_at(0.75)), (0.25, 50.0));
-        // a Kelvin range that doesn't contain the centre falls back to linear rather than dividing by zero
+        // a Kelvin spec with another range is linear
         let narrow = ControlSpec { min: 7000.0, max: 9000.0, ..*temp };
         assert_eq!((narrow.position(8000.0), narrow.value_at(0.5)), (0.5, 8000.0));
     }

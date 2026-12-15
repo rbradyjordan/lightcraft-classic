@@ -479,7 +479,10 @@ fn one_field_wb_preset_apply_keeps_the_other_field_on_its_scale() {
     let full = l2k(5800.0, keep.1);
     assert_eq!(half.wb.scale, WbScale::Kelvin, "{:?}", half.wb);
     assert!(half.wb.temp < 5000.0 && half.wb.temp > full.0, "between the photo's own white and the preset's: {:?}", half.wb);
-    nearly(&half.wb, &(half.wb.temp, 12.0), "the tint the preset never named stays exactly the photo's");
+    // (to within a point: the preset's number is on the relative scale, whose tint lines are not quite parallel to
+    // those of Camera Raw's Kelvin scale, the DNG SDK's, so a temperature-only change there moves the Kelvin tint by
+    // half a point over this range)
+    assert!((half.wb.tint - 12.0).abs() < 1.0, "the tint the preset never named stays the photo's: {:?}", half.wb);
     // the same number through `develop.merge` gives the same white: that is the point of one shared merge
     s.set_develop(kelvin, edited.clone(), "kelvin edit").unwrap();
     s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5800.0}}})).unwrap();

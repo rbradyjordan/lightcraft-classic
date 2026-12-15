@@ -420,12 +420,15 @@ pub const KEYS: &[(&str, &str)] = &[
 
 /// Second keys Lightroom Classic has, on while the Classic shell is on (`shortcuts` reads them with its own
 /// `ALIASES`): ⇧⌘C is Copy Settings…, as Lightroom's menu says, while ⌘C (Brady's choice) stays its main key; ⌘V
-/// keeps pasting now that Paste shows Lightroom's ⇧⌘V; ⇧= and ⇧- move a Develop setting five steps.
+/// keeps pasting now that Paste shows Lightroom's ⇧⌘V; ⇧= and ⇧- move a Develop setting Lightroom's larger amount, ⌥=
+/// and ⌥- its smaller one.
 pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Cmd+Shift+C", "dialog.copySettings", "{}"),
     ("Cmd+V", "develop.paste", "{}"),
     ("Shift+=", "view.thumbSizeUp", r#"{"classicBig": true}"#),
     ("Shift+-", "view.thumbSizeDown", r#"{"classicBig": true}"#),
+    ("Alt+=", "view.thumbSizeUp", r#"{"classicFine": true}"#),
+    ("Alt+-", "view.thumbSizeDown", r#"{"classicFine": true}"#),
 ];
 
 /// [`ALIASES`] while the Classic shell is on in `ctx`'s window, else none.

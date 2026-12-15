@@ -88,6 +88,15 @@ fn brand(s: &str) -> String {
     s.split_whitespace().next().unwrap_or("").to_ascii_lowercase()
 }
 
+/// A model name with Canon's "m2" .. "m5" suffix written as Adobe writes it ("Canon EOS R6m2" → "Canon EOS R6 Mark II");
+/// `None` without one.
+fn mark_name(model: &str) -> Option<String> {
+    let model = model.trim();
+    [("m2", "II"), ("m3", "III"), ("m4", "IV"), ("m5", "V")].iter().find_map(|(n, roman)| {
+        model.strip_suffix(n).filter(|h| h.ends_with(|c: char| c.is_ascii_digit())).map(|head| format!("{head} Mark {roman}"))
+    })
+}
+
 fn key(brand: &str, model: &str) -> String {
     format!("{brand}|{}", model.trim().to_ascii_lowercase())
 }
@@ -131,6 +140,10 @@ impl Table {
             return None;
         }
         if let Some(&i) = self.index.get(&key(&b, model)) {
+            return self.cameras.get(i);
+        }
+        // Canon writes "EOS R6m2" where the converter's name test (and Adobe's name) has the "EOS R6 Mark II"
+        if let Some(&i) = mark_name(model).and_then(|m| self.index.get(&key(&b, &m))) {
             return self.cameras.get(i);
         }
         let m = model.trim().to_ascii_lowercase();
@@ -265,7 +278,10 @@ pub(crate) fn exposure(raw: &lightcraft_raw::RawImage) -> Option<f64> {
     match (cam.rule(make)?, raw.format) {
         // without the bias recorded the file is from a body or firmware the rule does not describe
         (Rule::Fujifilm { offset }, RawFormat::Raf) if raw.color.baseline_exposure != 0.0 => Some(fujifilm(v, offset)),
-        (Rule::Canon { iso, nominal_white }, RawFormat::Cr3) => canon_cr3(v, iso, nominal_white, raw.metadata.iso, black, white, raw.color.baseline_exposure),
+        (Rule::Canon { iso, nominal_white }, RawFormat::Cr3) => {
+            let ev = canon_cr3(v, iso, nominal_white, raw.metadata.iso, black, white, raw.color.baseline_exposure)?;
+            Some(if keeps_stated_white(&cam.name) { ev - declared_nominal(nominal_white, black, white, raw.color.baseline_exposure) } else { ev })
+        }
         (Rule::Sony, RawFormat::Arw) => Some(sony(v, raw.cpp == 3, black, white)),
         _ => None,
     }
@@ -301,6 +317,25 @@ pub(crate) fn canon_cr3(v: f64, steps: &[(u32, f64)], nominal: Option<f64>, iso:
         }
         _ => hundredths(v + step),
     })
+}
+
+/// Canon bodies whose CR3s Adobe DNG Converter writes with the raw's own stated white level rather than the body's
+/// nominal one (the `BaselineExposure` follows the same rule as the others). Found by converting raws on our rig, Dec 14
+/// 2026: the EOS R (ISO 125 and 800: whites 14008 and 14448 kept) and the EOS R6 Mark II (ISO 100: 14008 kept), where the
+/// R5, R5 Mark II, R5 C, R6, R7 and R50 V declare 16384 at every ISO tried. Camera Raw's own renders of these raws sit at
+/// the stated white too (0.12 and 0.23 EV brighter than at the nominal one, which the app's renders were by).
+fn keeps_stated_white(name: &str) -> bool {
+    matches!(name.trim(), "Canon EOS R" | "Canon EOS R6 Mark II")
+}
+
+/// The second term of [`canon_cr3`]: log2 of the stated white over the nominal one (above black), which a body that keeps
+/// its stated white ([`keeps_stated_white`]) does not take; 0 without a nominal white or with levels that make no sense.
+fn declared_nominal(nominal: Option<f64>, black: f64, white: f64, file_ev: f64) -> f64 {
+    let stated = black + (white - black) / 2f64.powf(file_ev);
+    match nominal {
+        Some(n) if n > black && stated > black && stated.is_finite() => ((stated - black) / (n - black)).log2(),
+        _ => 0.0,
+    }
 }
 
 /// Sony: the camera's value; a raw stored as linear RGB (`linear`) is scaled by a white 512 over the DNG's.
@@ -497,6 +532,37 @@ mod tests {
         assert_eq!(t.find(None, "X-Test").map(|c| c.name.as_str()), None);
         assert!(Table::parse(r#"{"format": "other", "version": 1, "cameras": []}"#).is_none());
         assert!(Table::parse(r#"{"format": "lightcraft-classic-adobe-cameras", "version": 2, "cameras": [{"name": "A B", "baseline_exposure": 0}]}"#).is_none());
+    }
+
+    #[test]
+    fn a_mark_shortened_in_exif_finds_adobes_mark_name() {
+        assert_eq!(mark_name("Canon EOS R6m2").as_deref(), Some("Canon EOS R6 Mark II"));
+        assert_eq!(mark_name("Canon EOS R5m2 ").as_deref(), Some("Canon EOS R5 Mark II"));
+        assert_eq!(mark_name("Canon EOS-1D X m3").as_deref(), None, "only right after the model number");
+        assert_eq!(mark_name("Canon EOS R6").as_deref(), None);
+        assert_eq!(mark_name("m2").as_deref(), None);
+        let t = Table::parse(
+            r#"{"format": "lightcraft-classic-adobe-cameras", "version": 1, "cameras": [
+              {"id": 1, "name": "Canon EOS R6 Mark II", "baseline_exposure": 0.0, "exif": [{"make": "Canon", "model": "Canon EOS R6 Mark II"}]}
+            ]}"#,
+        )
+        .expect("table");
+        assert_eq!(t.find(Some("Canon"), "Canon EOS R6m2").map(|c| c.name.as_str()), Some("Canon EOS R6 Mark II"));
+        assert!(t.find(Some("Canon"), "Canon EOS R6m3").is_none());
+    }
+
+    #[test]
+    fn the_eos_r_and_r6_mark_ii_keep_their_stated_white() {
+        assert!(keeps_stated_white("Canon EOS R") && keeps_stated_white("Canon EOS R6 Mark II"));
+        assert!(!keeps_stated_white("Canon EOS R5 Mark II") && !keeps_stated_white("Canon EOS R6") && !keeps_stated_white("Canon EOS RP"));
+        // EOS R, ISO 125: decoded white 16383 at a file exposure of 0.234 (stated 14008), black 509.75, nominal 16383:
+        // DNG Converter writes BaselineExposure 0.38 = the camera's value alone, the nominal term dropped
+        let (black, white, file_ev) = (509.75, 16383.0, 0.234);
+        let term = declared_nominal(Some(16383.0), black, white, file_ev);
+        assert!((term + 0.234).abs() < 1e-9, "{term}");
+        assert_eq!(declared_nominal(None, black, white, file_ev), 0.0);
+        assert_eq!(declared_nominal(Some(100.0), black, white, file_ev), 0.0, "a nominal white below black");
+        assert_eq!(declared_nominal(Some(16383.0), black, white, 0.0), 0.0, "stated at the nominal white");
     }
 
     #[test]
