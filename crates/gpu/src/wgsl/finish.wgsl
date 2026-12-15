@@ -1023,14 +1023,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ks = select(vec4<f32>(2.153, 1.117, 1.369, -1.97), vec4<f32>(2.562, 1.323, 1.837, -1.742), ss >= 0.0);
             // (2: a raw developed as Camera Raw develops it, `HS_ADAPT_CAMERA_RAW`)
             let cr = pf(F_HS_ADAPTIVE) > 1.5;
-            let kh_down = select(vec4<f32>(2.868, 0.727, 0.366, 5.314), vec4<f32>(3.196, 0.747, 0.384, 5.201), cr);
+            let kh_down = select(vec4<f32>(0.939, 1.114, 1.148, 0.708), vec4<f32>(0.939, 1.114, 1.148, 0.708), cr);
             let kh = select(vec4<f32>(1.435, 0.612, 0.372, 3.279), kh_down, hh < 0.0);
-            // where Highlights − lets go towards white (absolute tone, width); + has no such edge
-            let eh = select(vec2<f32>(400.0, 1.0), select(vec2<f32>(5.727, 0.761), vec2<f32>(5.915, 0.621), cr), hh < 0.0);
+            // (neither Highlights row lets go towards white: the absolute tone and width of that edge)
+            let eh = vec2<f32>(400.0, 1.0);
             let xs = clamp((base - (pf(F_TONE_MEAN) + ks.w)) / ks.y, -30.0, 30.0);
-            let xh = clamp(-(base - (pf(F_TONE_MEDIAN) + kh.w)) / kh.y, -30.0, 30.0);
-            let xe = clamp((base - eh.x) / eh.y, -30.0, 30.0);
-            delta += ss * ks.x * pow(1.0 / (1.0 + exp(xs)), ks.z) + hh * kh.x * pow(1.0 / (1.0 + exp(xh)), kh.z) / (1.0 + exp(xe));
+            // how Highlights − reads its row: `HL_PULL` / `HL_PULL_CAMERA_RAW` in pipeline/src/finish.rs
+            // (mean share, dark median, growth, most growth; then pre-Exposure share, strongest-channel share, own share,
+            // own margin)
+            let hp_a = select(vec4<f32>(1.0, -1.014, 0.442, 1.28), vec4<f32>(1.0, -1.014, 0.442, 1.28), cr);
+            let hp_b = select(vec4<f32>(1.0, 0.666, 1.0, 2.0), vec4<f32>(1.0, 0.666, 1.0, 2.0), cr);
+            var bh = base;
+            var stat_h = pf(F_TONE_MEDIAN);
+            var dark = 1.0;
+            if (hh < 0.0) {
+                let lift = clamp(log2(max(max(c.x, max(c.y, c.z)), 1e-6) / GREY) - l1, 0.0, 8.0);
+                bh = base + hp_b.y * lift + hp_b.z * max(clamp(l1 - base, 0.0, 8.0) - hp_b.w, 0.0);
+                stat_h = pf(F_TONE_MEDIAN) + hp_a.x * (pf(F_TONE_MEAN) - pf(F_TONE_MEDIAN));
+                dark = exp(min(hp_a.z * max(hp_a.y - (pf(F_TONE_MEDIAN) - hp_b.x * ev), 0.0), hp_a.w));
+            }
+            let xh = clamp(-(bh - (stat_h + kh.w)) / kh.y, -30.0, 30.0);
+            let xe = clamp((bh - eh.x) / eh.y, -30.0, 30.0);
+            delta += ss * ks.x * pow(1.0 / (1.0 + exp(xs)), ks.z) + hh * kh.x * dark * pow(1.0 / (1.0 + exp(xh)), kh.z) / (1.0 + exp(xe));
         } else {
             let ws = 1.0 - sstep(-4.8, 0.3, base);
             let wh = sstep(-1.0, 2.8, base);

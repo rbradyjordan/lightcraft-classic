@@ -706,7 +706,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // --- local tone in log luminance
             let shift = l1 - l0;
             let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local);
+            let delta = local_tone_delta(p, fp, i, base, l1, c, &local);
             if delta != 0.0 {
                 let g = delta.exp2();
                 c = c.map(|v| v * g);
@@ -996,17 +996,18 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
 const HS_ADAPT: [[f32; 6]; 4] = [
     [2.562, 1.323, 1.837, -1.742, -400.0, 1.0],
     [2.153, 1.117, 1.369, -1.97, -400.0, 1.0],
-    [2.868, 0.727, 0.366, 5.314, 5.727, 0.761],
+    [0.939, 1.114, 1.148, 0.708, 400.0, 1.0],
     [1.435, 0.612, 0.372, 3.279, 400.0, 1.0],
 ];
 
 /// [`HS_ADAPT`] for a raw developed as Camera Raw develops it (Lightroom's base curve, [`crate::proraw`]): the same
-/// response refitted under that curve on the twelve Canon raws (Dec 13 2026): only Highlights − moved (the others
-/// were already at their best). `finish.wgsl` has the same numbers.
+/// response refitted under that curve on the twelve Canon raws (Dec 13 2026). Highlights − was measured again on
+/// Dec 15 2026 ([`HL_PULL`]) and is the same in both tables until other cameras are measured. `finish.wgsl` has the
+/// same numbers.
 const HS_ADAPT_CAMERA_RAW: [[f32; 6]; 4] = [
     [2.562, 1.323, 1.837, -1.742, -400.0, 1.0],
     [2.153, 1.117, 1.369, -1.97, -400.0, 1.0],
-    [3.196, 0.747, 0.384, 5.201, 5.915, 0.621],
+    [0.939, 1.114, 1.148, 0.708, 400.0, 1.0],
     [1.435, 0.612, 0.372, 3.279, 400.0, 1.0],
 ];
 
@@ -1023,6 +1024,49 @@ fn hs_adapt(camera_raw: bool) -> &'static [[f32; 6]; 4] {
         None if camera_raw => &HS_ADAPT_CAMERA_RAW,
         None => &HS_ADAPT,
     }
+}
+
+/// LightCraft Classic: how Highlights − reads its [`HS_ADAPT`] row (`camera_raw`: under Camera Raw's base),
+/// measured on Camera Raw in stops with its own Exposure as the ruler. Its pull steps up to a level and holds it
+/// to white; where it steps up follows the frame's mean, and the level grows in a dark frame (a few bright things
+/// in a night scene, windows in an interior, come down by stops). Small lights count by their own brightness and
+/// coloured ones by their strongest channel, not only by their surroundings', so lamps and neon come back too.
+/// `[how far the range follows the frame's mean instead of its median (0..1), the median below which the level
+/// grows, growth per stop below it (e-folds), the most it grows (e-folds: kept where a brighter tone still ends up
+/// brighter), how far that median is the one before Exposure (0..1), how far a coloured light counts as bright
+/// as its strongest channel (0..1), how far a pixel brighter than its surroundings counts by its own brightness
+/// (0..1), how many stops above its surroundings before it does (texture within that keeps its contrast)]`.
+/// `finish.wgsl` has the same numbers.
+/// Fitted with the row on Camera Raw renders of the twelve Canon raws (Highlights −100 / −60, alone and with
+/// Exposure; checked on 88 with the stacks): the error in the bright areas fell by four tenths against the Dec 13
+/// response. The two stops of the last number are what keeps a face in a dark frame from going flat: a smaller
+/// margin matches Camera Raw's brightness better and loses half the detail it keeps there.
+const HL_PULL: [f32; 8] = [1.0, -1.014, 0.442, 1.28, 1.0, 0.666, 1.0, 2.0];
+const HL_PULL_CAMERA_RAW: [f32; 8] = [1.0, -1.014, 0.442, 1.28, 1.0, 0.666, 1.0, 2.0];
+
+/// [`HL_PULL`] (`camera_raw`: [`HL_PULL_CAMERA_RAW`]), or the 8 numbers of `LIGHTCRAFT_HL_FIT` (a fitting aid: CPU
+/// renders only).
+fn hl_pull(camera_raw: bool) -> &'static [f32; 8] {
+    static FIT: std::sync::OnceLock<Option<[f32; 8]>> = std::sync::OnceLock::new();
+    let fit = FIT.get_or_init(|| {
+        let n: Vec<f32> = std::env::var("LIGHTCRAFT_HL_FIT").ok()?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (n.len() == 8).then(|| std::array::from_fn(|i| n[i]))
+    });
+    match fit {
+        Some(x) => x,
+        None if camera_raw => &HL_PULL_CAMERA_RAW,
+        None => &HL_PULL,
+    }
+}
+
+/// The Highlights − weight at `base`: its [`HS_ADAPT`] row `k` read with [`HL_PULL`] `x`, for the frame's `stats`
+/// under Exposure `ev`; `lift`: how far the pixel's strongest channel lies above its luminance, `own`: its
+/// luminance above `base` (stops, neither negative).
+#[inline]
+fn hl_down_weight(k: &[f32; 6], x: &[f32; 8], stats: [f32; 2], ev: f32, base: f32, lift: f32, own: f32) -> f32 {
+    let stat = stats[1] + x[0] * (stats[0] - stats[1]);
+    let dark = (x[2] * (x[1] - (stats[1] - x[4] * ev)).max(0.0)).min(x[3]).exp();
+    hs_weight(k, stat, base + x[5] * lift + x[6] * (own - x[7]).max(0.0), true) * dark
 }
 
 /// `[log2 mean luminance, median log2 luminance]` of a typical photo: what the Highlights / Shadows ranges follow
@@ -1045,7 +1089,7 @@ fn hs_weight(k: &[f32; 6], stat: f32, base: f32, rising: bool) -> f32 {
     k[0] * (1.0 / (1.0 + x.clamp(-30.0, 30.0).exp())).powf(k[2]) / (1.0 + end.clamp(-30.0, 30.0).exp())
 }
 
-fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
+fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, c: [f32; 3], local: &PixelLocalTerms) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
@@ -1053,7 +1097,13 @@ fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1
         if fp.hs_adaptive {
             let k = hs_adapt(fp.look_curve.is_some());
             let shadow_weight = hs_weight(&k[if shadows >= 0.0 { 0 } else { 1 }], fp.tone_stats[0], base, false);
-            let highlight_weight = hs_weight(&k[if highlights < 0.0 { 2 } else { 3 }], fp.tone_stats[1], base, true);
+            let highlight_weight = if highlights < 0.0 {
+                // (a coloured light's strongest channel above its luminance: Highlights − goes by it too)
+                let lift = ((c[0].max(c[1]).max(c[2]).max(1e-6) / crate::tone::GREY).log2() - l1).clamp(0.0, 8.0);
+                hl_down_weight(&k[2], hl_pull(fp.look_curve.is_some()), fp.tone_stats, fp.ev, base, lift, (l1 - base).clamp(0.0, 8.0))
+            } else {
+                hs_weight(&k[3], fp.tone_stats[1], base, true)
+            };
             delta += shadows * shadow_weight + highlights * highlight_weight;
         } else {
             let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
@@ -1508,6 +1558,37 @@ mod tests_classic_adaptive {
                 assert!(w.is_finite() && (0.0..=k[0] + 1e-4).contains(&w), "row {row} at {step}: {w}");
                 assert!(if rising { w >= last - 1e-6 } else { w <= last + 1e-6 }, "row {row} at {step}: {last} -> {w}");
                 last = w;
+            }
+        }
+    }
+
+    /// LightCraft Classic: Highlights − as measured on Camera Raw (Dec 15 2026).
+    #[test]
+    fn highlights_pull_harder_in_a_dark_frame_and_never_swap_two_tones() {
+        for (k, x) in [(&HS_ADAPT[2], &HL_PULL), (&HS_ADAPT_CAMERA_RAW[2], &HL_PULL_CAMERA_RAW)] {
+            let at = |stats: [f32; 2], ev: f32, base: f32, lift: f32, own: f32| hl_down_weight(k, x, stats, ev, base, lift, own);
+            // a bright frame: well under a stop at white; an interior with windows: stops
+            let bright = at([0.4, 0.0], 0.0, 2.0, 0.0, 0.0);
+            let dark = at([-1.0, -4.0], 0.0, 2.0, 0.0, 0.0);
+            assert!((0.4..1.0).contains(&bright), "{bright}");
+            assert!((2.0..4.5).contains(&dark), "{dark}");
+            // the growth is the frame's, not the Exposure slider's
+            assert!((at([0.0, -3.0], 1.0, 2.0, 0.0, 0.0) / at([-1.0, -4.0], 0.0, 1.0, 0.0, 0.0) - 1.0).abs() < 1e-4);
+            // a small or coloured light counts for more than its surroundings say
+            let alone = at([-1.0, -4.0], 0.0, -1.0, 0.0, 0.0);
+            assert!(at([-1.0, -4.0], 0.0, -1.0, 0.0, 4.0) > 2.0 * alone);
+            // (texture a stop or so above its surroundings is left with its contrast)
+            assert_eq!(at([-1.0, -4.0], 0.0, -1.0, 0.0, 1.5), alone);
+            assert!(at([-1.0, -4.0], 0.0, -1.0, 2.0, 0.0) > 1.2 * alone);
+            // at −100, in the darkest frame, a brighter tone still ends up brighter
+            for stats in [[0.4, 0.0], [-1.0, -4.0], [-3.0, -9.0]] {
+                let mut last = f32::NEG_INFINITY;
+                for step in -80..=80 {
+                    let base = step as f32 * 0.1;
+                    let out = base - at(stats, 0.0, base, 0.0, 0.0);
+                    assert!(out > last, "{stats:?} at {base}: {last} -> {out}");
+                    last = out;
+                }
             }
         }
     }

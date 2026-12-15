@@ -26,7 +26,9 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// temperature and tint, Temperature and Tint ahead of the profile's tables (Dec 14 2026).
 /// 15: mosaic DNGs, Canon CR2 (EOS 80D) and the EOS R6 Mark II (Exif "R6m2") on Camera Raw's base; the EOS R and
 /// R6 Mark II read against their stated white, as Adobe DNG Converter writes them.
-const CLASSIC_RENDER: u64 = 15;
+/// 16: Highlights − as measured on Camera Raw in stops: a level that grows in a dark frame, small and coloured
+/// lights by their own brightness (Dec 15 2026).
+const CLASSIC_RENDER: u64 = 16;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
