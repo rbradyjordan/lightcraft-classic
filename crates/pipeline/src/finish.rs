@@ -1001,13 +1001,15 @@ const HS_ADAPT: [[f32; 6]; 4] = [
 ];
 
 /// [`HS_ADAPT`] for a raw developed as Camera Raw develops it (Lightroom's base curve, [`crate::proraw`]): the same
-/// response refitted under that curve on the twelve Canon raws (Dec 13 2026). Highlights − was measured again on
-/// Dec 15 2026 ([`HL_PULL`]) and is the same in both tables until other cameras are measured. `finish.wgsl` has the
-/// same numbers.
+/// response refitted under that curve on the twelve Canon raws (Dec 13 2026). These raws read both sliders at the
+/// edge-aware base ([`crate::Plan::lr_tone`] is for Apple ProRAW only): on Camera Raw renders of 42 scenes from
+/// eight Canon and Fujifilm bodies, that one change brought every row closer (Shadows + and Highlights + by a
+/// quarter, Shadows − by a third). Highlights − ([`HL_PULL_CAMERA_RAW`]) was then fitted on those 42 scenes at
+/// −100 / −60 / −30, alone and under Exposure +1 (Dec 15 2026). `finish.wgsl` has the same numbers.
 const HS_ADAPT_CAMERA_RAW: [[f32; 6]; 4] = [
     [2.562, 1.323, 1.837, -1.742, -400.0, 1.0],
     [2.153, 1.117, 1.369, -1.97, -400.0, 1.0],
-    [0.939, 1.114, 1.148, 0.708, 400.0, 1.0],
+    [2.411, 2.846, 2.497, 3.557, 400.0, 1.0],
     [1.435, 0.612, 0.372, 3.279, 400.0, 1.0],
 ];
 
@@ -1026,8 +1028,8 @@ fn hs_adapt(camera_raw: bool) -> &'static [[f32; 6]; 4] {
     }
 }
 
-/// LightCraft Classic: how Highlights − reads its [`HS_ADAPT`] row (`camera_raw`: under Camera Raw's base),
-/// measured on Camera Raw in stops with its own Exposure as the ruler. Its pull steps up to a level and holds it
+/// LightCraft Classic: how Highlights − reads its [`HS_ADAPT`] row (not under Camera Raw's base: that is
+/// [`HL_PULL_CAMERA_RAW`]), measured on Camera Raw in stops with its own Exposure as the ruler. Its pull steps up to a level and holds it
 /// to white; where it steps up follows the frame's mean, and the level grows in a dark frame (a few bright things
 /// in a night scene, windows in an interior, come down by stops). Small lights count by their own brightness and
 /// coloured ones by their strongest channel, not only by their surroundings', so lamps and neon come back too.
@@ -1042,7 +1044,18 @@ fn hs_adapt(camera_raw: bool) -> &'static [[f32; 6]; 4] {
 /// response. The two stops of the last number are what keeps a face in a dark frame from going flat: a smaller
 /// margin matches Camera Raw's brightness better and loses half the detail it keeps there.
 const HL_PULL: [f32; 8] = [1.0, -1.014, 0.442, 1.28, 1.0, 0.666, 1.0, 2.0];
-const HL_PULL_CAMERA_RAW: [f32; 8] = [1.0, -1.014, 0.442, 1.28, 1.0, 0.666, 1.0, 2.0];
+
+/// [`HL_PULL`] under Camera Raw's base, read at the edge-aware base ([`HS_ADAPT_CAMERA_RAW`]). There Camera Raw's
+/// pull is a wide ramp over how far a tone lies above the frame's median: the further above, the more it comes
+/// down, up to nine tenths of a stop per stop (a brighter tone still ends up brighter), so the windows of an
+/// interior and the lights of a night scene come down by stops while a bright frame's top moves by half a stop.
+/// The growth term is at its most for every frame but a high-key one (median above grey). Fitted with its row on
+/// 42 scenes; the last three numbers are [`HL_PULL`]'s, which keep small lights and texture as they were. Against
+/// Camera Raw, with the stacks: the error in the bright areas fell from 24.7 to 14.5 codes (0.22.12 to this), and
+/// areas blown at the default settings come back to the level Camera Raw brings them to (196 against its 191 on
+/// average; 230 before). In a two-fold check, scenes left out of the fit gained about a third as much as the
+/// fitted ones: from scene to scene Camera Raw varies more than the frame's mean and median explain.
+const HL_PULL_CAMERA_RAW: [f32; 8] = [0.206, 2.0, 0.8, 1.238, 1.0, 0.666, 1.0, 2.0];
 
 /// [`HL_PULL`] (`camera_raw`: [`HL_PULL_CAMERA_RAW`]), or the 8 numbers of `LIGHTCRAFT_HL_FIT` (a fitting aid: CPU
 /// renders only).

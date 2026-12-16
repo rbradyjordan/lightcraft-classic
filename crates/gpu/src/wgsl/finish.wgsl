@@ -1023,7 +1023,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ks = select(vec4<f32>(2.153, 1.117, 1.369, -1.97), vec4<f32>(2.562, 1.323, 1.837, -1.742), ss >= 0.0);
             // (2: a raw developed as Camera Raw develops it, `HS_ADAPT_CAMERA_RAW`)
             let cr = pf(F_HS_ADAPTIVE) > 1.5;
-            let kh_down = select(vec4<f32>(0.939, 1.114, 1.148, 0.708), vec4<f32>(0.939, 1.114, 1.148, 0.708), cr);
+            let kh_down = select(vec4<f32>(0.939, 1.114, 1.148, 0.708), vec4<f32>(2.411, 2.846, 2.497, 3.557), cr);
             let kh = select(vec4<f32>(1.435, 0.612, 0.372, 3.279), kh_down, hh < 0.0);
             // (neither Highlights row lets go towards white: the absolute tone and width of that edge)
             let eh = vec2<f32>(400.0, 1.0);
@@ -1031,7 +1031,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // how Highlights − reads its row: `HL_PULL` / `HL_PULL_CAMERA_RAW` in pipeline/src/finish.rs
             // (mean share, dark median, growth, most growth; then pre-Exposure share, strongest-channel share, own share,
             // own margin)
-            let hp_a = select(vec4<f32>(1.0, -1.014, 0.442, 1.28), vec4<f32>(1.0, -1.014, 0.442, 1.28), cr);
+            let hp_a = select(vec4<f32>(1.0, -1.014, 0.442, 1.28), vec4<f32>(0.206, 2.0, 0.8, 1.238), cr);
             let hp_b = select(vec4<f32>(1.0, 0.666, 1.0, 2.0), vec4<f32>(1.0, 0.666, 1.0, 2.0), cr);
             var bh = base;
             var stat_h = pf(F_TONE_MEDIAN);

@@ -576,7 +576,8 @@ pub struct Plan<'a> {
     pub lens_subject: Option<Arc<lens_blur::SubjectEstimate>>,
     /// The whole frame and its output size (a windowed render's [`Self::frame`] is part of it).
     pub full: (geometry::Frame, usize, usize),
-    /// Tone sliders as Lightroom applies them on Apple ProRAW ([`proraw::active`]).
+    /// Highlights / Shadows read the wide neighbourhood Lightroom's curve on Apple ProRAW was fitted with
+    /// ([`proraw::active`] without Camera Raw's base recipe, which reads the edge-aware base).
     pub lr_tone: bool,
     /// The whole frame's neighbourhood for Lightroom's Highlights / Shadows on Apple ProRAW, at
     /// reduced size, for a windowed render (whose pixels hold a small part of it; see
@@ -623,7 +624,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     // (an original reported smaller than the source is the source)
     let native_long = info.native_long.unwrap_or(0).max(src_long).max(1);
     let detail_scale = local::detail_scale(px_per_long, native_long);
-    let lr_tone = proraw::active(s, info).is_some();
+    // (a raw developed as Camera Raw develops it reads Highlights / Shadows at the edge-aware base: measured on
+    // Camera Raw, its sliders follow that far better than the wide neighbourhood Apple ProRAW's curve was fitted with)
+    let lr_tone = proraw::active(s, info).is_some_and(|t| t.look_curve().is_none());
     let mut fixed_air = None;
     // LightCraft Classic: Highlights / Shadows adapt to the whole frame's brightness, as Camera Raw's do
     let tone_stats = (finish::hs_adaptive(s)
