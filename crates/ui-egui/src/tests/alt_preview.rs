@@ -104,3 +104,77 @@ fn j_paints_clipped_highlights_red_and_clipped_shadows_blue() {
     assert!(share_of(&h, blue) > 0.01, "crushed shadows shown in blue: {}", share_of(&h, blue));
     assert!(share_of(&h, red) < 0.01, "nothing blown at -5 EV: {}", share_of(&h, red));
 }
+
+/// Where a slider's thumb is on screen.
+fn thumb_of(h: &Headless, control: &str) -> egui::Pos2 {
+    let name = format!("sliderThumb:{control}");
+    h.app.widgets.iter().find(|(w, _)| *w == name).map(|(_, r)| r.center()).expect("the slider's thumb on screen")
+}
+
+fn blacks(h: &Headless) -> f64 {
+    h.app.session.develop_of(h.app.session.active().expect("photo")).expect("develop").light.blacks
+}
+
+/// Lightroom shows a slider's Option view from the press itself, before the slider moves; LightCraft waited for the
+/// drag to begin (a tester, Dec 2026: "Won't show this view until the slider moves. (Not how adobe does it)").
+#[test]
+fn option_on_a_pressed_slider_shows_its_view_before_it_moves() {
+    let mut h = detail();
+    let at = thumb_of(&h, "light.blacks");
+    let before = blacks(&h);
+    h.app.synthetic.push(Event::ModifiersChanged(Modifiers::ALT));
+    h.app.synthetic.push(Event::PointerMoved(at));
+    h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT });
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.dragging_control, None, "nothing is dragged yet");
+    assert_eq!(h.app.ui.pressed_control, Some("light.blacks"));
+    assert!(binary_share(&h) > 0.99, "the clipping view shows from the press: {}", binary_share(&h));
+    assert_eq!(blacks(&h), before, "a press alone moves nothing");
+    // let go without moving: the photo again, the value as it was
+    h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT });
+    h.app.synthetic.push(Event::ModifiersChanged(Modifiers::NONE));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.pressed_control, None);
+    assert!(binary_share(&h) < 0.5, "the photo is back");
+    assert_eq!(blacks(&h), before);
+    // a press without Option shows the photo
+    h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.pressed_control, Some("light.blacks"));
+    assert!(binary_share(&h) < 0.5, "no view without Option");
+    h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.settle(SETTLE);
+}
+
+/// A pressed slider follows the pointer after a point of travel, not the three points a click may wander (the
+/// tester's "slider input feels slow to respond"); a double click on its thumb still resets it.
+#[test]
+fn a_pressed_slider_follows_the_pointer_at_once_and_still_resets_on_a_double_click() {
+    let mut h = detail();
+    let at = thumb_of(&h, "light.blacks");
+    assert_eq!(blacks(&h), 0.0);
+    h.app.synthetic.push(Event::PointerMoved(at));
+    h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.settle(SETTLE);
+    // a pixel of wander on a standard display is still no drag
+    h.app.synthetic.push(Event::PointerMoved(at + egui::vec2(1.0, 0.0)));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.dragging_control, None);
+    h.app.synthetic.push(Event::PointerMoved(at + egui::vec2(1.5, 0.0)));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.dragging_control.as_deref(), Some("light.blacks"), "the drag begins a point and a half in");
+    let end = at + egui::vec2(12.0, 0.0);
+    h.app.synthetic.push(Event::PointerMoved(end));
+    h.app.synthetic.push(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.settle(SETTLE);
+    assert!(blacks(&h) > 5.0, "the drag moved Blacks: {}", blacks(&h));
+    // a double click on the thumb, the second press a pixel off the first: back to 0
+    let at = thumb_of(&h, "light.blacks");
+    for pos in [at, at + egui::vec2(1.0, 0.0)] {
+        h.app.synthetic.push(Event::PointerMoved(pos));
+        h.app.synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.app.synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    }
+    h.settle(SETTLE);
+    assert_eq!(blacks(&h), 0.0, "a double click on the thumb resets the slider");
+}

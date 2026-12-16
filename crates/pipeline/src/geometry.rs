@@ -342,7 +342,8 @@ impl Frame {
     }
 
     /// Sample the source into a `w × h` output buffer: orientation, crop, rotation, flips — one
-    /// bilinear resample from a pre-filtered (area-downscaled) copy, so minification never aliases.
+    /// resample from a pre-filtered (area-downscaled) copy, so minification never aliases (bilinear for a
+    /// crop that only moves and scales, [`Rgb32f::sample_even`] for a turn or a warp).
     pub fn sample(&self, src: &Rgb32f, w: usize, h: usize) -> Rgb32f {
         let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
         let o = oriented.as_ref().unwrap_or(src);
@@ -403,11 +404,12 @@ impl Frame {
     /// The sampling of [`Frame::sample`] from the oriented, prefiltered source `base`.
     fn sample_base(&self, base: std::borrow::Cow<'_, Rgb32f>, plan: SamplePlan, w: usize, h: usize) -> Rgb32f {
         let affine = |xf: Affine| {
+            let even = turns(&xf);
             let mut out = Rgb32f::new(w, h);
             par_rows(&mut out.data, w, |y, row| {
                 for (x, px) in row.iter_mut().enumerate() {
                     let p = xf.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                    *px = base.sample_bilinear(p.x as f32, p.y as f32);
+                    *px = if even { base.sample_even(p.x as f32, p.y as f32) } else { base.sample_bilinear(p.x as f32, p.y as f32) };
                 }
             });
             out
@@ -515,7 +517,7 @@ pub struct SamplePlan {
 pub enum SampleMode {
     /// The (prefiltered) oriented source is the output.
     Copy,
-    /// Bilinear through this affine (output px → prefiltered px).
+    /// Through this affine (output px → prefiltered px): bilinear, or [`Rgb32f::sample_even`] when it [`turns`].
     Affine(Affine),
     /// Through the warp; the affine maps output px → transformed px.
     Warp(Affine),
@@ -530,8 +532,17 @@ pub fn perspective(s: &DevelopSettings, ow: f64, oh: f64) -> Homography {
     crate::transform::manual(&s.geometry).mul(&crate::upright::homography(&s.geometry, ow, oh))
 }
 
+/// Whether an affine resample turns the picture (a straightened crop): the sub-pixel offset of its samples then
+/// changes across the picture, and bilinear sampling would soften the grain in a lattice of bands. Such a resample
+/// (and every warp) reads with [`Rgb32f::sample_even`] instead; a crop that only moves and scales keeps bilinear,
+/// which returns the pixels themselves where the crop lies on them. The GPU's `sample_affine` is told the same.
+pub fn turns(xf: &Affine) -> bool {
+    xf.0[1].abs() > 1e-9 || xf.0[2].abs() > 1e-9
+}
+
 /// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
-/// (scaled by `sx, sy` into `base`).
+/// (scaled by `sx, sy` into `base`). Read with [`Rgb32f::sample_even`]: a warp's sub-pixel offset changes across
+/// the picture, and a kernel that is sharper at some offsets than others leaves rings in the grain.
 fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usize, h: usize) -> Rgb32f {
     let per_channel = wp.per_channel();
     let gain = wp.has_gain();
@@ -542,11 +553,11 @@ fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usi
                 *px = BLANK;
                 continue;
             };
-            let mut v = base.sample_bilinear((g.x * sx) as f32, (g.y * sy) as f32);
+            let mut v = base.sample_even((g.x * sx) as f32, (g.y * sy) as f32);
             if per_channel {
                 for ch in [0usize, 2] {
                     let q = wp.corrected_to_source(c, ch);
-                    v[ch] = base.sample_bilinear((q.x * sx) as f32, (q.y * sy) as f32)[ch];
+                    v[ch] = base.sample_even((q.x * sx) as f32, (q.y * sy) as f32)[ch];
                 }
             }
             if gain {

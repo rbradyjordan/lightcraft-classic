@@ -340,6 +340,8 @@ impl LightcraftApp {
         theme::refresh_window_on_first_focus(ctx);
         // Alt (Option on macOS) while a slider is dragged shows its temporary preview
         self.ui.alt_held = ctx.input(|i| i.modifiers.alt);
+        // (from the press on the slider, as Lightroom's: the drag itself begins only when the pointer moves)
+        self.ui.pressed_control = crate::widgets::pressed_control(ctx);
         // Recent-library checks and launch-list keys read focus/time/keys: they belong to the UI
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);

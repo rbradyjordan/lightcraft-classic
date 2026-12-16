@@ -30,7 +30,9 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// lights by their own brightness (Dec 15 2026).
 /// 17: raws on Camera Raw's base read Highlights / Shadows at the edge-aware base; Highlights − refitted there on
 /// 42 scenes (Dec 15 2026).
-const CLASSIC_RENDER: u64 = 17;
+/// 18: lens corrections, Transform and a turned crop resample with an 8-tap kernel that keeps grain even (no rings
+/// or lattice in the sharpening mask).
+const CLASSIC_RENDER: u64 = 18;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

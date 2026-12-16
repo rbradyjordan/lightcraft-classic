@@ -805,4 +805,45 @@ mod tests {
         assert_eq!(Overlay::from_parts(k, v), o);
         assert_ne!(o.key(), Overlay::Mask { id: 1, view: MaskView::WhiteOnBlack, color: [255, 0, 0], opacity: 100 }.key());
     }
+    /// A tester's night photo showed rings in the Masking view (Dec 2026): under a lens distortion correction the
+    /// resample softened the grain wherever a sample fell between source pixels, in bands around the lens's centre,
+    /// and the mask's threshold turned the bands into rings. The mask of even grain is now as dense wherever the
+    /// samples fall.
+    #[test]
+    fn a_distortion_correction_leaves_no_rings_in_the_sharpening_mask() {
+        let (w, h) = (900usize, 600usize);
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let grain: Vec<f32> = (0..w * h).map(|_| (uniform() + uniform() + uniform() + uniform() - 2.0) * 0.35).collect();
+        let src = Rgb32f::from_fn(w, h, |x, y| [0.08 * (1.0 + grain[y * w + x]).max(0.05); 3]);
+        let mut s = DevelopSettings::default();
+        s.detail.sharpen_amount = 40.0;
+        s.optics.distortion = 40.0;
+        let warp = crate::optics::Warp::from_settings(w as f64, h as f64, &s, None);
+        assert!(warp.moves_pixels());
+        for masking in [30.0, 60.0] {
+            s.detail.sharpen_masking = masking;
+            let mask = render(&src, &SourceInfo::default(), &s, &RenderRequest { overlay: Overlay::SharpenMask, ..RenderRequest::fit(w, h) }).image;
+            // the mask's mean by where each pixel's sample falls within a source pixel (4 × 4 cells of offsets)
+            let mut cells = [(0f64, 0u32); 16];
+            for y in 8..h - 8 {
+                for x in 8..w - 8 {
+                    let p = warp.to_source(lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5), 1);
+                    let (fx, fy) = ((p.x - 0.5).rem_euclid(1.0), (p.y - 0.5).rem_euclid(1.0));
+                    let cell = &mut cells[((fy * 4.0) as usize).min(3) * 4 + ((fx * 4.0) as usize).min(3)];
+                    *cell = (cell.0 + mask.data[y * w + x][0] as f64, cell.1 + 1);
+                }
+            }
+            let means: Vec<f64> = cells.iter().map(|(sum, n)| sum / *n as f64).collect();
+            let (lo, hi) = means.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &m| (lo.min(m), hi.max(m)));
+            assert!(cells.iter().all(|c| c.1 > 5000) && lo > 20.0, "{cells:?}");
+            // (bilinear sampling: 1.3 at Masking 30, more at 60)
+            assert!(hi / lo < 1.08, "Masking {masking}: the mask is {lo:.1} to {hi:.1} of 255 by sample offset");
+        }
+    }
 }

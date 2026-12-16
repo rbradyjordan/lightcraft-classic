@@ -494,6 +494,9 @@ fn publish(
         match prefix {
             "slider" => {
                 track = Some(element.id);
+                if hit.enabled {
+                    note_press(ctx, spec.id, hit.layer_id, rect);
+                }
                 // Keep the framework slider and all its semantics; only qualify its spoken name.
                 super::screen_reader_name(ctx, element.id, name);
                 let thumb = record
@@ -560,6 +563,47 @@ fn publish(
         ctx.data_mut(|data| data.insert_temp(id.with("classic-geo"), geo));
     }
     (track, value)
+}
+
+/// The develop control whose slider the primary button is held on, and the frame that saw it.
+#[derive(Clone, Copy)]
+struct Pressed {
+    control: &'static str,
+    frame: u64,
+}
+
+fn pressed_key() -> egui::Id {
+    egui::Id::unique("lc-slider-pressed")
+}
+
+/// Notes a press that went down on the slider at `rect` (its track and thumb) and is still held. Lightroom shows a
+/// slider's Option preview (clipping, the sharpening mask) from the press itself; the framework's drag only begins
+/// once the pointer has moved, so the preview reads this as well as the dragged control.
+fn note_press(ctx: &egui::Context, control: &'static str, layer: egui::LayerId, rect: Rect) {
+    let origin = ctx.input(|input| if input.pointer.primary_down() { input.pointer.press_origin() } else { None });
+    if !origin.is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(layer)) {
+        return;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let fresh = ctx.data_mut(|data| {
+        let fresh = data.get_temp::<Pressed>(pressed_key()).is_none_or(|old| old.control != control || old.frame + 1 < frame);
+        data.insert_temp(pressed_key(), Pressed { control, frame });
+        fresh
+    });
+    if fresh {
+        // a held pointer that does not move sends no input: the pass that shows the preview is asked for
+        ctx.request_repaint();
+    }
+}
+
+/// The develop control whose slider is pressed (see [`note_press`]): seen by its row in this frame or the last one,
+/// with the button still down.
+pub(crate) fn pressed_control(ctx: &egui::Context) -> Option<&'static str> {
+    if !ctx.input(|input| input.pointer.primary_down()) {
+        return None;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| data.get_temp::<Pressed>(pressed_key())).filter(|pressed| pressed.frame + 1 >= frame).map(|pressed| pressed.control)
 }
 
 /// Whether the key named `code` went down in this pass, for the reader `key`, which keeps its own memory of the key

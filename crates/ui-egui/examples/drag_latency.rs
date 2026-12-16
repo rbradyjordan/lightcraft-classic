@@ -2,7 +2,8 @@
 //! there is one), driven by a headless host at 60 frames a second, as a window with vsync would be.
 //!
 //! `cargo run --release -p lightcraft-ui-egui --example drag_latency -- LIBRARY_DIR PHOTO [CONTROL…]`
-//! Env: `SIZE=1920x1200` (points), `SCALE=1`, `TICKS=30`, `GPU=0` for the CPU pipeline.
+//! Env: `SIZE=1920x1200` (points), `SCALE=1`, `TICKS=30`, `GPU=0` for the CPU pipeline, `ALT=1` to hold Option
+//! during each drag (the control's temporary preview: clipping, the sharpening mask), `ZOOM=100` for a zoomed view.
 //!
 //! Per control: a drag of `TICKS` value changes, one per frame; for each tick the frames (and ms)
 //! until its draft became the loupe texture, how many ticks were never shown, the UI thread's
@@ -43,6 +44,9 @@ const CONTROLS: &[(&str, f64, f64)] = &[
     ("vignette.amount", 0.0, -40.0),
     ("grain.amount", 0.0, 30.0),
     ("detail.sharpenAmount", 40.0, 90.0),
+    ("detail.sharpenRadius", 1.0, 2.0),
+    ("detail.sharpenDetail", 25.0, 60.0),
+    ("detail.sharpenMasking", 0.0, 60.0),
     ("detail.nrLuminance", 0.0, 40.0),
     ("detail.nrColor", 25.0, 60.0),
     ("optics.distortion", 0.0, 30.0),
@@ -65,7 +69,8 @@ fn frame(h: &mut Headless, t0: Instant, n: &mut u32) -> f64 {
 
 /// The view slot measured: the zoom window with `ZOOM=<percent>` (set after opening), else the loupe.
 fn watch() -> Slot {
-    if ZOOMED.load(std::sync::atomic::Ordering::Relaxed) { Slot::Region } else { Slot::Main }
+    // (`WATCH=main`: the whole-frame render even when zoomed, which is what a view that cannot be cut into windows shows)
+    if ZOOMED.load(std::sync::atomic::Ordering::Relaxed) && std::env::var("WATCH").as_deref() != Ok("main") { Slot::Region } else { Slot::Main }
 }
 
 static ZOOMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -101,6 +106,7 @@ fn main() {
     let scale: f32 = env("SCALE", "1").parse().unwrap();
     let ticks: u32 = env("TICKS", "30").parse().unwrap();
     let gpu = env("GPU", "1") != "0";
+    let alt = env("ALT", "0") != "0";
 
     let mut s = Session::new().with_fs().with_system_clock();
     s.open_library(lib, false).unwrap();
@@ -118,7 +124,9 @@ fn main() {
     h.request("ui.set", json!({"view": "detail", "right": "edit", "filmstrip": true}), t);
     let t_open = Instant::now();
     settle(&mut h, id);
-    if let Ok(z) = std::env::var("ZOOM") {
+    if let Ok(z) = std::env::var("ZOOM").map(|z| z.trim().to_string())
+        && !z.is_empty()
+    {
         let pct: f64 = z.parse().unwrap();
         h.app.run("view.navigate", json!({"zoom": {"percent": pct}, "pan": [0.5, 0.5]})).unwrap();
         for _ in 0..5 {
@@ -146,6 +154,10 @@ fn main() {
         let t0 = Instant::now();
         let mut n = 0u32;
         h.app.run("develop.beginInteraction", json!({"label": control})).unwrap();
+        if alt {
+            h.push_event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+            h.app.ui.dragging_control = Some(control.to_string());
+        }
         #[allow(clippy::too_many_arguments)]
         fn observe(
             h: &Headless,
@@ -185,6 +197,9 @@ fn main() {
             }
             observe(&h, n, &asked, &mut shown_key, &mut lat_frames, &mut lat_ms, &mut draft_px);
         }
+        if alt && !h.app.ui.alt_held {
+            eprintln!("{control}: Option was not held");
+        }
         // release
         let due = t0 + FRAME * (n + 1);
         if let Some(d) = due.checked_duration_since(Instant::now()) {
@@ -192,6 +207,10 @@ fn main() {
         }
         let release = Instant::now();
         h.app.run("develop.endInteraction", json!({})).unwrap();
+        if alt {
+            h.push_event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.app.ui.dragging_control = None;
+        }
         let mut final_ms = f64::NAN;
         let mut final_px = None;
         while release.elapsed() < Duration::from_secs(60) {

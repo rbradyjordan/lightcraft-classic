@@ -1482,7 +1482,7 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask
     if app.ui.right == RightPanel::Edit
         && app.ui.alt_held
-        && let Some(o) = app.ui.dragging_control.as_deref().and_then(Overlay::for_control)
+        && let Some(o) = app.ui.dragging_control.as_deref().or(app.ui.pressed_control).and_then(Overlay::for_control)
     {
         return o;
     }

@@ -518,6 +518,10 @@ pub struct UiState {
     /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
     #[serde(skip)]
     pub alt_held: bool,
+    /// The develop control whose slider the pointer is held on (`widgets::pressed_control`): its temporary
+    /// preview shows from the press, before the drag that sets [`Self::dragging_control`] begins.
+    #[serde(skip)]
+    pub pressed_control: Option<&'static str>,
     pub search: String,
     /// Focus the search field on the next frame (Edit → Find…).
     #[serde(skip)]
@@ -960,6 +964,7 @@ impl Default for UiState {
             dragging_control: None,
             dragging_interaction: None,
             alt_held: false,
+            pressed_control: None,
             external_edits: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,

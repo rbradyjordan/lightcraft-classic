@@ -369,6 +369,11 @@ impl Headless {
         self.frames
     }
 
+    /// Queue a host input event (a modifier change, a pointer move) for the next frame, as a window delivers it.
+    pub fn push_event(&mut self, event: egui::Event) {
+        self.events.push(event);
+    }
+
     /// The simulated clock (seconds) the next frame runs at.
     pub fn time(&self) -> f64 {
         self.time

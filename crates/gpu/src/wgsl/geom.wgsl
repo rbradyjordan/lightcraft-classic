@@ -1,5 +1,6 @@
-// Geometry (`lightcraft_pipeline::geometry::Frame::sample`): orientation, and the single bilinear
-// resample through the crop/straighten/flip affine or the full lens + perspective warp.
+// Geometry (`lightcraft_pipeline::geometry::Frame::sample`): orientation, and the single resample
+// through the crop/straighten/flip affine or the full lens + perspective warp (bilinear for a crop
+// that only moves and scales, the even kernel for a turn or a warp).
 // Bindings: src (rgb), dst (rgb).
 
 fn src_px(w: u32, h: u32, x: i32, y: i32) -> vec3<f32> {
@@ -28,6 +29,67 @@ fn bilinear(w: u32, h: u32, x: f32, y: f32) -> vec3<f32> {
     return top + (bot - top) * ty;
 }
 
+// `lightcraft_raster::sample::EVEN_TAPS`: the four leading taps as polynomials (ascending powers)
+// in the offset less ½.
+const EVEN_TAPS: array<f32, 36> = array<f32, 36>(
+    4.700937417112527e-10, -0.08622700721025467, 0.0768432542681694, 0.09474796801805496, -0.08941823989152908, -0.022074492648243904, 0.028613070026040077, 0.0012847374891862273, -0.003981254529207945,
+    0.02445652149617672, 0.2184239625930786, -0.25673505663871765, -0.1674194633960724, 0.2091289460659027, 0.014812437817454338, -0.05058512091636658, 0.002442799974232912, 0.006035694386810064,
+    -0.135869562625885, -0.21910619735717773, 0.6846996545791626, -0.14204491674900055, -0.273945152759552, 0.0816977471113205, 0.047508567571640015, -0.01486249454319477, -0.004614260978996754,
+    0.6114130616188049, -0.8312121629714966, -0.5048078298568726, 0.5999962687492371, 0.15423445403575897, -0.16463398933410645, -0.025536516681313515, 0.023380322381854057, 0.0025598211213946342
+);
+
+// `lightcraft_raster::sample::even_taps`, term for term.
+fn even_taps(t: f32) -> array<f32, 8> {
+    let u = clamp(t, 0.0, 1.0) - 0.5;
+    var w: array<f32, 8>;
+    var sum = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        var a = 0.0;
+        var b = 0.0;
+        for (var i = 9u; i > 0u; i--) {
+            let c = EVEN_TAPS[k * 9u + i - 1u];
+            a = a * u + c;
+            b = c - b * u;
+        }
+        w[k] = a;
+        w[7u - k] = b;
+        sum += a + b;
+    }
+    for (var k = 0u; k < 8u; k++) {
+        w[k] = w[k] / sum;
+    }
+    return w;
+}
+
+// `Rgb32f::sample_even` (pixel centres at +0.5, clamped edges): the 8 × 8 even kernel, held to the
+// range of the 4 × 4 pixels around the sample.
+fn even(w: u32, h: u32, x: f32, y: f32) -> vec3<f32> {
+    let fx = clamp(x, -1.0, f32(w) + 1.0) - 0.5;
+    let fy = clamp(y, -1.0, f32(h) + 1.0) - 0.5;
+    let x0 = floor(fx);
+    let y0 = floor(fy);
+    let wx = even_taps(fx - x0);
+    let wy = even_taps(fy - y0);
+    let ix = i32(x0) - 3;
+    let iy = i32(y0) - 3;
+    var acc = vec3<f32>(0.0);
+    var lo = vec3<f32>(3.0e38);
+    var hi = vec3<f32>(-3.0e38);
+    for (var j = 0; j < 8; j++) {
+        var line = vec3<f32>(0.0);
+        for (var i = 0; i < 8; i++) {
+            let p = src_px(w, h, ix + i, iy + j);
+            line += wx[i] * p;
+            if (i >= 2 && i < 6 && j >= 2 && j < 6) {
+                lo = min(lo, p);
+                hi = max(hi, p);
+            }
+        }
+        acc += wy[j] * line;
+    }
+    return clamp(acc, lo, hi);
+}
+
 fn put(i: u32, v: vec3<f32>) {
     dst[3u * i] = v.x;
     dst[3u * i + 1u] = v.y;
@@ -53,7 +115,8 @@ fn orient(@builtin(global_invocation_id) g: vec3<u32>) {
     put(g.y * ow + g.x, vec3<f32>(src[j], src[j + 1u], src[j + 2u]));
 }
 
-// Bilinear resample through an affine (output px → base px). P: bw, bh, w, h, affine[6].
+// Resample through an affine (output px → base px): bilinear, or the even kernel when the affine
+// turns the picture (`geometry::turns`). P: bw, bh, w, h, affine[6], even?.
 @compute @workgroup_size(16, 16)
 fn sample_affine(@builtin(global_invocation_id) g: vec3<u32>) {
     let w = pu(2u);
@@ -65,7 +128,11 @@ fn sample_affine(@builtin(global_invocation_id) g: vec3<u32>) {
     let py = f32(g.y) + 0.5;
     let x = pf(4u) * px + pf(6u) * py + pf(8u);
     let y = pf(5u) * px + pf(7u) * py + pf(9u);
-    put(g.y * w + g.x, bilinear(pu(0u), pu(1u), x, y));
+    if (pu(10u) != 0u) {
+        put(g.y * w + g.x, even(pu(0u), pu(1u), x, y));
+    } else {
+        put(g.y * w + g.x, bilinear(pu(0u), pu(1u), x, y));
+    }
 }
 
 // --- the lens / perspective warp (`lightcraft_pipeline::optics::Warp`), in oriented-source px.
@@ -183,12 +250,12 @@ fn sample_warp(@builtin(global_invocation_id) g: vec3<u32>) {
         put(g.y * w + g.x, vec3<f32>(BLANK_R, BLANK_G, BLANK_B));
         return;
     }
-    var v = bilinear(bw, bh, s.x * sx, s.y * sy);
+    var v = even(bw, bh, s.x * sx, s.y * sy);
     if (pu(63u) != 0u) {
         let qr = corrected_to_source(c, 0u);
-        v.x = bilinear(bw, bh, qr.x * sx, qr.y * sy).x;
+        v.x = even(bw, bh, qr.x * sx, qr.y * sy).x;
         let qb = corrected_to_source(c, 2u);
-        v.z = bilinear(bw, bh, qb.x * sx, qb.y * sy).z;
+        v.z = even(bw, bh, qb.x * sx, qb.y * sy).z;
     }
     if (pu(64u) != 0u) {
         v = v * warp_gain(s);

@@ -17,6 +17,10 @@ use super::LightcraftApp;
 static SIZES: LazyLock<Arc<craft::theme::AppSizes>> =
     LazyLock::new(|| Arc::new(craft::theme::AppSizes::parse_or_default(br#"{ "all": { "size.bar.title": 42, "size.rail.width": 48 } }"#)));
 
+/// How far (points) a press on a slider may move before it drags the slider: one pixel of a standard display, two
+/// of a Retina one, so a double click that wanders that far still resets it.
+const PRESSED_SLIDER_SLOP: f32 = 1.0;
+
 /// One current derived size set per context. Changes replace it rather than accumulating
 /// width/theme/scale entries, while an unchanged extent retains the SDK token-cache identity.
 fn shell_sizes(ctx: &egui::Context) -> Arc<craft::theme::AppSizes> {
@@ -25,10 +29,14 @@ fn shell_sizes(ctx: &egui::Context) -> Arc<craft::theme::AppSizes> {
     // LightCraft Classic: Lightroom Classic's text is a size under LightCraft's (Inter also sets wider than
     // Adobe Clean), so every type role there is scaled down (read before `data_mut`: the context's data is locked there)
     let classic = crate::classic::shell_on_in(ctx);
+    // While a slider is pressed it follows the pointer after a point of travel, as Lightroom's do, not the three
+    // points a click may wander: nothing on a slider's track or thumb is lost to a press that turns into a drag.
+    let pressed = crate::widgets::pressed_control(ctx).is_some();
     ctx.data_mut(|data| {
-        if let Some((previous, was_classic, sizes)) = data.get_temp::<(f32, bool, Arc<craft::theme::AppSizes>)>(key)
+        if let Some((previous, was_classic, was_pressed, sizes)) = data.get_temp::<(f32, bool, bool, Arc<craft::theme::AppSizes>)>(key)
             && previous == extent
             && was_classic == classic
+            && was_pressed == pressed
         {
             return sizes;
         }
@@ -39,8 +47,11 @@ fn shell_sizes(ctx: &egui::Context) -> Arc<craft::theme::AppSizes> {
             // and its slider rows stand 19 points apart
             sizes.all.insert("size.control.sm".into(), craft::theme::SizeValue::Number(19.0));
         }
+        if pressed {
+            sizes.all.insert("size.hit.slop".into(), craft::theme::SizeValue::Number(PRESSED_SLIDER_SLOP));
+        }
         let sizes = Arc::new(sizes);
-        data.insert_temp(key, (extent, classic, Arc::clone(&sizes)));
+        data.insert_temp(key, (extent, classic, pressed, Arc::clone(&sizes)));
         sizes
     })
 }
