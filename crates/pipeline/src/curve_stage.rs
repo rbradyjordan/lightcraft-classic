@@ -220,21 +220,29 @@ fn whites_gain(s: &DevelopSettings, stats: Option<[f32; 2]>) -> f32 {
     let k = whites_adapt();
     let cut = (-s.light.highlights / 100.0).clamp(0.0, 1.0);
     let mean = f64::from(stats.map_or(crate::finish::TONE_STATS_TYPICAL[0], |t| t[0]) - crate::finish::TONE_STATS_TYPICAL[0]);
-    (k[0] * 2f64.powf(-k[1] * s.light.exposure - k[3] * mean) * (1.0 + k[2] * cut)).clamp(0.3, k[4]) as f32
+    // (Camera Raw's lift grows faster than the fitted curve's towards +100, and much faster under Highlights −100:
+    // `amount` relative to +50, raised to k[5], and k[6] more of the Highlights growth per that)
+    let amount = (s.light.whites / 50.0).clamp(0.0, 2.0);
+    let under_highlights = 1.0 + k[2] * cut * amount.powf(k[6]);
+    (k[0] * 2f64.powf(-k[1] * s.light.exposure - k[3] * mean) * under_highlights * amount.powf(k[5])).clamp(0.3, k[4]) as f32
 }
 
-// refitted on twelve raws with the frame's mean as an input (Dec 12 2026)
-const WHITES_ADAPT: [f64; 5] = [0.833, 1.0, 0.73, 0.25, 2.43];
+// refitted on twelve raws with the frame's mean as an input (Dec 12 2026); refitted on fifteen (Canon and Sony) at
+// Whites +30 / +60 / +100, alone and under Highlights −100 (Dec 19 2026): the error in the change Whites makes fell
+// from 13.3 to 9.2 codes (Whites +100 under Highlights −100: 45 codes short of Camera Raw's lift to 14), and in a
+// two-fold check from 12.8 / 13.7 to 9.5 / 11.5 on the half left out. Dark frames get most of the lift (Brady's
+// presets pair Whites +60 with Highlights −100 on night scenes).
+const WHITES_ADAPT: [f64; 7] = [1.4037, 1.0, 0.7781, 0.8117, 8.0, 0.0, 2.0491];
 
-/// [`WHITES_ADAPT`], or the five numbers of `LIGHTCRAFT_WH_FIT` (a fitting aid).
-fn whites_adapt() -> &'static [f64; 5] {
-    static FIT: std::sync::OnceLock<[f64; 5]> = std::sync::OnceLock::new();
+/// [`WHITES_ADAPT`], or the five or seven numbers of `LIGHTCRAFT_WH_FIT` (a fitting aid).
+fn whites_adapt() -> &'static [f64; 7] {
+    static FIT: std::sync::OnceLock<[f64; 7]> = std::sync::OnceLock::new();
     FIT.get_or_init(|| {
         let mut k = WHITES_ADAPT;
         if let Ok(v) = std::env::var("LIGHTCRAFT_WH_FIT") {
             let n: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            if n.len() == 5 {
-                k.copy_from_slice(&n);
+            if n.len() == 5 || n.len() == 7 {
+                k[..n.len()].copy_from_slice(&n);
             }
         }
         k
