@@ -257,7 +257,42 @@ fn with_adopted<R>(f: impl FnOnce(&mut Vec<Adopted>) -> R) -> Option<R> {
 /// its own under Lightroom's; here there is one set) and fill in what the photo doesn't state.
 /// Returns the look's name when `partial` was changed.
 pub fn adopt_embedded_look(xmp: &str, partial: &mut Value, target: crate::crs::Target) -> Option<String> {
-    let look = crate::adobe_table::embedded_look(xmp)?;
+    adopt_look(crate::adobe_table::embedded_look(xmp)?, partial, target)
+}
+
+/// LightCraft Classic: the Look a Lightroom catalog's develop settings name (`Look = {Name, Amount, Group,
+/// Parameters = {RGBTable = …, …}}`). The catalog doesn't hold the table, so it is read from the Look profile
+/// installed on this computer ([`crate::adobe_table::installed_look_cube`]); then it is adopted like a sidecar's
+/// ([`adopt_embedded_look`]). `None` (nothing changed) for a look without a colour table (Adobe Color, Adobe
+/// Monochrome…) or whose profile isn't installed.
+pub fn adopt_catalog_look(settings: &crate::preset_import::Lua, partial: &mut Value, target: crate::crs::Target) -> Option<String> {
+    use crate::preset_import::Lua;
+    let look = settings.get("Look")?;
+    let text = |v: Option<&Lua>| match v? {
+        Lua::Str(s) => Some(s.trim().to_string()),
+        // a localised name: `{ ["x-default"] = "…" }`
+        t @ Lua::Table(..) => match t.get("x-default") {
+            Some(Lua::Str(s)) => Some(s.trim().to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+    .filter(|s| !s.is_empty());
+    let name = text(look.get("Name"))?;
+    let params = look.get("Parameters")?;
+    let fingerprint = text(params.get("RGBTable"))?;
+    let cube = crate::adobe_table::installed_look_cube(&fingerprint)?;
+    let amount = match look.get("Amount") {
+        Some(Lua::Num(a)) if a.is_finite() => (a * 100.0).clamp(0.0, 200.0),
+        _ => 100.0,
+    };
+    let (mut props, _) = crate::preset_import::lua_settings_props(params).ok()?;
+    props.retain(|k, _| !(k.starts_with("crs:Table_") || matches!(k.as_str(), "crs:RGBTable" | "crs:LookTable" | "crs:Version" | "crs:ProcessVersion" | "crs:CameraProfile")));
+    let look = crate::adobe_table::EmbeddedLook { name, group: text(look.get("Group")), amount, cube, params: props };
+    adopt_look(look, partial, target)
+}
+
+fn adopt_look(look: crate::adobe_table::EmbeddedLook, partial: &mut Value, target: crate::crs::Target) -> Option<String> {
     let group = adopted_group(look.group.as_deref());
     let id = adopted_id(&look.name, look.group.as_deref());
     if lightcraft_pipeline::lut::get(&id).is_none() {

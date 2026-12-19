@@ -224,9 +224,18 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
         "Mask/Image" => match text(m, "crs:MaskSubType") {
             Some("1") => json!({"kind": "subject"}),
             Some("2") => json!({"kind": "sky"}),
+            // (LightCraft Classic) Select Background: subtype 0 with category 22 (the mask's name otherwise), the
+            // Vision background selection, computed for the photo when it is opened or exported
+            Some("0")
+                if text(m, "crs:MaskSubCategoryID") == Some("22")
+                    || text(m, "crs:MaskName").is_some_and(|n| n.trim().to_ascii_lowercase().starts_with("background")) =>
+            {
+                json!({"kind": "prompt", "text": "background"})
+            }
             // (LightCraft Classic) People and their parts: the Vision selections, named as Lightroom
             // names them (`MaskSubCategoryID` as its presets write it; the mask's name otherwise)
-            Some("3") => {
+            // (a person picked in Select People is subtype 0 named "Person 1", "Person 1 - Teeth"…)
+            Some(st @ ("3" | "0")) if st == "3" || text(m, "crs:MaskName").is_some_and(|n| n.trim().to_ascii_lowercase().starts_with("person")) => {
                 let name = text(m, "crs:MaskName").unwrap_or("").to_ascii_lowercase();
                 let part = match text(m, "crs:MaskSubCategoryID") {
                     None | Some("") | Some("0") | Some("1") if !name.contains("skin") && !["teeth", "lips", "hair", "eye", "iris", "cloth"].iter().any(|k| name.contains(k)) => Some("people"),

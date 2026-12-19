@@ -875,6 +875,10 @@ fn mapped_settings(
     // already in the library and only stands in when the catalog has no file size.
     let mask_aspect = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { aspect };
     let (mut partial, mut unknown) = crate::crs::to_partial_report(&props, Some(&values), target, mask_aspect);
+    // LightCraft Classic: a film or creative Look with a colour table, from the profile installed on this computer
+    if crate::profile_refs::adopt_catalog_look(&root, &mut partial, target).is_some() {
+        unknown.retain(|u| u != "Look" && u != "RGBTable" && !u.starts_with("Table_"));
+    }
     catalog_crop(&mut partial, orientation, stored_aspect);
     catalog_masks(&mut partial, in_photo_frame(orientation, user));
     if deferred > 0 {

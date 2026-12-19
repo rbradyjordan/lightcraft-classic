@@ -399,6 +399,38 @@ fn people_parts_and_grouped_brushes_are_carried() {
 }
 
 #[test]
+fn select_background_and_a_picked_person_are_carried() {
+    // written for this test, in the shape Lightroom Classic 15 stores them: Select Background (subtype 0, category
+    // 22), a person picked in Select People (subtype 0, named), and a brushed Object (not carried: reported)
+    let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+ <crs:MaskGroupBasedCorrections><rdf:Seq>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:LocalExposure2012="-0.1">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/Image" crs:MaskName="Background 1" crs:MaskSubType="0" crs:MaskSubCategoryID="22"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:LocalExposure2012="0.1">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/Image" crs:MaskName="Person 1 - Teeth" crs:MaskSubType="0" crs:MaskSubCategoryID="12"/>
+    <rdf:li crs:What="Mask/Image" crs:MaskName="Person 2" crs:MaskSubType="0" crs:MaskSubCategoryID="20036"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:LocalExposure2012="0.1">
+   <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Image" crs:MaskName="Object 1" crs:MaskSubType="0"/></rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:MaskGroupBasedCorrections>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let d = lightcraft_meta::parse_xmp(x).unwrap();
+    let (partial, skipped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), crate::crs::Target::Any, 1.5);
+    assert_eq!(partial["masks"][0]["components"][0]["shape"], json!({"kind": "prompt", "text": "background"}));
+    let person = &partial["masks"][1]["components"];
+    assert_eq!((person[0]["shape"]["text"].as_str(), person[1]["shape"]["text"].as_str()), (Some("teeth"), Some("people")));
+    assert_eq!(partial["masks"].as_array().map(Vec::len), Some(2), "the Object mask isn't carried");
+    assert!(skipped.iter().any(|s| s.contains("AI mask (0)")), "{skipped:?}");
+}
+
+#[test]
 fn body_skin_and_clothes_are_carried_by_their_names() {
     // written for this test: Lightroom's two People parts off the face, named as its People panel names them
     let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">

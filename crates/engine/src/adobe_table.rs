@@ -247,6 +247,61 @@ pub fn cube_from_xmp(xmp: &str) -> Option<(Option<String>, Option<String>, Strin
     Some((alt(xmp, "crs:Name"), alt(xmp, "crs:Group"), table.to_cube()))
 }
 
+/// The `.xmp` files under `dirs` (six folders down) that hold a Look profile's colour table, by the table's fingerprint
+/// (`crs:RGBTable`, upper case).
+pub fn look_tables_in(dirs: &[std::path::PathBuf]) -> std::collections::HashMap<String, std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, depth: usize, out: &mut std::collections::HashMap<String, std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth > 0 => walk(&p, depth - 1, out),
+                Ok(t) if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) => {
+                    // (a profile is a few hundred KB; anything far larger isn't one)
+                    if e.metadata().is_ok_and(|m| m.len() > 32 << 20) {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&p) else { continue };
+                    if let Some(f) = attribute(&text, "crs:RGBTable")
+                        && text.contains(&format!("crs:Table_{f}=\""))
+                    {
+                        out.entry(f.trim().to_ascii_uppercase()).or_insert(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for d in dirs {
+        walk(d, 6, &mut out);
+    }
+    out
+}
+
+/// The colour table with fingerprint `fingerprint` from the Look profiles Camera Raw and Lightroom Classic installed
+/// on this computer (`~/Library/Application Support/Adobe/CameraRaw/Settings` and `ImportedSettings`, or the folders
+/// `LIGHTCRAFT_ADOBE_PROFILE_DIRS` lists, separated by `:`), as `.cube` text. A catalog's develop settings name a
+/// photo's Look and its table's fingerprint but don't carry the table. The folders are read once.
+pub fn installed_look_cube(fingerprint: &str) -> Option<String> {
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<String, std::path::PathBuf>> = std::sync::OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let dirs: Vec<std::path::PathBuf> = match std::env::var("LIGHTCRAFT_ADOBE_PROFILE_DIRS") {
+            Ok(list) => list.split(':').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
+            Err(_) => std::env::var_os("HOME")
+                .map(|h| {
+                    let raw = std::path::PathBuf::from(h).join("Library/Application Support/Adobe/CameraRaw");
+                    vec![raw.join("Settings"), raw.join("ImportedSettings")]
+                })
+                .unwrap_or_default(),
+        };
+        look_tables_in(&dirs)
+    });
+    let path = index.get(&fingerprint.trim().to_ascii_uppercase())?;
+    let (_, _, cube) = cube_from_xmp(&std::fs::read_to_string(path).ok()?)?;
+    Some(cube)
+}
+
 /// The Look a photo's own settings carry (`<crs:Look>` with its `crs:Parameters`): Lightroom writes the whole profile
 /// into the photo, so the photo renders the same where the profile isn't installed.
 pub struct EmbeddedLook {
@@ -406,6 +461,20 @@ mod tests {
         // a look that only names its profile, and a Look profile's own file (no `crs:Look`), carry nothing to adopt
         assert!(embedded_look("<crs:Look><rdf:Description crs:Name=\"Adobe Color\"/></crs:Look>").is_none());
         assert!(embedded_look("<rdf:Description crs:PresetType=\"Look\" crs:RGBTable=\"AB\"/>").is_none());
+    }
+
+    #[test]
+    fn installed_look_profiles_are_found_by_their_table_s_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("lc-look-tables-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Pack/Sub")).unwrap();
+        std::fs::write(dir.join("Pack/Sub/Film.xmp"), test_embedded_look_xmp()).unwrap();
+        // a preset that names the fingerprint without carrying the table isn't a profile
+        std::fs::write(dir.join("Pack/Preset.xmp"), "<x crs:RGBTable=\"CD\"/>").unwrap();
+        let found = look_tables_in(std::slice::from_ref(&dir));
+        assert_eq!(found.keys().collect::<Vec<_>>(), vec!["AB"]);
+        assert!(cube_from_xmp(&std::fs::read_to_string(&found["AB"]).unwrap()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
