@@ -303,8 +303,36 @@ fn adopt_look(look: crate::adobe_table::EmbeddedLook, partial: &mut Value, targe
             waiting.push(Adopted { id: id.clone(), name: look.name.clone(), group: group.clone(), cube: look.cube.clone() });
         }
     });
-    let own = crate::crs::to_partial(&look.params, target);
+    // Camera Raw applies a look's own settings at the look's Amount, as it does its table (measured on five film
+    // looks over four raws, Dec 19 2026: at full strength the photo came out 0.9 dE further from Camera Raw)
+    let k = (look.amount / 100.0).clamp(0.0, 2.0);
+    let mut params = look.params.clone();
+    let shift = |params: &mut crate::crs::Props, key: &str| params.remove(key).and_then(|v| v.first().and_then(|s| crate::crs::parse_num(s))).filter(|v| *v != 0.0);
+    let (d_temp, d_tint) = (shift(&mut params, "crs:IncrementalTemperature"), shift(&mut params, "crs:IncrementalTint"));
+    scale_look_params(&mut params, k);
+    let own = crate::crs::to_partial(&params, target);
     merge_look_settings(partial, &own, "");
+    // and its white balance shift on top of the photo's (on a raw it is no white balance of its own): Portra looks
+    // carry Tint +30. On As Shot the shift is a custom white balance on the relative scale, where 6500 K / 0 is the
+    // photo's own as-shot white (`WbScale::Legacy`, which the pipeline reads against that white on any raw).
+    let as_shot = partial.get("wb").and_then(|w| w.get("mode")).and_then(Value::as_str).is_none_or(|m| m == "asShot");
+    if as_shot && (d_temp.is_some() || d_tint.is_some()) && partial.is_object() {
+        partial["wb"] = json!({
+            "mode": "custom",
+            "temp": crate::crs::rel_to_kelvin(d_temp.unwrap_or(0.0) * k),
+            "tint": (d_tint.unwrap_or(0.0) * k).clamp(-150.0, 150.0),
+        });
+    } else if let Some(wb) = partial.get_mut("wb").and_then(Value::as_object_mut)
+        && wb.get("mode").and_then(Value::as_str) == Some("custom")
+    {
+        if let (Some(dt), Some(t)) = (d_tint, wb.get("tint").and_then(Value::as_f64)) {
+            wb.insert("tint".into(), json!((t + dt * k).clamp(-150.0, 150.0)));
+        }
+        if let (Some(dt), Some(t)) = (d_temp, wb.get("temp").and_then(Value::as_f64).filter(|t| *t > 0.0)) {
+            // (the relative scale's steps are 0.8 mired, [`crate::crs::rel_to_kelvin`])
+            wb.insert("temp".into(), json!(1e6 / (1e6 / t - dt.clamp(-100.0, 100.0) * k * 0.8).max(1e6 / 50_000.0)));
+        }
+    }
     let mut reference = json!({"name": look.name, "amount": look.amount});
     if let Some(g) = &look.group {
         reference["group"] = json!(g);
@@ -314,6 +342,42 @@ fn adopt_look(look: crate::adobe_table::EmbeddedLook, partial: &mut Value, targe
     }
     partial["profile"] = json!({"id": id, "amount": look.amount, "look": reference});
     Some(look.name)
+}
+
+/// A look's own slider settings (`params`, XMP properties) at the look's strength `k` (0..2): the sliders that
+/// move away from zero are scaled, hues and the curve regions' splits are kept, and point curves move towards the
+/// straight line.
+fn scale_look_params(params: &mut crate::crs::Props, k: f64) {
+    if (k - 1.0).abs() < 1e-9 {
+        return;
+    }
+    const SLIDERS: [&str; 20] = [
+        "crs:Exposure2012", "crs:Contrast2012", "crs:Highlights2012", "crs:Shadows2012", "crs:Whites2012", "crs:Blacks2012",
+        "crs:Texture", "crs:Clarity2012", "crs:Dehaze", "crs:Vibrance", "crs:Saturation", "crs:ParametricShadows",
+        "crs:ParametricDarks", "crs:ParametricLights", "crs:ParametricHighlights", "crs:ShadowTint", "crs:GrainAmount",
+        "crs:PostCropVignetteAmount", "crs:SplitToningShadowSaturation", "crs:SplitToningHighlightSaturation",
+    ];
+    for (key, vals) in params.iter_mut() {
+        let name = key.strip_prefix("crs:").unwrap_or(key);
+        let scaled = SLIDERS.contains(&key.as_str())
+            || ["SaturationAdjustment", "LuminanceAdjustment", "HueAdjustment"].iter().any(|p| name.starts_with(p))
+            || (name.starts_with("ColorGrade") && (name.ends_with("Sat") || name.ends_with("Lum")))
+            || (["Red", "Green", "Blue"].iter().any(|c| name.starts_with(c)) && (name.ends_with("Hue") || name.ends_with("Saturation")));
+        if scaled {
+            for v in vals.iter_mut() {
+                if let Some(n) = crate::crs::parse_num(v) {
+                    *v = format!("{}", n * k);
+                }
+            }
+        } else if name.starts_with("ToneCurvePV2012") {
+            for v in vals.iter_mut() {
+                let mut xy = v.split(',').filter_map(|s| crate::crs::parse_num(s.trim()));
+                if let (Some(x), Some(y)) = (xy.next(), xy.next()) {
+                    *v = format!("{x}, {}", x + (y - x) * k);
+                }
+            }
+        }
+    }
 }
 
 /// Merge a look's own settings `own` into a photo's: the sliders that add (Light, Presence, Vibrance and
@@ -405,7 +469,8 @@ mod adopt_tests {
         assert_eq!(partial["profile"]["id"], json!(id), "the id an import of the profile's file gives");
         assert_eq!(partial["profile"]["amount"], json!(50.0));
         assert_eq!(partial["profile"]["look"]["name"], json!("Film & Co"));
-        assert_eq!((partial["light"]["highlights"].as_f64(), partial["light"]["shadows"].as_f64()), (Some(-100.0), Some(30.0)));
+        // the look's own sliders at its 50% (Highlights −40, Shadows +30), as Camera Raw applies them
+        assert_eq!((partial["light"]["highlights"].as_f64(), partial["light"]["shadows"].as_f64()), (Some(-90.0), Some(15.0)));
         assert!(lightcraft_pipeline::lut::get(id).is_some(), "usable at once");
         // a preset naming it resolves before the library lists it
         assert_eq!(resolve(&json!({"name": "Film & Co", "group": "Pack"}), &[]), Resolved::Imported(id.into()));
@@ -421,5 +486,24 @@ mod adopt_tests {
         assert!(adopt_embedded_look("<x:xmpmeta/>", &mut plain, crate::crs::Target::Any).is_none());
         assert_eq!(plain, json!({"light": {"exposure": 1.0}}));
         lightcraft_pipeline::lut::unregister(id);
+    }
+}
+
+#[cfg(test)]
+mod look_strength_tests {
+    use super::*;
+
+    #[test]
+    fn a_look_s_sliders_curve_and_tint_follow_its_amount() {
+        let mut params = crate::crs::Props::new();
+        params.insert("crs:Shadows2012".into(), vec!["40".into()]);
+        params.insert("crs:HueAdjustmentRed".into(), vec!["10".into()]);
+        params.insert("crs:ToneCurvePV2012".into(), vec!["0, 20".into(), "255, 235".into()]);
+        params.insert("crs:SplitToningShadowHue".into(), vec!["200".into()]);
+        scale_look_params(&mut params, 0.5);
+        assert_eq!(params["crs:Shadows2012"], vec!["20".to_string()]);
+        assert_eq!(params["crs:HueAdjustmentRed"], vec!["5".to_string()]);
+        assert_eq!(params["crs:ToneCurvePV2012"], vec!["0, 10".to_string(), "255, 245".to_string()], "towards the straight line");
+        assert_eq!(params["crs:SplitToningShadowHue"], vec!["200".to_string()], "a hue to tint towards stays");
     }
 }
