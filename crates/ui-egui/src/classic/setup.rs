@@ -856,9 +856,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 }
                 let lcp = look_once(&mut st).map_or(0, |f| f.lens_profiles);
                 let note = if lcp > 0 {
-                    format!("I also spotted {lcp} of Adobe's lens profiles (.lcp) on this Mac. Those aren't read yet; lensfun covers most lenses.")
+                    format!("I also spotted {lcp} of Adobe's lens profiles (.lcp) on this Mac. They're used as they are, the same ones Lightroom picks; lensfun covers the lenses they don't.")
                 } else {
-                    "Adobe's own .lcp lens profiles aren't read (yet); lensfun covers most lenses.".to_string()
+                    "No Adobe lens profiles on this Mac (Camera Raw installs them); lensfun covers most lenses.".to_string()
                 };
                 l.space(4.0);
                 l.text(&note, t.font(12.5), 0.70, 0.0);

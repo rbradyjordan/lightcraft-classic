@@ -18,7 +18,7 @@ pub struct Found {
     pub preset_files: usize,
     /// Of those, the `.dcp` and `.cube` profiles (they go through `profile.import`).
     pub profile_files: usize,
-    /// Adobe lens profiles (`.lcp`): counted so the assistant can say they aren't read; lensfun's database is used.
+    /// Adobe lens profiles (`.lcp`): counted so the assistant can say they're used (`crate::adobe_lenses`).
     pub lens_profiles: usize,
 }
 
@@ -82,7 +82,7 @@ impl Found {
             "presetFiles": self.preset_files,
             "profileFiles": self.profile_files,
             "adobeLensProfiles": self.lens_profiles,
-            "note": "Catalogs import with library.importLightroom {path}; presets and profiles with classic.lightroom.importPresets. Adobe .lcp lens profiles are not read: lens corrections use the lensfun database.",
+            "note": "Catalogs import with library.importLightroom {path}; presets and profiles with classic.lightroom.importPresets. Adobe .lcp lens profiles installed by Camera Raw are used as Lightroom picks them; lensfun covers other lenses.",
         })
     }
 }

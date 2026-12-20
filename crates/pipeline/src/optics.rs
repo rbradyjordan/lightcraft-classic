@@ -87,6 +87,11 @@ impl Warp {
             wp.lens = Some(*l);
             wp.lens_dist = (o.profile_distortion / 100.0).clamp(0.0, 2.0);
             wp.lens_vig = (o.profile_vignetting / 100.0).clamp(0.0, 2.0);
+        } else if let Some(l) = lens.filter(|l| l.source == lightcraft_develop::LensSource::Builtin) {
+            // a raw's own opcodes, which Camera Raw applies with profile corrections off too
+            wp.lens = Some(*l);
+            wp.lens_dist = 1.0;
+            wp.lens_vig = 1.0;
         }
         wp
     }

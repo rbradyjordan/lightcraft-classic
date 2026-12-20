@@ -30,6 +30,7 @@ pub mod cmd;
 pub mod config;
 pub mod contact_sheet;
 pub mod adobe_table;
+pub mod adobe_lenses;
 pub mod adobe_cameras;
 pub(crate) mod exposure_estimate;
 

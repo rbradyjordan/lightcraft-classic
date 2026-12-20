@@ -35,6 +35,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("TONE_MEAN", 1),
     ("TONE_MEDIAN", 1),
     ("HS_ADAPTIVE", 1),
+    ("CLIP_SDR", 1),
     ("HL", 1),
     ("SH", 1),
     ("CLAR", 1),
@@ -395,6 +396,8 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.f("TONE_MEDIAN", fp.tone_stats[1]);
     // (2: the table for a raw developed as Camera Raw develops it)
     p.f("HS_ADAPTIVE", if !fp.hs_adaptive { 0.0 } else if fp.look_curve.is_some() { 2.0 } else { 1.0 });
+    // (LightCraft Classic: an SDR render under Camera Raw's base clips each channel: `finish::finish`)
+    p.b("CLIP_SDR", fp.look_curve.is_some());
     p.f("HL", fp.hl);
     p.f("SH", fp.sh);
     p.f("CLAR", fp.clar);

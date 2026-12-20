@@ -323,10 +323,14 @@ fn frame_crop_factor(camera: Option<f64>, focal: f64, focal_35mm: Option<f64>) -
 /// (applied as it is, and read again with every decode).
 pub fn for_raw(raw: &lightcraft_raw::RawInfo, meta: impl FnOnce() -> lightcraft_meta::Metadata) -> Option<EmbeddedLens> {
     crate::files::embedded_lens(raw).or_else(|| {
-        let looked_up = database().and_then(|db| {
-            let (w, h) = raw.developed_size();
-            lookup(&db, &meta(), w as f64, h as f64, raw.orientation)
-        });
+        let (w, h) = raw.developed_size();
+        let meta = meta();
+        // LightCraft Classic: the Adobe profile Lightroom would use, when Camera Raw installed one for the lens
+        // (its correction replaces the raw's shading table too, as Camera Raw's does)
+        if let Some(adobe) = crate::adobe_lenses::lookup(&meta, w as f64, h as f64, raw.orientation) {
+            return Some(adobe);
+        }
+        let looked_up = database().and_then(|db| lookup(&db, &meta, w as f64, h as f64, raw.orientation));
         match crate::files::sony_shading(raw) {
             Some(v) => Some(EmbeddedLens { vignette: Some(v), source: LensSource::File, ..looked_up.unwrap_or_default() }),
             None => looked_up,

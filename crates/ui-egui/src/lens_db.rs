@@ -186,7 +186,14 @@ fn database_name(camera: &str, lens: &str) -> Option<String> {
 pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
     use lightcraft_develop::LensSource;
     match p.embedded_lens.as_deref().map(|l| l.source) {
-        Some(LensSource::File) => crate::i18n::tr("Profile: from the file (the camera's own correction)").to_string(),
+        Some(LensSource::File | LensSource::Builtin) => crate::i18n::tr("Profile: from the file (the camera's own correction)").to_string(),
+        Some(LensSource::Adobe) => {
+            let name = lightcraft_engine::adobe_lenses::choose(&p.meta.make, &p.meta.camera, &p.meta.lens)
+                .and_then(|f| f.file_stem())
+                .map(|n| n.to_string_lossy().trim_end_matches(" - RAW").to_string())
+                .unwrap_or_else(|| p.meta.lens.trim().to_string());
+            crate::i18n::tr_format!("Profile: {} (Adobe)", name)
+        }
         Some(LensSource::Database) => {
             let name = database_name(&p.meta.camera, &p.meta.lens).unwrap_or_else(|| p.meta.lens.trim().to_string());
             crate::i18n::tr_format!("Profile: {} (lens database)", name)

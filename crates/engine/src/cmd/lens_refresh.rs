@@ -73,6 +73,34 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<Photo
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
     missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| crate::lens_profiles::profile_name(db, camera, lens).is_some())
+        .into_iter()
+        .chain(adobe_missing(cat, ids))
+        .fold(Vec::new(), |mut v, m| {
+            if !v.iter().any(|x: &Missing| x.id == m.id) {
+                v.push(m);
+            }
+            v
+        })
+}
+
+/// (LightCraft Classic) Raws holding a lens-database profile, or none, whose lens one of the installed Adobe profiles
+/// covers: read again so they take the profile Lightroom uses (once read they hold it, and aren't listed again).
+fn adobe_missing(cat: &Catalog, ids: Option<&[PhotoId]>) -> Vec<Missing> {
+    let copies = copies_of(cat);
+    let mut seen = std::collections::HashSet::new();
+    cat.photos()
+        .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id)))
+        .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
+        .filter(|p| p.develops_raw() && seen.insert(p.id))
+        .filter(|p| p.embedded_lens.as_deref().is_none_or(|l| l.source == LensSource::Database))
+        .filter(|p| {
+            let lens = p.meta.lens.trim();
+            !lens.is_empty() && crate::adobe_lenses::choose(&p.meta.make, &p.meta.camera, lens).is_some()
+        })
+        .filter_map(|p| {
+            p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), checked: String::new(), lookup: lookup_key(cat, p, &copies) })
+        })
+        .collect()
 }
 
 /// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens)` saying
@@ -90,7 +118,7 @@ pub(crate) fn missing_with(
     // a photo and its virtual copies list the photo once, in library order
     let mut seen = std::collections::HashSet::new();
     let mut pairs: std::collections::HashMap<(&str, &str), bool> = std::collections::HashMap::new();
-    let from_database = |p: &Photo| p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
+    let from_database = |p: &Photo| p.embedded_lens.as_deref().is_some_and(|l| matches!(l.source, LensSource::Database | LensSource::Adobe));
     let sweep = ids.is_none() && !again;
     let copies = copies_of(cat);
     cat.photos()
@@ -149,7 +177,7 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
             // nothing found for a photo without a database profile: a file's own correction is Reload's business
-            let from_database = p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
+            let from_database = p.embedded_lens.as_deref().is_some_and(|l| matches!(l.source, LensSource::Database | LensSource::Adobe));
             if info.embedded_lens.is_some() || from_database {
                 let mine = crate::cmd::convert::lens_ops(id, p, &info);
                 if !mine.is_empty() {

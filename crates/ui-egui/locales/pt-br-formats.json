@@ -319,6 +319,7 @@
   "Where should the Lightroom catalog “{catalog}” go?": "Para onde vai o catálogo do Lightroom “{catalog}”?",
   "Merge into the open library “{library}” ({count} photo{})": "Mesclar na biblioteca aberta “{library}” ({count} foto{})",
   "Profile: {} (lens database)": "Perfil: {} (banco de dados de lentes)",
+  "Profile: {} (Adobe)": "Perfil: {} (Adobe)",
   "No lens profile found for {}.": "Nenhum perfil de lente encontrado para {}.",
   "{n} photos got their lens profile": "{n} fotos receberam o perfil da lente",
   "Photo: {name}": "Foto: {name}",

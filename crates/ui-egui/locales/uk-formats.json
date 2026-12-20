@@ -319,6 +319,7 @@
   "Where should the Lightroom catalog “{catalog}” go?": "Куди імпортувати каталог Lightroom «{catalog}»?",
   "Merge into the open library “{library}” ({count} photo{})": "Об’єднати з відкритою бібліотекою «{library}» (фото: {count}){:.0}",
   "Profile: {} (lens database)": "Профіль: {} (база об'єктивів)",
+  "Profile: {} (Adobe)": "Профіль: {} (Adobe)",
   "No lens profile found for {}.": "Профіль об'єктива для {} не знайдено.",
   "{n} photos got their lens profile": "Профіль об'єктива отримали фото: {n}",
   "Photo: {name}": "Фото: {name}",

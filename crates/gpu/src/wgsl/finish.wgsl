@@ -1232,7 +1232,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_PROOF) != 0u && pu(F_PROOF_DISP_WARN) != 0u && warn == 0u && out_of_gamut(r, tg)) {
         warn = 2u;
     }
-    r = gamut_apply(r, oy, tg, peak);
+    // (LightCraft Classic: an SDR render clips each channel, as Camera Raw does: `finish::finish`)
+    r = select(gamut_apply(r, oy, tg, peak), clamp(r, vec3<f32>(0.0), vec3<f32>(1.0)), !hdr && pu(F_CLIP_SDR) != 0u);
 
     // --- encode, curves, grain
     var e = vec3<f32>(encode_srgb(r.x), encode_srgb(r.y), encode_srgb(r.z));

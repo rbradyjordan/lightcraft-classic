@@ -789,6 +789,10 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 None => mul3(to_out, d),
             };
             let (mapped, t) = gamut_map_to(r, *out_luma, peak);
+            // LightCraft Classic: an SDR render under Camera Raw's base (`look_curve`) clips each channel, as Camera Raw's conversion to the output space does
+            // (Dec 20 2026: dark saturated blues 2 to 2.2 dE nearer Camera Raw than desaturating towards luminance,
+            // which took the blue channel down); `t` still says how far out of gamut the colour was
+            let mapped = if hdr || fp.look_curve.is_none() { mapped } else { r.map(|v| v.clamp(0.0, 1.0)) };
             if fp.proof.as_ref().is_some_and(|pp| pp.display_warning) && warn.is_none() && out_of_gamut(r, t) {
                 warn = Some(crate::output::PROOF_DISPLAY_WARNING);
             }

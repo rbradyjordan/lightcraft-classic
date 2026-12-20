@@ -319,6 +319,7 @@
   "Where should the Lightroom catalog “{catalog}” go?": "Lightroom 目录“{catalog}”要导入到哪里？",
   "Merge into the open library “{library}” ({count} photo{})": "合并到当前打开的图库“{library}”（{count} 张照片）{:.0}",
   "Profile: {} (lens database)": "配置文件：{}（镜头数据库）",
+  "Profile: {} (Adobe)": "配置文件：{}（Adobe）",
   "No lens profile found for {}.": "未找到 {} 的镜头配置文件。",
   "{n} photos got their lens profile": "{n} 张照片获得了镜头配置文件",
   "Photo: {name}": "照片：{name}",

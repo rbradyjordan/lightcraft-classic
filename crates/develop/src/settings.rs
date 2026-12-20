@@ -966,7 +966,8 @@ impl Default for Optics {
 /// (`WarpRectilinear`, `FixVignetteRadial`), or a raw reader's equivalent of the camera's own correction (Panasonic /
 /// Leica RW2 distortion, `lightcraft_raw`'s `vendor/rw2.rs`). This is camera/file data (stored on the photo record, not in the develop
 /// settings); "Enable Profile Corrections" applies it, scaled by the profile distortion/vignetting amounts.
-/// LightCraft never uses Adobe LCP lens profiles.
+/// (LightCraft Classic: or one of the Adobe lens profiles Camera Raw installed on the owner's Mac, read in place,
+/// [`LensSource::Adobe`].)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmbeddedLens {
@@ -988,8 +989,14 @@ pub enum LensSource {
     /// The file's own correction (DNG opcodes, a camera's correction a raw reader converts).
     #[default]
     File,
+    /// (LightCraft Classic) A DNG's own opcodes, which Camera Raw applies whatever "Enable Profile Corrections" says:
+    /// applied with the switch off too.
+    Builtin,
     /// A profile from a lensfun-format lens database, matched by the lens named in the file.
     Database,
+    /// (LightCraft Classic) One of the Adobe lens profiles Camera Raw installed on this Mac, matched as Lightroom
+    /// matches it (`lightcraft_lensdb::lcp`).
+    Adobe,
 }
 
 impl LensSource {

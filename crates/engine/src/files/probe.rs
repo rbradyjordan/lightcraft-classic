@@ -118,6 +118,11 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
     if lens.warp.is_none() && lens.vignette.is_none() && !lens.has_stages() {
         return None;
     }
+    // (LightCraft Classic) a DNG's opcodes are part of the image to Camera Raw, applied with profile corrections off
+    // too; a raw reader's conversion of a camera's own correction (a CR3's, an RW2's) follows the switch
+    if raw.format == lightcraft_raw::RawFormat::Dng {
+        lens.source = lightcraft_develop::LensSource::Builtin;
+    }
     Some(lightcraft_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
 }
 

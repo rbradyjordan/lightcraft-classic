@@ -35,7 +35,10 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// 19: Whites lifts as Camera Raw does towards +100 and under Highlights −, most in a dark frame (Dec 19 2026).
 /// 20: Whites + per channel in Rec.709 primaries (bright colours keep their saturation); grain at Camera Raw's strength
 /// by Size, Roughness and the raw's size, a fixed share of the frame, and none on clipped white (Dec 20 2026).
-const CLASSIC_RENDER: u64 = 20;
+/// 21: lens corrections follow Lightroom's switch (a DNG's own opcodes apply either way) and use the installed Adobe
+/// lens profile Lightroom would pick; an SDR render clips each
+/// channel into the output space as Camera Raw does (Dec 20 2026).
+const CLASSIC_RENDER: u64 = 21;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -291,7 +294,7 @@ impl DecodedSource {
 }
 
 /// The lens profile a render uses: the file's own correction as decoded (`decoded`, it is part of the file), else the
-/// catalog's database profile (`catalog`, [`lightcraft_catalog::Photo::embedded_lens`]). A file correction the
+/// catalog's database or Adobe profile (`catalog`, [`lightcraft_catalog::Photo::embedded_lens`]). A file correction the
 /// catalog still holds but the decode no longer finds (the original was replaced) is not restored. A database profile
 /// is never taken from the decode, so a cached render, a fresh decode and the Optics panel all use the one profile the photo holds, and a
 /// change to it (a database update looked up again, `cmd::lens_refresh`) changes the render keys
@@ -301,8 +304,8 @@ pub(crate) fn pinned_lens(
     catalog: Option<lightcraft_develop::EmbeddedLens>,
 ) -> Option<lightcraft_develop::EmbeddedLens> {
     match decoded {
-        Some(l) if l.source == lightcraft_develop::LensSource::File => Some(l),
-        _ => catalog.filter(|c| c.source == lightcraft_develop::LensSource::Database),
+        Some(l) if matches!(l.source, lightcraft_develop::LensSource::File | lightcraft_develop::LensSource::Builtin) => Some(l),
+        _ => catalog.filter(|c| matches!(c.source, lightcraft_develop::LensSource::Database | lightcraft_develop::LensSource::Adobe)),
     }
 }
 

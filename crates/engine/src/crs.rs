@@ -97,7 +97,8 @@ const NON_ADJUSTMENT: &[&str] = &[
     "crs:CompatibleVersion",
     "crs:CameraProfileDigest",
     "crs:LensProfileDigest",
-    // the lens profile Lightroom picked: ours is the file's own, only `LensProfileEnable` carries over
+    // the lens profile Lightroom picked: LightCraft Classic picks the same installed Adobe profile by the same rule
+    // (`adobe_lenses`), so only `LensProfileEnable` carries over
     "crs:LensProfileName",
     "crs:LensProfileFilename",
     "crs:LensProfileIsEmbedded",
@@ -439,14 +440,19 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     }
 
     // ---- Optics (manual corrections; lens profiles are ours, only the switch carries over).
-    // Our profile corrections are the file's own (DNG-embedded) ones, which Lightroom applies
-    // whatever its "Enable Profile Corrections" box says [inferred]: so only an enabling switch
-    // carries over, and `LensProfileEnable=0` (the default in most presets) leaves ours as it is.
-    if boolean(props, "crs:LensProfileEnable") == Some(true) {
-        put(o, "optics.lens_profile", json!(true));
-        // the profile's vignetting strength (Lens Corrections: Amount, 0 to 200); distortion stays: the file's own
-        // correction is the one Camera Raw always applies, whatever that amount says
-        n(o, "LensProfileVignettingScale", "optics.profile_vignetting");
+    // The switch carries over both ways, as in Lightroom: `LensProfileEnable=0` turns profile corrections off
+    // (measured Dec 20 2026: Camera Raw renders Sony and Canon RF raws with it uncorrected, corners up to 10 L*
+    // darker and the frame 0.4 to 1% wider than corrected). A DNG's own opcodes are applied either way
+    // (`lightcraft_pipeline::optics`), as Camera Raw applies them.
+    match boolean(props, "crs:LensProfileEnable") {
+        Some(true) => {
+            put(o, "optics.lens_profile", json!(true));
+            // the profile's vignetting strength (Lens Corrections: Amount, 0 to 200); distortion stays: the file's own
+            // correction is the one Camera Raw always applies, whatever that amount says
+            n(o, "LensProfileVignettingScale", "optics.profile_vignetting");
+        }
+        Some(false) => put(o, "optics.lens_profile", json!(false)),
+        None => {}
     }
     if let Some(b) = boolean(props, "crs:AutoLateralCA") {
         put(o, "optics.remove_ca", json!(b));

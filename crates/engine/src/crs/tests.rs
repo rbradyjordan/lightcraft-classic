@@ -574,13 +574,15 @@ fn lightroom_profile_bookkeeping_is_not_reported() {
 }
 
 #[test]
-fn disabled_lens_profile_switch_keeps_embedded_corrections() {
-    // Lightroom applies a file's built-in lens corrections regardless of its profile switch,
-    // and ours are only those: a preset's `LensProfileEnable=0` must not turn them off
+fn lens_profile_switch_carries_over_both_ways() {
+    // as in Lightroom, a packet's `LensProfileEnable=0` turns profile corrections off (a raw's own opcodes still
+    // apply: `lightcraft_pipeline::optics`), `1` turns them on, and a packet without it leaves them as they are
     let p = props(&preset_packet("", ""));
     let mut d = DevelopSettings::default();
     d.optics.lens_profile = true;
-    assert!(apply_partial(&d, &to_partial(&p, Target::Any), 1.0).optics.lens_profile);
+    assert!(!apply_partial(&d, &to_partial(&p, Target::Any), 1.0).optics.lens_profile);
     let on = props(&preset_packet("", "").replace(r#"crs:LensProfileEnable="0""#, r#"crs:LensProfileEnable="1""#));
     assert!(apply_partial(&DevelopSettings::default(), &to_partial(&on, Target::Any), 1.0).optics.lens_profile);
+    let none = props(&preset_packet("", "").replace(r#"crs:LensProfileEnable="0""#, ""));
+    assert!(apply_partial(&d, &to_partial(&none, Target::Any), 1.0).optics.lens_profile);
 }
