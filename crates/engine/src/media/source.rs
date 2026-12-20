@@ -33,7 +33,9 @@ pub const RENDER_CACHE_VERSION: u64 = 93 + CLASSIC_RENDER * 1_000_000;
 /// 18: lens corrections, Transform and a turned crop resample with an 8-tap kernel that keeps grain even (no rings
 /// or lattice in the sharpening mask).
 /// 19: Whites lifts as Camera Raw does towards +100 and under Highlights −, most in a dark frame (Dec 19 2026).
-const CLASSIC_RENDER: u64 = 19;
+/// 20: Whites + per channel in Rec.709 primaries (bright colours keep their saturation); grain at Camera Raw's strength
+/// by Size, Roughness and the raw's size, a fixed share of the frame, and none on clipped white (Dec 20 2026).
+const CLASSIC_RENDER: u64 = 20;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

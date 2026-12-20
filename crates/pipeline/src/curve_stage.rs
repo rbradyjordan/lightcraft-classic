@@ -42,6 +42,27 @@ pub struct CurveStage {
     /// Whites alone, when Refine Saturation is below 1: the saturation it restores is the colour's after Whites, as
     /// Lightroom's Refine Saturation belongs to the tone curve and Whites comes before it.
     pub whites: Option<Lut1>,
+    /// Whites + as a step of its own ahead of `base`, per channel in Rec.709 primaries: Camera Raw lifts each channel
+    /// by the Whites curve, so a bright colour's low channel moves as a grey of its own value would and the colour stays
+    /// saturated as it reaches white (hue-preserving, as the curves are, it washed out by up to 30 chroma; measured on
+    /// Camera Raw renders, Dec 20 2026).
+    pub first: Option<Lut1>,
+}
+
+/// Linear Rec.2020 to linear Rec.709 and back (ITU-R BT.2087; `finish.wgsl` reads the same).
+pub const TO_709: [[f32; 3]; 3] = [[1.660_491, -0.587_641, -0.072_850], [-0.124_550, 1.132_900, -0.008_349], [-0.018_151, -0.100_579, 1.118_730]];
+pub const FROM_709: [[f32; 3]; 3] = [[0.627_404, 0.329_283, 0.043_313], [0.069_097, 0.919_540, 0.011_362], [0.016_391, 0.088_013, 0.895_595]];
+
+/// `table` on each channel of linear ProPhoto `pc` (in [0, 1]) in Rec.709 primaries, sRGB-encoded; what a channel has
+/// outside [0, 1] there (a colour beyond Rec.709) passes through. Linear ProPhoto out, in [0, 1].
+fn per_channel_709(table: &Lut1, pc: [f32; 3]) -> [f32; 3] {
+    let (to, from) = matrices();
+    let s = mul3(&TO_709, mul3(from, pc));
+    let t: [f32; 3] = std::array::from_fn(|j| {
+        let v = s[j].clamp(0.0, 1.0);
+        srgb_to_linear(table.eval(linear_to_srgb(v))) + (s[j] - v)
+    });
+    mul3(to, mul3(&FROM_709, t)).map(|v| v.clamp(0.0, 1.0))
 }
 
 /// A bump of peak 1 at `p / (p + q)`, near 0 at black and white. `x` and `1 − x` are held at 1e-12 and above, as in
@@ -312,9 +333,12 @@ impl CurveStage {
         }
         let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
         let mut base = if parametric_on { parametric(c) } else { Lut1::identity(N) };
-        if let Some(w) = &w {
+        // (Whites + per channel ahead of the rest; Whites − hue-preserving with it)
+        let first = w.clone().filter(|_| s.light.whites > 0.0);
+        if let Some(w) = w.as_ref().filter(|_| first.is_none()) {
             base = base.compose_len(w, N);
         }
+
         if master {
             base = MonotoneCurve::new(&to_pts(&c.master)).to_lut(N).compose_len(&base, N);
         }
@@ -332,8 +356,8 @@ impl CurveStage {
         });
         let curves_on = parametric_on || master || chans.iter().any(|b| *b);
         let refine = if curves_on { (c.refine_saturation / 100.0).clamp(0.0, 1.0) as f32 } else { 1.0 };
-        let whites = w.filter(|_| refine < 1.0);
-        Some(CurveStage { chan, base, refine, whites })
+        let whites = w.filter(|_| refine < 1.0 && first.is_none());
+        Some(CurveStage { chan, base, refine, whites, first })
     }
 
     /// Linear Rec.2020 in and out (display referred, after the tone map).
@@ -345,16 +369,13 @@ impl CurveStage {
     pub fn apply(&self, d: [f32; 3]) -> [f32; 3] {
         let (to, from) = matrices();
         let p = mul3(to, d);
-        let pc = p.map(|v| v.clamp(0.0, 1.0));
-        let e = pc.map(linear_to_srgb);
-        let (mut hi, mut lo) = (0usize, 0usize);
-        for k in 1..3 {
-            if e[k] > e[hi] {
-                hi = k;
-            }
-            if e[k] < e[lo] {
-                lo = k;
-            }
+        let mut pc = p.map(|v| v.clamp(0.0, 1.0));
+        let mut e = pc.map(linear_to_srgb);
+        let (mut hi, mut lo) = extremes(e);
+        if let Some(table) = &self.first {
+            pc = per_channel_709(table, pc);
+            e = pc.map(linear_to_srgb);
+            (hi, lo) = extremes(e);
         }
         let base = hue_preserving(&self.base, e, pc, hi, lo);
         let curved: [f32; 3] = std::array::from_fn(|k| self.chan[k].eval(linear_to_srgb(base[k])));
@@ -362,6 +383,7 @@ impl CurveStage {
         let mut q = lin(curved);
         if self.refine < 1.0 {
             // the saturation back towards the input's after Whites, at the curves' luminance
+            // (with Whites as a step of its own, `e` is already the colour after it)
             let reference = match &self.whites {
                 Some(w) => hue_preserving(w, e, pc, hi, lo).map(linear_to_srgb),
                 None => e,
@@ -378,6 +400,20 @@ impl CurveStage {
         }
         mul3(from, q)
     }
+}
+
+/// The largest and the smallest channel of `e`.
+fn extremes(e: [f32; 3]) -> (usize, usize) {
+    let (mut hi, mut lo) = (0usize, 0usize);
+    for k in 1..3 {
+        if e[k] > e[hi] {
+            hi = k;
+        }
+        if e[k] < e[lo] {
+            lo = k;
+        }
+    }
+    (hi, lo)
 }
 
 /// `table` on the largest and smallest channel of the encoded colour `e` (`pc` in linear light, `hi` and `lo` its

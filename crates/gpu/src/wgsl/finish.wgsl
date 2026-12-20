@@ -153,6 +153,18 @@ fn stage_hue_preserving(o: u32, e: vec3<f32>, pc: vec3<f32>, hi: u32, lo: u32) -
     return out;
 }
 
+// `curve_stage::per_channel_709`: the table at `o` on each channel of linear ProPhoto `pc` in Rec.709 primaries,
+// sRGB-encoded; what a channel has outside [0, 1] there passes through.
+fn stage_per_channel_709(o: u32, pc: vec3<f32>) -> vec3<f32> {
+    let s = mul3(REC709_FROM_2020, mul3(PRO_TO_2020, pc));
+    var t = vec3<f32>(0.0);
+    for (var k = 0u; k < 3u; k++) {
+        let v = clamp(s[k], 0.0, 1.0);
+        t[k] = srgb_linear(stage_lut(o, srgb_exact(v))) + (s[k] - v);
+    }
+    return clamp(mul3(PRO_FROM_2020, mul3(REC709_TO_2020, t)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 // `CurveStage::apply`: the base table on the largest and smallest channel of sRGB-encoded linear ProPhoto, the
 // middle one keeping its place between them in linear light, then the red, green and blue curves per channel. Above white
 // and below black each channel keeps slope 1.
@@ -171,6 +183,22 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
         }
     }
     let off = pu(F_STAGE_OFF);
+    if (pu(F_STAGE_FIRST) != 0u) {
+        // Whites + per channel in Rec.709 primaries, ahead of the rest (`CurveStage::first`; its table follows the base
+        // table, in the slot Whites alone takes for Refine Saturation, which it never shares a render with)
+        pc = stage_per_channel_709(off + 4u * CURVE_N, pc);
+        e = vec3<f32>(srgb_exact(pc.x), srgb_exact(pc.y), srgb_exact(pc.z));
+        hi = 0u;
+        lo = 0u;
+        for (var k = 1u; k < 3u; k++) {
+            if (e[k] > e[hi]) {
+                hi = k;
+            }
+            if (e[k] < e[lo]) {
+                lo = k;
+            }
+        }
+    }
     let base = stage_hue_preserving(off + 3u * CURVE_N, e, pc, hi, lo);
     var curved = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {

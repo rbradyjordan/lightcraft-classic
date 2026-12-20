@@ -1020,10 +1020,10 @@ pub fn lift(v: f32) -> f32 {
     if v <= 0.040_45 { v } else { (v + 0.055) / 2.4 }
 }
 
-/// How strong the grain is at encoded luminance `lum`, measured on Camera Raw renders (Amount 25 to 100 on
-/// a Canon raw, by luminance band): strongest in the lower mid-tones, nearly level above them, about a
-/// fifth less in the deep shadows and the top highlights. The grain is luminance grain: every channel moves
-/// by the same amount. (`finish.wgsl` reads the same knots.)
+/// How strong the grain is at encoded luminance `lum`, measured on Camera Raw renders (Size 0 to 100, Roughness 0 to
+/// 85, on three cameras' raws, by luminance band; Dec 20 2026): level from the lower shadows to the light tones, less in
+/// the deepest shadows, and gone at white, so a blown highlight stays clean white as in Lightroom. The grain is
+/// luminance grain: every channel moves by the same amount. (`finish.wgsl` reads the same knots.)
 #[inline]
 pub fn tone_weight(lum: f32) -> f32 {
     let lum = lum.clamp(0.0, 1.0);
@@ -1038,13 +1038,51 @@ pub fn tone_weight(lum: f32) -> f32 {
 }
 
 /// [`tone_weight`]'s knots: (encoded luminance, weight).
-pub const TONE_KNOTS: [[f32; 2]; 7] = [[0.0, 0.62], [0.09, 0.80], [0.25, 1.07], [0.47, 1.0], [0.72, 0.98], [0.93, 0.84], [1.0, 0.78]];
+pub const TONE_KNOTS: [[f32; 2]; 9] =
+    [[0.0, 0.45], [0.03, 0.62], [0.09, 0.80], [0.2, 0.99], [0.47, 1.0], [0.88, 0.97], [0.95, 0.9], [0.98, 0.5], [1.0, 0.0]];
 
 /// [`CrystalGrain::fine`] at Roughness 15 and below: the share of the coarse part taken out, the reach of
 /// the square that measures it (crystal widths), and how much the rest is raised to keep its strength.
 const FINE_CUT: f32 = 0.7;
 const FINE_REACH: f32 = 2.0;
 const FINE_GAIN: f32 = 0.058;
+
+/// The long edge (pixels) at which Camera Raw's grain is the per-pixel grain the crystal tables were fitted on; on other
+/// photos its crystals keep their share of the frame (Camera Raw renders of 5088, 7008 and 8192 px raws, Dec 20 2026).
+const PHOTO_LONG: f64 = 8192.0;
+
+/// Sizes and Roughnesses of [`STRENGTH`]'s grid.
+const STRENGTH_SIZES: [f64; 6] = [0.0, 10.0, 25.0, 40.0, 60.0, 100.0];
+const STRENGTH_ROUGH: [f64; 5] = [0.0, 15.0, 35.0, 50.0, 85.0];
+/// Camera Raw's grain over this model's at [`PHOTO_LONG`] (luminance standard deviation in the mid-tones, Amount 50),
+/// by Size (rows) and Roughness (columns); Size 0 and 100 were measured at Roughness 50 and take their neighbour's
+/// Roughness profile.
+const STRENGTH: [[f64; 5]; 6] = [
+    [2.04, 2.00, 1.70, 1.40, 1.06],
+    [1.69, 1.658, 1.407, 1.159, 0.883],
+    [1.237, 1.225, 1.131, 1.048, 1.004],
+    [1.66, 1.747, 1.771, 1.724, 1.608],
+    [2.022, 2.195, 2.324, 2.306, 2.115],
+    [2.436, 2.644, 2.80, 2.778, 2.548],
+];
+/// How that ratio follows the photo's size by Size: `(PHOTO_LONG / long) ^ d` (fine grain is relatively stronger on a
+/// smaller raw, coarse grain, which Camera Raw also softens above Size 25, weaker).
+const STRENGTH_BY_LONG: [f64; 6] = [0.28, 0.669, 0.464, -0.358, -0.911, -1.352];
+
+/// Camera Raw's grain strength over this model's for Size `size`, Roughness `rough` on a photo `long` pixels long.
+fn camera_raw_strength(size: f64, rough: f64, long: f64) -> f64 {
+    let at = |xs: &[f64], v: f64| -> (usize, f64) {
+        let v = v.clamp(xs[0], xs[xs.len() - 1]);
+        let i = xs.windows(2).position(|w| v <= w[1]).unwrap_or(xs.len() - 2);
+        (i, (v - xs[i]) / (xs[i + 1] - xs[i]))
+    };
+    let ((i, ti), (j, tj)) = (at(&STRENGTH_SIZES, size), at(&STRENGTH_ROUGH, rough));
+    let row = |r: &[f64; 5]| r[j] + (r[j + 1] - r[j]) * tj;
+    let k = row(&STRENGTH[i]) + (row(&STRENGTH[i + 1]) - row(&STRENGTH[i])) * ti;
+    let d = STRENGTH_BY_LONG[i] + (STRENGTH_BY_LONG[i + 1] - STRENGTH_BY_LONG[i]) * ti;
+    let rel = if long > 0.0 { PHOTO_LONG / long } else { 1.0 };
+    k * rel.powf(d)
+}
 
 /// The tone weight at mid grey (what [`CrystalGrain::k`] is calibrated at).
 fn mid_weight() -> f32 {
@@ -1079,7 +1117,8 @@ impl CrystalGrain {
     /// The same grain laid on the photo's own pixels: `full_long` is the photo's long edge in pixels and
     /// `px_per_long` the render's (`None`: the render is too small to show any).
     pub fn per_pixel(mut self, g: &Grain, full_long: f64, px_per_long: f64) -> Option<CrystalGrain> {
-        let scale = full_long / REF_LONG;
+        // Camera Raw's crystals keep their share of the frame: the same grain over the whole photo whatever its pixel count
+        let scale = PHOTO_LONG / REF_LONG;
         let foot = (TILE_PER_LONG * scale / px_per_long) as f32;
         if !(scale.is_finite() && scale > 0.0 && foot.is_finite() && foot > 0.0 && foot < MAX_FOOTPRINT) {
             return None;
@@ -1089,10 +1128,11 @@ impl CrystalGrain {
         // measured on Camera Raw renders (Roughness 0, 15, 50, 100 at Amount 50, Size 25)
         let r = slider(g.roughness, 50.0);
         let d = r / 100.0 - 0.5;
-        let beta = FINE_CUT * ((50.0 - r) / 35.0).clamp(0.0, 1.0) as f32;
+        let beta = FINE_CUT * ((50.0 - r as f32) / 35.0).clamp(0.0, 1.0);
         self.fine = [beta, FINE_REACH * 2.0 * CrystalLook::new(g.size, g.roughness).width as f32];
         let level = (1.0 + 0.095 * d + 1.63 * d * d) / (1.0 - 0.084 * d + 1.6384 * d * d);
-        self.k *= level as f32 * (1.0 + FINE_GAIN * beta);
+        let camera_raw = camera_raw_strength(slider(g.size, 25.0), r, full_long);
+        self.k *= level as f32 * (1.0 + FINE_GAIN * beta) * camera_raw as f32;
         Some(self)
     }
 

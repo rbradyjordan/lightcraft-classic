@@ -424,6 +424,8 @@ fn constants() -> String {
         ("OK_FROM_LAB", from_lab),
         ("PRO_FROM_2020", to_pro),
         ("PRO_TO_2020", from_pro),
+        ("REC709_FROM_2020", lightcraft_pipeline::curve_stage::TO_709),
+        ("REC709_TO_2020", lightcraft_pipeline::curve_stage::FROM_709),
     ] {
         let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
         s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
