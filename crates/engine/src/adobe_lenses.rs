@@ -2,8 +2,8 @@
 //! (`/Library/Application Support/Adobe/CameraRaw/LensProfiles` and the same folder in the user's Library), matched to
 //! a raw as Lightroom matches them: the lens the camera names (Exif `LensModel` = the profile's `stCamera:Lens`) on a
 //! camera of the same make, preferring a raw-data profile, then one made for the same body, then Adobe's own.
-//! Checked Dec 20 2026 against the owner's catalog: Lightroom chose the same file for every photo of the four lenses
-//! it used profiles for (1,264 photos). Lenses Lightroom corrects from the raw's own data (Canon RF) keep that.
+//! Checked Dec 20 2026 against the owner's catalog: Lightroom chose the same file for every photo of the lenses it used
+//! profiles for (1,264 photos). Canon's own RF lenses, which Lightroom corrects from the raw's own data, keep that.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -69,6 +69,12 @@ pub fn choose(make: &str, model: &str, lens: &str) -> Option<&'static PathBuf> {
     let (lens, model) = (norm(lens), norm(model));
     let brand = norm(make).split(' ').next().unwrap_or_default().to_string();
     if lens.is_empty() || brand.is_empty() {
+        return None;
+    }
+    // Canon's own RF lenses: Lightroom corrects from the lens data in the raw ("Camera Settings", for every one of
+    // the 1,278 such photos in the owner's catalog), not from the installed profile of the same lens, which differs
+    // (a photo with the RF 28-70 F2 rendered 3.8 dE from Camera Raw that way against 10.5 with the file)
+    if brand == "canon" && lens.starts_with("rf") {
         return None;
     }
     index()
