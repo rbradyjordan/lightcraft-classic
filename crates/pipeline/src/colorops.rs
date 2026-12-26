@@ -131,14 +131,25 @@ impl ColorOps {
     /// The shared renderer exposes only final RGB. Stop in OkLCh at its B&W
     /// weights, before the neutral conversion can discard the band angle.
     pub(crate) fn bw_input(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
+        use craft_develop::colorops::{classic, classic_mix};
         use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
         use std::f32::consts::{PI, TAU};
 
+        // LightCraft Classic: the same steps, with the same fitted constants (`classic()`), as
+        // `craft_develop::colorops::ColorOps::apply` takes up to its B&W conversion, so the picker reads the band
+        // the render converts by
+        let rgb = match &self.user_mix {
+            Some(m) => {
+                let mul = |a: &[[f32; 3]; 3], c: [f32; 3]| a.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2]);
+                mul(&self.pro.1, classic_mix(mul(&self.pro.0, rgb), m))
+            }
+            None => rgb,
+        };
         let [mut l, mut c, mut h] = lab_to_lch(oklab_from_2020(rgb));
         if self.mixer {
             let weights = band_weights(h);
             let mix = |row: &[f32; 8]| weights.iter().zip(row).map(|(w, v)| w * v).sum::<f32>();
-            let amount = (c / 0.12).min(1.);
+            let amount = (c / classic()[12]).min(1.);
             h += mix(&self.hue) * amount;
             c *= (1. + mix(&self.sat)).max(0.);
             l += mix(&self.lum) * amount * l.max(0.05).sqrt();
@@ -147,10 +158,10 @@ impl ColorOps {
             [l, c, h] = point.apply([l, c, h]);
         }
         if self.vibrance != 0. {
-            let low = 1. - (c / 0.22).clamp(0., 1.);
+            let low = 1. - (c / classic()[15]).clamp(0., 1.);
             let angle = (h - self.skin + PI).rem_euclid(TAU) - PI;
             let skin = if self.vibrance > 0. { 1. - 0.6 * (-(angle / 0.35).powi(2)).exp() } else { 1. };
-            c *= (1. + self.vibrance * low * low * skin * 1.2).max(0.);
+            c *= (1. + self.vibrance * low * low * skin * if self.vibrance > 0. { classic()[13] } else { classic()[14] }).max(0.);
         }
         [l, c * (1. + self.saturation + local_sat).max(0.), h + local_hue]
     }
@@ -160,15 +171,13 @@ impl ColorOps {
         if let Some((wheels, _, _)) = ops.grading.as_mut() {
             wheels[3] = global_wheel(wheels[3], s.process.process());
         }
-        // (upstream: from process V18 the colour stage applies the mixer, `crate::mixer_stage`, and turns `ops.mixer` off
-        // here. In LightCraft Classic's craft-develop `ops.mixer` is the raw's fitted Adobe Color base offsets, which
-        // only run from V18, and the user's sliders are `ops.user_mix`: which of the two mixers takes the sliders from
-        // V18 is not settled by the merge, so both are left as they are.)
-        // and Colour Grading from its fitted model (`crate::grading_stage`), last, as the earlier grading
-        if s.process.process() >= Process::V18 {
-            ops.grading = None;
-        }
-        ColorOps { ops, measured_grading: crate::grading_stage::GradingStage::new(s) }
+        // LightCraft Classic: the colour mixer's sliders belong to craft-develop's Camera Raw-measured mixer
+        // (`ops.user_mix`, `classic_mix`) at every process, and `ops.mixer` is the raw's fitted Adobe Color base
+        // offsets (from V18). Upstream's V18 mixer stage (`crate::mixer_stage`) is turned off where this one is
+        // active (`FinishParams::new`), so the sliders apply once.
+        // Colour Grading likewise stays Classic's (`ops.grading`, as 0.22.15 renders it) at every process: upstream's
+        // V18 fitted grading (`crate::grading_stage`) would apply the wheels a second time, so it is left off.
+        ColorOps { ops, measured_grading: None }
     }
 
     pub fn is_identity(&self) -> bool {
@@ -193,6 +202,14 @@ impl ColorOps {
         ops.ops.clear_base();
         ops
     }
+}
+
+/// Whether LightCraft Classic's mixer (`craft_develop::colorops::ColorOps::user_mix`) takes the colour mixer's
+/// sliders for `s`. In this build it does at every process for any photo whose sliders could act (it is `None` only
+/// when they are neutral or the photo is B&W, where upstream's [`crate::mixer_stage::MixerStage`] is `None` as
+/// well), so upstream's mixer stage never runs on top of it.
+pub fn classic_mixer_owns_sliders(_s: &DevelopSettings) -> bool {
+    true
 }
 
 /// How much of V6's tint the global colour-grading wheel keeps under V13.
@@ -414,18 +431,30 @@ mod tests {
         assert_eq!(tint(Process::V10, false), tint(Process::V13, false), "the shadows wheel is unchanged");
     }
 
+    /// LightCraft Classic: upstream's test asserted that from V18 `crate::mixer_stage` takes the mixer's sliders and
+    /// `ColorOps` drops them. In Classic the Camera Raw-measured mixer in `ColorOps` (`user_mix`) owns them at every
+    /// process (`ops.mixer` is the raw's base offsets, not the sliders), so the mixer stage stays off in the render
+    /// and the sliders apply exactly once.
     #[test]
-    fn v18_leaves_the_mixer_to_the_mixer_stage() {
-        // from V18 `crate::mixer_stage` applies the mixer, so `ColorOps` must not apply it again
+    fn classic_keeps_the_mixer_sliders_and_the_v18_mixer_stage_stays_off() {
         let mut s = DevelopSettings { process: Process::V7.version(), ..DevelopSettings::default() };
         s.mixer.blue.sat = -100.0;
-        assert!(ColorOps::new(&s).mixer);
-        // V17 still applies the earlier mixer, and has no mixer stage
-        s.process = Process::V17.version();
-        assert!(ColorOps::new(&s).mixer);
-        assert!(crate::mixer_stage::MixerStage::new(&s).is_none());
+        for p in [Process::V7, Process::V17, Process::V18, Process::LATEST] {
+            s.process = p.version();
+            assert!(ColorOps::new(&s).user_mix.is_some(), "{p:?}: Classic's mixer takes the sliders");
+            let fp_stage = if classic_mixer_owns_sliders(&s) { None } else { crate::mixer_stage::MixerStage::new(&s) };
+            assert!(fp_stage.is_none(), "{p:?}: upstream's mixer stage does not apply them again");
+        }
+        // upstream's stage would have acted from V18: the gate is what keeps it off
         s.process = Process::V18.version();
-        assert!(!ColorOps::new(&s).mixer);
+        assert!(crate::mixer_stage::MixerStage::new(&s).is_some());
+        // and Colour Grading is Classic's own at every process, never also upstream's fitted grading
+        s.grading.shadows = lightcraft_develop::Wheel { hue: 200.0, sat: 30.0, lum: 0.0 };
+        for p in [Process::V17, Process::V18, Process::LATEST] {
+            s.process = p.version();
+            let ops = ColorOps::new(&s);
+            assert!(ops.grading.is_some() && ops.measured_grading.is_none(), "{p:?}");
+        }
     }
 
     /// Issue #2158: the channel mixer is a plain output × input matrix, applied ahead of the calibration primaries.

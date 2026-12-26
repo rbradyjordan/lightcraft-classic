@@ -51,9 +51,14 @@ impl CurveInput {
         s.curve = self.predecessors(&s.curve);
         s.grain = Default::default();
         if s.process.process() >= lightcraft_develop::Process::V18 {
-            // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076);
-            // the mixer stays, it runs before the curve stage
+            // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076).
+            // LightCraft Classic: the colour mixer is Classic's, in the colour tools after the curve stage
+            // (`colorops::classic_mixer_owns_sliders`), so it leaves the sample alone as in 0.22.15; upstream's V18
+            // mixer stage, which ran before the curve stage, stays off
             s.color = Default::default();
+            if crate::colorops::classic_mixer_owns_sliders(&s) {
+                s.mixer = Default::default();
+            }
             s.grading = Default::default();
             s.vignette = Default::default();
         }

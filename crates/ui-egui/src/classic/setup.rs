@@ -250,6 +250,8 @@ struct Lines<'a> {
     live: bool,
     /// The room under a card.
     gap: f32,
+    /// A short window (the compact layout): tables set their rows closer.
+    compact: bool,
 }
 
 impl Lines<'_> {
@@ -402,19 +404,22 @@ impl Lines<'_> {
             Some(at)
         }).collect();
         let p = self.ui.painter().clone();
+        // (in a short window every row keeps its text, set a little closer: the Setup Assistant's model table grew
+        // with the denoise models and has to fit a 1280 × 800 screen with its buttons)
+        let (size, cell_pad) = if self.compact { (12.0, 4.0) } else { (12.5, 7.0) };
         let laid: Vec<(Vec<std::sync::Arc<egui::Galley>>, f32)> = rows
             .iter()
             .map(|row| {
                 let cells: Vec<_> = row
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| p.layout(c.clone(), if i == 0 { self.t.semibold(12.5) } else { self.t.font(12.5) }, white(a * if i == 0 { 0.98 } else { 0.78 }), frac[i] * inner - 12.0))
+                    .map(|(i, c)| p.layout(c.clone(), if i == 0 { self.t.semibold(size) } else { self.t.font(size) }, white(a * if i == 0 { 0.98 } else { 0.78 }), frac[i] * inner - 12.0))
                     .collect();
-                let h = cells.iter().map(|g| g.size().y).fold(0.0, f32::max) + 14.0;
+                let h = cells.iter().map(|g| g.size().y).fold(0.0, f32::max) + 2.0 * cell_pad;
                 (cells, h)
             })
             .collect();
-        let head_h = 30.0;
+        let head_h = if self.compact { 24.0 } else { 30.0 };
         let h = head_h + laid.iter().map(|(_, h)| h).sum::<f32>() + 4.0;
         let r = Rect::from_min_size(pos2(self.x, self.y + rise), vec2(self.w, h));
         p.rect(r, CornerRadius::same(12), white(a * 0.08), Stroke::new(1.0, white(a * 0.20)), StrokeKind::Inside);
@@ -425,7 +430,7 @@ impl Lines<'_> {
         for (cells, rh) in laid {
             p.line_segment([pos2(r.left() + pad, y), pos2(r.right() - pad, y)], Stroke::new(1.0, white(a * 0.13)));
             for (i, g) in cells.into_iter().enumerate() {
-                p.galley(pos2(xs[i], y + 7.0), g, Color32::WHITE);
+                p.galley(pos2(xs[i], y + cell_pad), g, Color32::WHITE);
             }
             y += rh;
         }
@@ -639,7 +644,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         let start = if tall { body.top() - st.scroll } else { body.center().y - st.content_h / 2.0 };
         let full_clip = ui.clip_rect();
         ui.set_clip_rect(if tall { body } else { body.expand2(vec2(0.0, 24.0)) }.intersect(full_clip));
-        let mut l = Lines { ui, t: &t, age, gone: ease(gone), gt, slot: 0, x: r.center().x - w / 2.0, y: start, w, live, gap: if compact { 8.0 } else { 10.0 } };
+        let mut l = Lines { ui, t: &t, age, gone: ease(gone), gt, slot: 0, x: r.center().x - w / 2.0, y: start, w, live, gap: if compact { 8.0 } else { 10.0 }, compact };
         match st.page {
             page::WELCOME => {
                 l.hero(Glyph::Aperture, if compact { 76.0 } else { 96.0 });

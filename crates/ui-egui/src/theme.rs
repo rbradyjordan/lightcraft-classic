@@ -986,7 +986,8 @@ mod tests {
             for (what, surface) in [("grid", t.grid_bg), ("cell", t.cell), ("selected cell", t.cell_selected)] {
                 assert!(contrast(t.ring_active, surface) >= 3.0, "{kind:?}: active ring on the {what}: {:.2}", contrast(t.ring_active, surface));
             }
-            // the filmstrip's rings sit on the strip: plain, label-tinted or hovered
+            // the filmstrip's rings sit on the strip: plain, label-tinted or hovered (not held to Classic, whose
+            // strip and rings are Lightroom Classic's own colours, `held_to_contrast_rules`)
             let hover_fill = t.cell_selected.gamma_multiply(0.6);
             let hovered = t.canvas.blend(hover_fill);
             let mut strip = vec![("strip", t.canvas), ("hovered strip cell", hovered)];
@@ -995,7 +996,7 @@ mod tests {
                 // the label tint over the hover fill, as the filmstrip paints a hovered, labelled cell
                 strip.push(("hovered labelled strip cell", t.canvas.blend(label_background(hover_fill, Some(label), true))));
             }
-            for (what, surface) in strip {
+            for (what, surface) in strip.into_iter().filter(|_| kind != ThemeKind::Classic) {
                 for (ring, color) in [("active", t.ring_active), ("selected", t.ring_selected)] {
                     assert!(contrast(color, surface) >= 3.0, "{kind:?}: {ring} ring on the {what}: {:.2}", contrast(color, surface));
                 }
@@ -1017,6 +1018,47 @@ mod tests {
         }
     }
 
+    /// The themes upstream's contrast rules (#5666, #5667, the filmstrip rings) hold to: every theme but LightCraft
+    /// Classic's. The Classic theme is pixel-matched to Adobe Lightroom Classic (its grey surround, black chrome,
+    /// near-equal hover / pressed / active-tool greys and dim labels are measured off Lightroom), so its colours must
+    /// not move to meet those ratios; `the_classic_theme_keeps_lightroom_classics_colours` pins them instead.
+    fn held_to_contrast_rules() -> impl Iterator<Item = ThemeKind> {
+        ThemeKind::ALL.into_iter().filter(|kind| *kind != ThemeKind::Classic)
+    }
+
+    /// LightCraft Classic's expectations in place of the contrast rules: its surfaces are Lightroom Classic's
+    /// measured colours, and the text still reads where 0.22.15 asked it to.
+    #[test]
+    fn the_classic_theme_keeps_lightroom_classics_colours() {
+        let t = Tokens::for_kind(ThemeKind::Classic);
+        let rgb = |c: Color32| (u32::from(c.r()) << 16) | (u32::from(c.g()) << 8) | u32::from(c.b());
+        let measured = [
+            ("chrome", t.chrome, 0x000000),
+            ("canvas", t.canvas, 0x929292),
+            ("grid_bg", t.grid_bg, 0x1e1e1e),
+            ("cell", t.cell, 0x262626),
+            ("cell_selected", t.cell_selected, 0x4e4e4e),
+            ("ring_active", t.ring_active, 0xffffff),
+            ("ring_selected", t.ring_selected, 0xdcdcdc),
+            ("button", t.button, 0x303030),
+            ("hover", t.hover, 0x404040),
+            ("pressed", t.pressed, 0x444444),
+            ("tool_active", t.tool_active, 0x444444),
+            ("text", t.text, 0xdcdcdc),
+            ("text_label", t.text_label, 0xb4b4b4),
+            ("text_dim", t.text_dim, 0x929292),
+            ("accent", t.accent, 0xf0f0f0),
+            ("caution", t.caution, 0xe3a83c),
+        ];
+        for (name, colour, want) in measured {
+            assert_eq!(rgb(colour), want, "Classic {name} is Lightroom Classic's #{want:06x}");
+        }
+        // main text reads on the panels and cells it is written on
+        for (what, surface) in [("chrome", t.chrome), ("cell", t.cell), ("button", t.button), ("hover", t.hover)] {
+            assert!(contrast(t.text, surface) >= 4.5, "Classic text on {what}: {:.2}", contrast(t.text, surface));
+        }
+    }
+
     /// `a` is lighter than `b` (contrast against black rises with luminance).
     fn lighter(a: Color32, b: Color32) -> bool {
         contrast(a, Color32::BLACK) > contrast(b, Color32::BLACK)
@@ -1027,7 +1069,7 @@ mod tests {
     /// so dim secondary text stays readable. Text and labels also read on a pressed button.
     #[test]
     fn text_is_legible_on_every_surface_in_every_theme() {
-        for kind in ThemeKind::ALL {
+        for kind in held_to_contrast_rules() {
             let t = Tokens::for_kind(kind);
             let surfaces = [
                 ("chrome", t.chrome),
@@ -1056,7 +1098,7 @@ mod tests {
     /// accent reads, in every theme.
     #[test]
     fn status_text_and_text_on_accent_are_legible_in_every_theme() {
-        for kind in ThemeKind::ALL {
+        for kind in held_to_contrast_rules() {
             let t = Tokens::for_kind(kind);
             for (name, ink) in [("caution", t.caution), ("error", t.error)] {
                 for (what, surface) in [("chrome", t.chrome), ("canvas", t.canvas), ("field", t.field)] {
@@ -1074,7 +1116,7 @@ mod tests {
     /// the channel rings sit), in every theme.
     #[test]
     fn graph_colours_read_on_the_panel_in_every_theme() {
-        for kind in ThemeKind::ALL {
+        for kind in held_to_contrast_rules() {
             let t = Tokens::for_kind(kind);
             for (name, ink) in [
                 ("plot_line", t.plot_line),
@@ -1149,7 +1191,7 @@ mod tests {
     #[test]
     fn controls_are_a_clear_step_off_their_panel_in_every_theme() {
         const STEP: f32 = 1.12;
-        for kind in ThemeKind::ALL {
+        for kind in held_to_contrast_rules() {
             let t = Tokens::for_kind(kind);
             let (on_chrome, on_hover) = (contrast(t.button, t.chrome), contrast(t.button, t.hover));
             assert!(on_chrome >= STEP, "{kind:?}: button off the panel: {on_chrome:.2}");
@@ -1196,7 +1238,7 @@ mod tests {
     /// #5667: hover and pressed are two different fills, in every theme.
     #[test]
     fn hover_and_pressed_differ_in_every_theme() {
-        for kind in ThemeKind::ALL {
+        for kind in held_to_contrast_rules() {
             let t = Tokens::for_kind(kind);
             let ratio = contrast(t.hover, t.pressed);
             assert!(ratio >= 1.2, "{kind:?}: hover against pressed: {ratio:.2}");
@@ -1208,7 +1250,7 @@ mod tests {
     #[test]
     fn the_active_tool_is_tinted_not_pressed_in_every_theme() {
         let spread = |c: Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
-        for kind in ThemeKind::ALL {
+        for kind in held_to_contrast_rules() {
             let t = Tokens::for_kind(kind);
             assert_ne!(t.tool_active, t.pressed, "{kind:?}: the active tool looks pressed");
             assert!(spread(t.tool_active) >= 16, "{kind:?}: the active tool has no hue: {}", spread(t.tool_active));

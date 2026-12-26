@@ -682,12 +682,15 @@ mod tests {
     #[test]
     fn legacy_mixer_band_range_keeps_the_band_colours_only() {
         let legacy = DevelopSettings { process: Process::V17.version(), ..Default::default() };
-        // left half the centre of the Orange band, right half the centre of the Blue band (pure sRGB
-        // hues 30° and 225°, which is where the mixer puts them), a grey strip below
-        let to_source = |srgb: [f32; 3]| SRGB.to_space(&REC2020).apply_f32(srgb.map(srgb_to_linear));
-        let (orange, blue) = (to_source([1.0, 0.5, 0.0]), to_source([0.0, 0.25, 1.0]));
-        // a pale orange (sRGB 210, 170, 140) and a grey fill the strip below
-        let pale = to_source([210.0 / 255.0, 170.0 / 255.0, 140.0 / 255.0]);
+        // left half the centre of the Orange band, right half the centre of the Blue band, a grey strip below.
+        // (LightCraft Classic: upstream took pure sRGB hues 30° and 225° as the centres; Classic's bands are moved
+        // by its Camera Raw fitted offsets, `craft_develop::colorops::classic()[0..8]`, so the colours are taken
+        // at Classic's own centres, `band_hues`.)
+        use lightcraft_color::perceptual::{lch_to_lab, oklab_to_2020};
+        let at = |l: f32, c: f32, band: usize| oklab_to_2020(lch_to_lab([l, c, crate::colorops::band_hues()[band]]));
+        let (orange, blue) = (at(0.7, 0.13, 1), at(0.55, 0.15, 5));
+        // a pale orange and a grey fill the strip below
+        let pale = at(0.75, 0.05, 1);
         let src = Rgb32f::from_fn(32, 16, |x, y| match (y >= 12, x < 16) {
             (false, true) => orange,
             (false, false) => blue,

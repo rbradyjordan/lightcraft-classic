@@ -264,9 +264,11 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
     }
 }
 
-/// Under V18 the colour mixer runs before the curve stage, so it changes both the sample and its key.
+/// Upstream: under V18 the colour mixer runs before the curve stage, so it changes both the sample and its key.
+/// LightCraft Classic: the mixer's sliders are Classic's Camera Raw-measured mixer in the colour tools, after the
+/// curve stage, and upstream's V18 mixer stage stays off, so the mixer changes neither (as in 0.22.15).
 #[test]
-fn v18_key_keeps_the_mixer_before_the_curve_stage() {
+fn v18_key_leaves_classics_mixer_after_the_curve_stage() {
     use lightcraft_develop::Process;
     for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
         let base = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
@@ -275,7 +277,7 @@ fn v18_key_keeps_the_mixer_before_the_curve_stage() {
         mixed.mixer.blue.lum = -60.0;
         let same_key = ch.settings_key(&base) == ch.settings_key(&mixed);
         let same_sample = sample(&base, ch).histogram == sample(&mixed, ch).histogram;
-        assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+        assert!(same_key && same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
     }
 }
 

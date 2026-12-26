@@ -330,7 +330,7 @@ fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(read "library.previewSettings", "Preview Settings", [], None, "{} → {own: bool (saved in this library), active: bool (a policy is in effect: own settings, or the Classic shell's defaults), settings: {standardEdge (0 = Auto), quality: low|medium|high, discardFullAfterDays (0 = never), effectiveEdge, jpegQuality}, sizes, discardDays} — Lightroom's Catalog Settings ▸ File Handling for previews", always, |s, _| {
+        cmd!(read "library.previewSettings", "Preview Settings", [], None, "{} → {own: bool (saved in this library), active: bool (a policy is in effect: own settings, or the Classic shell's defaults), settings: {standardEdge (0 = Auto), quality: low|medium|high, discardFullAfterDays (0 = never), effectiveEdge, jpegQuality}, sizes, discardDays} — Lightroom's Catalog Settings › File Handling for previews", always, |s, _| {
             Ok(settings_json(s))
         }),
         cmd!(

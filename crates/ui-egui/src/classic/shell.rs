@@ -1673,7 +1673,8 @@ fn library_panels(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Ch
         });
     }
     if header(app, ui, t, c, "keywording", "Keywording", false) {
-        panel_box(ui, c, |ui| crate::panels::right::body(app, ui, id, RightPanel::Keywords));
+        // (the Keywords box only: the Keyword List is the panel below, drawn once)
+        panel_box(ui, c, |ui| crate::panels::right::keywording_panel(app, ui, id));
     }
     if header(app, ui, t, c, "keywordList", "Keyword List", false) {
         panel_box(ui, c, |ui| crate::panels::keyword_list::show(app, ui));

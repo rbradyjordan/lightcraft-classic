@@ -26,6 +26,12 @@ impl Library {
         Self(d)
     }
 }
+/// A folder that is there (the library's own), for the dialog's export folder: Export with Previous checks that its
+/// folder still exists and asks for another one when it doesn't (upstream 0.24), and the files themselves are caught in
+/// memory by `write_shared` anyway.
+fn export_folder(lib: &Library) -> String {
+    lib.0.to_string_lossy().into_owned()
+}
 impl Drop for Library {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -144,7 +150,7 @@ fn classic_export_sizing_keeps_across_reopen_previous_and_restart() {
     assert_eq!((resize.mode, resize.value, ppi), (ResizeMode::LongEdge, 1000.0, 300), "the typed values are in the dialog");
     if let Some(Dialog::Export { opts, dir, .. }) = &mut h.app.ui.dialog {
         opts.format = ExportFormat::Jpeg;
-        *dir = "/lc-export-keep".into();
+        *dir = export_folder(&lib);
     }
     h.settle(T);
     ask(&mut h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
@@ -184,7 +190,7 @@ fn classic_export_user_preset_restores_every_sizing_field() {
         *resize = want;
         opts.ppi = 150;
         opts.format = ExportFormat::Jpeg;
-        *dir = "/lc-export-keep".into();
+        *dir = export_folder(&lib);
     }
     h.settle(T);
     edit(&mut h, "field:exportPresetName", "Proof Sheet");
@@ -202,7 +208,7 @@ fn classic_export_user_preset_restores_every_sizing_field() {
     ask(&mut h, "ui.clickWidget", json!({"id": "exportPreset:Proof Sheet"}));
     assert_eq!(sizing(&h), (false, want, 150), "after a restart too");
     if let Some(Dialog::Export { dir, .. }) = &mut h.app.ui.dialog {
-        *dir = "/lc-export-keep".into();
+        *dir = export_folder(&lib);
     }
     ask(&mut h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
     let files = finish(&mut h, &writes);
@@ -227,7 +233,7 @@ fn classic_full_size_keeps_the_resize_to_fit_values() {
         *resize = fit;
         opts.ppi = 300;
         opts.format = ExportFormat::Jpeg;
-        *dir = "/lc-export-keep".into();
+        *dir = export_folder(&lib);
     }
     h.settle(T);
     scroll_to_sizing(&mut h);
@@ -267,7 +273,7 @@ fn classic_typed_sizing_without_enter_reaches_the_file_and_the_next_export() {
     if let Some(Dialog::Export { opts, dir, full_size, .. }) = &mut h.app.ui.dialog {
         opts.format = ExportFormat::Jpeg;
         *full_size = false;
-        *dir = "/lc-export-keep".into();
+        *dir = export_folder(&lib);
     }
     h.settle(T);
     ask(&mut h, "ui.clickWidget", json!({"id": "sliderValue:export.sizePx"}));

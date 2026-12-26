@@ -284,7 +284,7 @@ impl Backend for Live {
 
     fn describe(&self) -> String {
         if lightcraft_engine::classic_agents::classic_program() {
-            "the open LightCraft Classic window while its Claude connector switch is on (Help ▸ Setup Assistant…), otherwise the same library without a window".into()
+            "the open LightCraft Classic window while its Claude connector switch is on (Help › Setup Assistant…), otherwise the same library without a window".into()
         } else {
             "the open LightCraft window while it accepts agents, otherwise headless".into()
         }

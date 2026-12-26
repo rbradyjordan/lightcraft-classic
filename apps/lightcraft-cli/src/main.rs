@@ -530,7 +530,7 @@ fn open_classic_library(dir: &std::path::Path) -> Result<Headless, String> {
             Ok(h)
         }
         Err(e) => Err(format!(
-            "{}\nLightCraft Classic has this library open. To work in its window, turn on Help ▸ Setup Assistant… ▸ Claude connector in LightCraft Classic and call the tool again; or quit LightCraft Classic to work on the library without a window.",
+            "{}\nLightCraft Classic has this library open. To work in its window, turn on Help › Setup Assistant… › Claude connector in LightCraft Classic and call the tool again; or quit LightCraft Classic to work on the library without a window.",
             library_error(&shown, e)
         )),
     }

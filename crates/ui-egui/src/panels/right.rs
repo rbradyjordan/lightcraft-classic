@@ -30,6 +30,8 @@ use info::info;
 #[cfg(test)]
 pub(crate) use info::mixed_meta;
 pub(crate) use keywords::forget_stale_enter_keywords;
+// (LightCraft Classic's Library Keywording panel, beside its own Keyword List panel)
+pub(crate) use keywords::keywording_panel;
 use keywords::keywords;
 
 /// The right column's scroll area for `panel`: one per panel, the same with or without a selected photo (the

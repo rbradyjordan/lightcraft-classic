@@ -3627,18 +3627,29 @@ fn the_color_range_eyedropper_does_not_guess_its_component() {
 }
 
 /// Pasted edits can have a mask with the same id and as many components.
+///
+/// LightCraft Classic: as in Lightroom Classic, a paste joins the pasted masks to the photo's own (one it already has is
+/// skipped) instead of replacing them, so the pasted range comes in as a mask of its own, with a new id, and the
+/// selected mask's range, the one whose button was clicked, is still there and still the eyedropper's. Upstream, whose
+/// paste replaces the masks, asserted that the paste puts the eyedropper down.
 #[test]
-fn a_paste_of_another_range_puts_the_color_range_eyedropper_down() {
+fn a_paste_of_another_range_leaves_the_color_range_eyedropper_on_its_own_range() {
     let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
     let mut h = second_color_range_armed(true);
+    let mask = h.app.session.active_mask;
     exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
     exec(&mut h, "develop.paste", json!({}));
     assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"), "the same mask");
+    assert_eq!(develop(&h).masks.len(), 1, "a mask the photo already has is not pasted again");
     exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
     assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"));
     exec(&mut h, "develop.paste", json!({}));
+    let masks = develop(&h).masks.clone();
+    assert_eq!(masks.len(), 2, "the pasted mask joins the photo's own");
+    assert_ne!(Some(masks[1].id), mask, "with an id of its own");
     assert_eq!(samples_by_component(&h).len(), 2);
-    assert!(h.app.ui.tool.is_empty(), "a pasted range is not the one whose button was clicked");
+    assert_eq!(h.app.session.active_mask, mask);
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"), "the clicked range is untouched by the paste");
     // a paste that waited for a selection brings another range in its place
     let mut h = second_color_range_armed(true);
     let photo = h.app.session.active().unwrap();
@@ -3669,8 +3680,13 @@ fn a_color_range_made_another_shape_puts_its_eyedropper_down() {
 }
 
 /// Taking a paste back brings the other range again, which the button of the pasted one was not clicked for.
+///
+/// LightCraft Classic: the paste joins its mask to the photo's own (see
+/// `a_paste_of_another_range_leaves_the_color_range_eyedropper_on_its_own_range`), so taking it back or doing it
+/// again only takes away or brings back that other mask: the selected mask's range keeps the eyedropper. Upstream,
+/// whose paste replaces the masks, asserted that the undo and redo put the eyedropper down.
 #[test]
-fn a_paste_taken_back_or_done_again_puts_the_color_range_eyedropper_down() {
+fn a_paste_taken_back_or_done_again_leaves_the_color_range_eyedropper_on_its_own_range() {
     let target = |h: &Headless| (crate::panels::masking::color_range_component(&h.app), h.app.ui.tool.clone());
     let armed = (Some(1), "colorRange".to_owned());
     for steps in [["edit.undo", "edit.redo"], ["history.previous", "history.next"]] {
@@ -3678,13 +3694,14 @@ fn a_paste_taken_back_or_done_again_puts_the_color_range_eyedropper_down() {
         exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
         exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
         exec(&mut h, "develop.paste", json!({}));
-        for id in steps {
+        assert_eq!(develop(&h).masks.len(), 2);
+        assert_eq!(target(&h), armed);
+        for (id, masks) in steps.into_iter().zip([1, 2]) {
             h.settle(SETTLE);
-            click(&mut h, "button:colorPick1");
-            assert_eq!(target(&h), armed);
             exec(&mut h, id, json!({}));
+            assert_eq!(develop(&h).masks.len(), masks, "{id} of a paste");
             assert_eq!(samples_by_component(&h).len(), 2);
-            assert!(h.app.ui.tool.is_empty(), "{id} of a paste");
+            assert_eq!(target(&h), armed, "{id} of a paste");
         }
     }
     // its own samples are still its own
@@ -3723,8 +3740,12 @@ fn an_undo_past_a_failed_selection_puts_the_color_range_eyedropper_down() {
     assert!(h.app.ui.tool.is_empty(), "its range is gone");
 }
 
+/// LightCraft Classic: the paste joins the copied mask, with its two ranges like the clicked one, as a mask of its own
+/// (see `a_paste_of_another_range_leaves_the_color_range_eyedropper_on_its_own_range`): the selected mask still has
+/// just the one range it was clicked on, so the eyedropper stays on it. Upstream, whose paste replaces the mask,
+/// asserted that it is put down because either of the two could be it.
 #[test]
-fn a_paste_of_two_ranges_like_it_puts_the_color_range_eyedropper_down() {
+fn a_paste_of_two_ranges_like_it_leaves_the_color_range_eyedropper_on_its_own_range() {
     let mut h = second_color_range_armed(true);
     let photo = h.app.session.active().unwrap();
     let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
@@ -3737,9 +3758,12 @@ fn a_paste_of_two_ranges_like_it_puts_the_color_range_eyedropper_down() {
     h.settle(SETTLE);
     click(&mut h, "button:colorPick1");
     assert_eq!(h.app.ui.tool, "colorRange");
+    let mask = h.app.session.active_mask;
     exec(&mut h, "develop.paste", json!({}));
+    assert_eq!(develop(&h).masks.len(), 2, "the pasted mask joins the photo's own");
     assert_eq!(samples_by_component(&h).len(), 4);
-    assert!(h.app.ui.tool.is_empty(), "either of the two could be it");
+    assert_eq!(h.app.session.active_mask, mask);
+    assert_eq!((crate::panels::masking::color_range_component(&h.app), h.app.ui.tool.as_str()), (Some(1), "colorRange"));
 }
 
 #[test]

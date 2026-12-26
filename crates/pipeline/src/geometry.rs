@@ -456,14 +456,32 @@ impl Frame {
             }
             None => (std::borrow::Cow::Borrowed(o), std::borrow::Cow::Borrowed(oa)),
         };
+        // LightCraft Classic: `sample_base` reads a turned crop and every warp with `Rgb32f::sample_even` (bilinear
+        // only for a crop that moves and scales), so the alpha is read with the very same kernel and weights, from
+        // a grey copy of the plane, or it would not follow the pixels (issue #2976)
+        let even_a = Rgb32f::from_fn(base_a.width, base_a.height, |x, y| [base_a.get(x, y); 3]);
+        let alpha_even = |x: f32, y: f32| {
+            const MARGIN: f32 = 0.5;
+            let (aw, ah) = (base_a.width as f32, base_a.height as f32);
+            if base_a.data.is_empty() || !(x >= -MARGIN && y >= -MARGIN && x <= aw + MARGIN && y <= ah + MARGIN) {
+                return 0.0;
+            }
+            even_a.sample_even(x, y)[1]
+        };
         // colour and alpha side by side, so one pass fills both
         let mut both: Vec<[f32; 4]> = vec![[0.0; 4]; w.saturating_mul(h)];
         let affine = |both: &mut Vec<[f32; 4]>, xf: Affine| {
+            let even = turns(&xf);
             par_rows(both, w, |y, row| {
                 for (x, px) in row.iter_mut().enumerate() {
                     let p = xf.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                    let a = alpha_at(&base_a, p.x as f32, p.y as f32);
-                    let v = base.sample_bilinear(p.x as f32, p.y as f32).map(|f| unflatten(f, a));
+                    let (px_x, px_y) = (p.x as f32, p.y as f32);
+                    let (a, v) = if even {
+                        (alpha_even(px_x, px_y), base.sample_even(px_x, px_y))
+                    } else {
+                        (alpha_at(&base_a, px_x, px_y), base.sample_bilinear(px_x, px_y))
+                    };
+                    let v = v.map(|f| unflatten(f, a));
                     *px = [v[0], v[1], v[2], a];
                 }
             });
@@ -486,13 +504,15 @@ impl Frame {
                         };
                         // (inside the frame: the warp has decided the point shows the image)
                         let (gx, gy) = ((g.x * sx) as f32, (g.y * sy) as f32);
-                        let a = bilinear(&base_a, gx, gy);
-                        let mut v = base.sample_bilinear(gx, gy).map(|f| unflatten(f, a));
+                        // (read as `sample_warped` reads the colour: `sample_even`)
+                        let even = |x: f32, y: f32| if base_a.data.is_empty() { 0.0 } else { even_a.sample_even(x, y)[1] };
+                        let a = even(gx, gy);
+                        let mut v = base.sample_even(gx, gy).map(|f| unflatten(f, a));
                         if per_channel {
                             for ch in [0usize, 2] {
                                 let q = wp.corrected_to_source(c, ch);
                                 let (qx, qy) = ((q.x * sx) as f32, (q.y * sy) as f32);
-                                v[ch] = unflatten(base.sample_bilinear(qx, qy)[ch], bilinear(&base_a, qx, qy));
+                                v[ch] = unflatten(base.sample_even(qx, qy)[ch], even(qx, qy));
                             }
                         }
                         if gain {

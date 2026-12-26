@@ -8,6 +8,20 @@ pub(super) fn keywords(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
     if app.session.catalog.photo(id).is_none() {
         return;
     }
+    keywording_box(app, ui);
+    crate::panels::keyword_list::show(app, ui);
+}
+
+/// The Keywords box of [`keywords`] without the Keyword List under it. LightCraft Classic's Library shows the
+/// Keyword List in a panel of its own, as Lightroom Classic does, so its Keywording panel draws only this: drawing
+/// the list in both would claim the list's ids twice in one pass.
+pub(crate) fn keywording_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    if app.session.catalog.photo(id).is_some() {
+        keywording_box(app, ui);
+    }
+}
+
+fn keywording_box(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let top = ui.cursor().top();
     if fold_header(app, ui, "keywording", "Keywords") {
         keywording(app, ui);
@@ -17,7 +31,6 @@ pub(super) fn keywords(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
         leave_enter_keywords(app, ui, &selection);
     }
     hold_list_in_place(ui, top);
-    crate::panels::keyword_list::show(app, ui);
 }
 
 /// The Keywording box: the field that adds keywords, the selection's keywords, the keyword set,

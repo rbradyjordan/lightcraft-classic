@@ -589,7 +589,10 @@ impl FinishParams {
             baked: std::sync::OnceLock::new(),
             ops: if look_curve.is_some() { ColorOps::without_base(s) } else { ColorOps::new(s) },
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
-            mixer_stage: crate::mixer_stage::MixerStage::new(s),
+            // LightCraft Classic: the user's mixer sliders are applied by Classic's Camera Raw-measured mixer in
+            // the colour stage (`ColorOps::user_mix`), so upstream's V18 mixer stage stays off wherever that one is
+            // active, on the CPU and (through this field) the GPU alike
+            mixer_stage: if crate::colorops::classic_mixer_owns_sliders(s) { None } else { crate::mixer_stage::MixerStage::new(s) },
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some() && look_curve.is_none(), tone_stats, look_curve),
             look_curve: look_curve.map(<[_]>::to_vec),
@@ -2227,7 +2230,10 @@ mod tests {
             s.effects.dehaze = -100.0;
             let r = crate::render(&src, &SourceInfo::default(), &s, &crate::RenderRequest::fit(64, 64));
             let (patch, around) = (mean(&r, true), mean(&r, false));
-            assert!(patch < around, "{process:?}: the darker patch renders at {patch:.1}, its brighter frame at {around:.1}");
+            // LightCraft Classic: negative Dehaze is Camera Raw's fit (`DEHAZE_NEG_FIT`: up to 0.9 of the way towards
+            // 1.823 × the airlight, not upstream's 0.7 towards 0.9 ×), which with +1 EV takes both greys to white, so
+            // the check is that the order is never inverted (upstream asserted a strict `<`)
+            assert!(patch <= around, "{process:?}: the darker patch renders at {patch:.1}, its brighter frame at {around:.1}");
         }
     }
 

@@ -113,7 +113,10 @@ fn negative_dehaze_keeps_true_black_in_v30_and_preserves_the_v28_veil() {
     let blacks = |img: &Rgba8| img.crop(0, 0, 72, 64);
     assert_eq!(blacks(&shot(&src, -100.0, &req)), blacks(&base));
     let legacy = render(&src, &SourceInfo::default(), &settings(Process::V28, -100.0), &req).image;
-    assert!(black_pct(&blacks(&legacy)) < black_pct(&blacks(&base)), "V28 keeps its baked-in veil in the darkest tones");
+    // LightCraft Classic: before V30 negative Dehaze is Camera Raw's fit (`finish::DEHAZE_NEG_FIT`), whose veil
+    // mix has no floor (0, upstream 0.35), so a true black gets no veil on V28 either; upstream asserted that V28
+    // lifts it
+    assert_eq!(blacks(&legacy), blacks(&base), "Classic's V28 keeps true black too");
 }
 
 #[test]

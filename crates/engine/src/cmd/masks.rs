@@ -44,7 +44,7 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
             let class = str_param(p, "class").unwrap_or_default();
             let Some(k) = crate::classic_scene::SceneKind::parse(class) else { return Err(bad(c, format!("unknown landscape class `{class}`"))) };
             if !crate::classic_scene::scene_installed() {
-                return Err(bad(c, "Landscape masks need the scene model (Help ▸ Setup Assistant… ▸ Intelligent features)"));
+                return Err(bad(c, "Landscape masks need the scene model (Help › Setup Assistant… › Intelligent features)"));
             }
             MaskShape::Prompt { text: k.text().into(), seg: seg_param(p), detail: vec![], edge: 0.0 }
         }
