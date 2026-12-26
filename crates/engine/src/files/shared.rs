@@ -409,7 +409,7 @@ mod tests {
         let dir = crate::tests_xmp::temp_dir("shared-sizes");
         let (path, bytes) = raw_file(&dir, "a.dng", 0);
         for outliers in [true, false] {
-            let with = RawDecode { dcp: None, outliers };
+            let with = RawDecode { dcp: None, outliers, ..RawDecode::default() };
             for edge in SIZES {
                 let (own, own_info) = load_vec(bytes.clone(), edge, with).unwrap();
                 let (shared, shared_info) = loader()(&path, edge, with).unwrap();
@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(preparations(&path), 2, "prepared once for each outlier setting");
         // a thumbnail of a DNG doesn't take the kept preparation (it could keep a smaller copy), and is the same picture
         let reduced: ReducedLoader = super::super::fs::fs_reduced_loader();
-        let with = RawDecode { dcp: None, outliers: true };
+        let with = RawDecode { dcp: None, outliers: true, ..RawDecode::default() };
         let (thumb, _, was_reduced) = reduced(&path, 64, with).unwrap();
         assert!(!was_reduced);
         assert_eq!(bits(&thumb), bits(&load_vec(bytes, 64, with).unwrap().0));
@@ -431,7 +431,7 @@ mod tests {
     fn loads_of_one_file_at_once_wait_for_one_preparation() {
         let dir = crate::tests_xmp::temp_dir("shared-at-once");
         let (path, bytes) = raw_file(&dir, "b.dng", 1);
-        let with = RawDecode { dcp: None, outliers: true };
+        let with = RawDecode { dcp: None, outliers: true, ..RawDecode::default() };
         let edges = [64usize, 128, 300, 300, 128, 64];
         let start = std::sync::Barrier::new(edges.len());
         let got: Vec<_> = std::thread::scope(|s| {
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn a_changed_file_is_prepared_again() {
         let dir = crate::tests_xmp::temp_dir("shared-changed");
-        let with = RawDecode { dcp: None, outliers: true };
+        let with = RawDecode { dcp: None, outliers: true, ..RawDecode::default() };
         let (path, _) = raw_file(&dir, "c.dng", 2);
         loader()(&path, 128, with).unwrap();
         // the same name, other photosites and another length
@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn a_change_in_the_data_a_decode_reads_prepares_it_again() {
         let dir = crate::tests_xmp::temp_dir("shared-data");
-        let with = RawDecode { dcp: None, outliers: true };
+        let with = RawDecode { dcp: None, outliers: true, ..RawDecode::default() };
         let (path, _) = raw_file(&dir, "e.dng", 4);
         loader()(&path, 128, with).unwrap();
         loader()(&path, 64, with).unwrap();
@@ -513,7 +513,7 @@ mod tests {
     fn the_store_lets_background_work_go_before_interactive_work_and_old_before_new() {
         let dir = crate::tests_xmp::temp_dir("shared-trim");
         let (_, bytes) = raw_file(&dir, "d.dng", 3);
-        let Ok(Prepared::Raw(raw)) = prepare(std::borrow::Cow::Owned(bytes), 128, false, RawDecode { dcp: None, outliers: false }, None) else {
+        let Ok(Prepared::Raw(raw)) = prepare(std::borrow::Cow::Owned(bytes), 128, false, RawDecode { dcp: None, outliers: false, ..RawDecode::default() }, None) else {
             panic!("a raw")
         };
         let raw = Arc::new(*raw);
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn what_is_not_a_raw_or_cannot_be_read_is_not_kept_and_nobody_waits_for_it() {
         let dir = crate::tests_xmp::temp_dir("shared-other");
-        let with = RawDecode { dcp: None, outliers: true };
+        let with = RawDecode { dcp: None, outliers: true, ..RawDecode::default() };
         let broken = dir.join("broken.dng");
         std::fs::write(&broken, b"II*\0 not a raw at all").unwrap();
         let broken = broken.to_string_lossy().into_owned();

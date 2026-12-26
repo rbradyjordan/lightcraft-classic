@@ -43,7 +43,7 @@ fn job(lib: &Path, folder: &Path, photos: u64, minute: u32, keep: u32) -> Job {
         keep,
         verify: true,
         estimate: 1000,
-        when: jiff::civil::date(2026, 12, 13).at(14, minute as i8, 0, 0).to_zoned(jiff::tz::TimeZone::system()).unwrap(),
+        when: jiff::civil::date(2026, 12, 13).at(14, minute as i8, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::system()).unwrap(),
     }
 }
 

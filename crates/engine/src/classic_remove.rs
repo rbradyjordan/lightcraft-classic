@@ -433,21 +433,6 @@ pub(crate) fn upgrade_keys(photo: &lightcraft_catalog::Photo, d: &mut DevelopSet
     changed
 }
 
-impl Session {
-    /// [`Session::develop_op`] for settings copied onto photo `id` from another photo (paste, sync,
-    /// Auto Sync, a preset): generative spots brought in start over ([`rebind_foreign`]).
-    pub(crate) fn develop_op_copied(
-        &self,
-        id: PhotoId,
-        before: &DevelopSettings,
-        mut settings: DevelopSettings,
-        label: &str,
-    ) -> Option<lightcraft_catalog::Op> {
-        rebind_foreign(self.catalog.photo(id)?, before, &mut settings);
-        self.develop_op(id, settings, label)
-    }
-}
-
 /// One batch of variations to make, with everything it needs (no session).
 pub struct GenJob {
     pub photo: PhotoId,

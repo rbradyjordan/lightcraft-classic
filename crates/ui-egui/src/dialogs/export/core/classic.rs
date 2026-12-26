@@ -205,8 +205,8 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
-    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir } = dlg else { return };
-    let n = app.session.selection.ids.len().max(1);
+    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     let height = (ui.ctx().content_rect().height() - 230.0).clamp(300.0, 620.0);
     // Export To: Hard Drive (the one place this app exports to), centred over the columns as Lightroom has it
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
@@ -260,7 +260,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
                         rows(ui, |ui| {
                             super::export_format_rows(ui, t, opts);
                             super::export_color_rows(ui, t, opts);
-                            super::export_quality_rows(ui, opts, limit_kb);
+                            super::export_quality_rows(ui, t, opts, limit_kb);
                         });
                     }
                     if rendered {
@@ -297,7 +297,10 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
                     if rendered {
                         let mark = crate::i18n::tr(if opts.watermark.is_some() { "Watermark" } else { "No watermark" });
                         if section(ui, t, "Watermarking", true, mark) {
-                            rows(ui, |ui| super::export_watermark(app, ui, opts, *full_size, *resize));
+                            rows(ui, |ui| {
+                                let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
+                                super::export_watermark(app, ui, opts, (!*full_size).then_some(*resize), held)
+                            });
                         }
                     }
                     ui.add_space(8.0);

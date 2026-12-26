@@ -494,26 +494,26 @@ mod tests {
         app.session.selection.active = Some(id);
         let ctx = egui::Context::default();
         let waiting = Finding { photo: id, op: None, found: Arc::new(Mutex::new(None)) };
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             ui.ctx().data_mut(|d| d.insert_temp(finding_key(), waiting.clone()));
-        });
+        }).textures_delta.clear();
         // never drawn (the Masks panel is not showing): the key is not the picker's
         let mut took = true;
-        let _ = ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx()));
+        ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx())).textures_delta.clear();
         assert!(!took);
         assert!(ctx.data(|d| d.get_temp::<Finding>(finding_key())).is_some(), "the picker is kept");
         // drawn in the frame before: Escape closes it
-        let _ = ctx.run_ui(Default::default(), |ui| mark_shown(ui.ctx()));
-        let _ = ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| mark_shown(ui.ctx())).textures_delta.clear();
+        ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx())).textures_delta.clear();
         assert!(took);
         assert!(ctx.data(|d| d.get_temp::<Finding>(finding_key())).is_none(), "closed");
         // drawn, then off screen for a frame: no longer the picker's
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             ui.ctx().data_mut(|d| d.insert_temp(finding_key(), waiting.clone()));
             mark_shown(ui.ctx());
-        });
-        let _ = ctx.run_ui(Default::default(), |_| {});
-        let _ = ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx()));
+        }).textures_delta.clear();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        ctx.run_ui(escape(), |ui| took = take_escape(&app, ui.ctx())).textures_delta.clear();
         assert!(!took);
     }
 }

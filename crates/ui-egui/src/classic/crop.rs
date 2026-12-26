@@ -528,7 +528,7 @@ pub(crate) fn crop_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId
         .filter(|v| ratio_of(v).is_some_and(|(x, y)| same_ratio(aspect, x, y)));
     let label = match named.and_then(|v| crate::panels::right::ASPECT_PRESETS.iter().find(|(_, k)| *k == v)) {
         Some((l, _)) => l.to_string(),
-        None => crate::panels::right::aspect_label(aspect, original),
+        None => crate::panels::right::aspect_label(aspect, original, &app.session.crop_aspects.custom),
     };
     let face = popup_face(ui, "cropAspect", crate::i18n::tr(&label), t.font(11.5), rgb(0xbababa), pos2(r.right() - 53.0, r.center().y), true, live);
     egui::Popup::menu(&face).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {

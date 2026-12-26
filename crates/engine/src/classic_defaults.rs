@@ -41,7 +41,8 @@ pub fn reset_look(s: &Session, id: PhotoId) -> Option<DevelopSettings> {
     let entry = s.import_defaults.cameras.iter().find(|c| c.camera.eq_ignore_ascii_case(&p.meta.camera))?;
     let pr = s.presets.iter().find(|x| Some(x.id.as_str()) == entry.preset.as_deref())?;
     let info = crate::media::source_info(p);
-    Some(crate::presets::apply_preset_to_photo(pr, &as_shot_defaults(s, id), None, 1.0, &info))
+    let fits = |pid: &str| crate::presets::profile_fits(&s.lut_profiles, pid, crate::presets::photo_camera(&p.meta));
+    Some(crate::presets::apply_preset_to_photo(pr, &as_shot_defaults(s, id), None, 1.0, &info, &fits).0)
 }
 
 /// The photo's built-in defaults with the white balance of its current as-shot reference (`develop.reset`'s start).

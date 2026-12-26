@@ -1,4 +1,4 @@
-# LightCraft Classic: a patched copy of craft-libs' `crates/develop` at rev b2d2a1e9 (see `[patch]` in the
+# LightCraft Classic: a patched copy of craft-libs' `crates/develop` at rev ef61dfcc (see `[patch]` in the
 # workspace Cargo.toml). Changes are marked "LightCraft Classic" in the sources; on an upstream bump, copy the
 # new crate here and re-apply them (colorops.rs: `classic` fit constants).
 [package]
@@ -11,11 +11,12 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/craft-libs"
 
 [dependencies]
-craft-color = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
-craft-color-transform = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
-craft-develop-model = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
-craft-geom = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
-craft-raw = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
+craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-color = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-color-transform = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-crop-geom = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-develop-model = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+craft-raw = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

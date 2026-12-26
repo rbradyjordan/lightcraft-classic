@@ -213,7 +213,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 ui.painter().rect_filled(strip, 0.0, rgb(0x929292));
                 let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(strip));
                 inner.set_clip_rect(strip.intersect(ui.clip_rect()));
-                crate::panels::detail::filmstrip(app, &mut inner, strip);
+                // (the strip's height is the panel's, dragged at its top edge; the window's height caps the strip's own
+                // height keys as elsewhere)
+                let view_h = ui.ctx().content_rect().height();
+                crate::panels::detail::filmstrip(app, &mut inner, strip, view_h);
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL, t));
                 region_frame(ui.painter(), strip.expand(1.0));
                 // the little arrows at the strip's ends
@@ -527,9 +530,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, c: &Chrome, mo
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
         ViewMode::PhotoGrid | ViewMode::SquareGrid => crate::panels::grid::show(app, ui),
         ViewMode::Detail => crate::panels::detail::show(app, ui),
-        ViewMode::Compare => crate::panels::compare::show_compare(app, ui),
-        ViewMode::Survey => crate::panels::compare::show_survey(app, ui),
-        ViewMode::Reference => crate::panels::compare::show_reference(app, ui),
+        ViewMode::Compare | ViewMode::Survey | ViewMode::Reference => crate::panels::compare::show(app, ui),
         ViewMode::People => crate::panels::people::show(app, ui),
         ViewMode::Map => crate::panels::map::show(app, ui),
     });

@@ -15,7 +15,7 @@ pub fn load_bytes(bytes: &[u8], max_edge: usize) -> Result<(Rgb32f, SourceInfo),
 
 /// [`load_bytes`] developing a raw file with an imported camera profile (`dcp`) in place of its own colour model.
 pub fn load_bytes_with(bytes: &[u8], max_edge: usize, dcp: Option<&DcpProfile>) -> Result<(Rgb32f, SourceInfo), String> {
-    load_bytes_decoded(bytes, max_edge, RawDecode { dcp, outliers: false })
+    load_bytes_decoded(bytes, max_edge, RawDecode { dcp, ..RawDecode::default() })
 }
 
 /// [`load_bytes`] decoding a raw file as `with` says.
@@ -119,6 +119,11 @@ pub(super) struct PreparedRaw {
     t: lightcraft_raw::color::CameraTransform,
     camera_look: Option<crate::camera_preview::CameraLook>,
     mattes: Option<Arc<lightcraft_pipeline::masks::Mattes>>,
+    /// An edited DNG whose preview fit was skipped (`camera_preview::starting_colour_for_photo`).
+    edited_dng_preview: bool,
+    /// Whether the camera profile that develops the file (imported, or Camera Raw's) has a tone curve of its own;
+    /// `None` without one.
+    dcp_has_curve: Option<bool>,
     /// Decoded from a smaller copy of the raw image that the file keeps ([`crate::media::ReducedLoader`]).
     pub(super) reduced: bool,
 }
@@ -173,7 +178,7 @@ pub(super) fn prepare(
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
                 return load_embedded_preview(&bytes, max_edge)
                     .map(|(img, info)| Prepared::Done(Box::new((img, None, info, false))))
-                    .ok_or(format!("unsupported raw ({why}) without an embedded preview"));
+                    .ok_or_else(|| super::probe::no_preview_error(&why));
             }
             Err(Err(e)) => return Err(e),
         };
@@ -194,6 +199,14 @@ pub(super) fn prepare(
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
         let info = raw.info();
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
+        // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
+        // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so
+        // it stays (issue #1049)
+        let fitted = match (lens, with.lens) {
+            (Some(own), _) if own.source == lightcraft_develop::LensSource::File => Some(own),
+            (_, Some(chosen)) => Some(*chosen),
+            (lens, None) => lens,
+        };
         // (the camera look still pairs the sensor with the camera JPEG through the warp the camera applied to it)
         let lens_geometry = crate::camera_preview::lens_geometry(&raw.opcodes.list3);
         // A DNG's preview already has its lens opcodes applied. Keep them for its single tone fit,
@@ -210,7 +223,7 @@ pub(super) fn prepare(
                 let own = raw.color.clone();
                 // the same proxy as the starting colour's fit below: the DNG's lens opcodes back in, no embedded lens
                 // (fitted with the file's baseline exposure on, as this profile's render keeps it: `applied_to` adds it)
-                let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), lens.as_ref(), list3, |raw, embedded| {
+                let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
                     crate::camera_preview::starting_colour_at_file_gain(raw, &bytes, lens_geometry.as_ref(), embedded)
                 })
                 .2
@@ -245,14 +258,16 @@ pub(super) fn prepare(
             None => scale,
         };
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
-        let ((xy, t, camera_look), mattes) = rayon::join(
+        let ((xy, t, camera_look, edited_dng_preview), mattes) = rayon::join(
             || {
-                with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), lens.as_ref(), list3, |raw, embedded| {
-                    crate::camera_preview::starting_colour(raw, &bytes, lens_geometry.as_ref(), embedded)
+                with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
+                    crate::camera_preview::starting_colour_for_photo(raw, &bytes, lens_geometry.as_ref(), embedded, with.infrared && dcp.is_none())
                 })
             },
             || dng_mattes(&bytes, &info),
         );
+        // (read before `adobe` moves: Camera Raw's profile is borrowed from it)
+        let dcp_has_curve = dcp.map(|p| p.color.profile.tone_curve.is_some());
         return Ok(Prepared::Raw(Box::new(PreparedRaw {
             raw,
             has_dcp: dcp.is_some(),
@@ -264,15 +279,24 @@ pub(super) fn prepare(
             t,
             camera_look,
             mattes,
+            edited_dng_preview,
+            dcp_has_curve,
             reduced: used_reduced,
         })));
     }
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
-    let orientation = d.orientation;
-    let img = d.into_working();
+    let orientation = Orientation::from_exif(d.orientation);
+    let (img, alpha) = d.into_working_with_alpha();
+    // Decoder fits can bring opaque samples back just below 1.0. Keep a plane only
+    // when the source has actual transparency, and fit and orient it with the pixels.
+    const OPAQUE: f32 = 1.0 - 1e-4;
+    let alpha = alpha.filter(|a| (a.width, a.height) == (img.width, img.height) && a.data.iter().any(|&v| v < OPAQUE)).map(|a| {
+        let a = if a.width.max(a.height) > max_edge { fit(&a, max_edge, max_edge, Filter::Mitchell) } else { a };
+        Arc::new(a.into_oriented(orientation))
+    });
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok(Prepared::Done(Box::new((img.into_oriented(Orientation::from_exif(orientation)), None, SourceInfo::default(), false))))
+    Ok(Prepared::Done(Box::new((img.into_oriented(orientation), None, SourceInfo { alpha, ..SourceInfo::default() }, false))))
 }
 
 /// The second half of [`load_bytes_now`]: `prepared` developed at `max_edge` (with the photo's denoised picture beside
@@ -310,7 +334,8 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
     if let Some(own) = Arc::get_mut(&mut prepared) {
         own.raw.data = lightcraft_raw::RawData::U16(Vec::new());
     }
-    let PreparedRaw { raw, adobe, has_dcp, lens, kept_tone, scale, xy, t, camera_look, mattes, reduced: used_reduced } = &*prepared;
+    let PreparedRaw { raw, adobe, has_dcp, lens, kept_tone, scale, xy, t, camera_look, mattes, edited_dng_preview, dcp_has_curve, reduced: used_reduced } =
+        &*prepared;
     let (adobe, lens, kept_tone, xy, t, mattes) = (adobe.as_ref(), *lens, *kept_tone, *xy, t, mattes.clone());
     {
         // the same development from the denoised mosaic, when the photo has been denoised
@@ -324,7 +349,7 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
         };
         let colour = CameraColourModel {
             wb: t.wb,
-            matrix: camera_look.as_ref().map(|p| p.matrix.mul(&t.matrix)).unwrap_or(t.matrix),
+            matrix: t.matrix,
             gain: 2f32.powf(t.baseline_exposure as f32),
             tables: tables.as_ref(),
             hue_sat: hue_sat.as_ref(),
@@ -365,8 +390,8 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
             eprintln!("[profile] raw source {}×{} (max {max_edge}, ms after decode): {}", img.width, img.height, parts.join(", "));
         }
         let twin = twin.map(|picture| finish(picture, use_twin_mask).0);
-        // White balance re-evaluates the file's own colour model (when it has one and no file-local look matrix sits
-        // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
+        // White balance re-evaluates the file's own colour model (when it has one and no file-local look sits
+        // on top of it, whose matrix an accepted fit has already folded into the camera transform). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lightcraft_pipeline::local::legacy_white`).
         let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lightcraft_raw::RawFormat::Dng))
@@ -374,25 +399,35 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
                 let tags = lightcraft_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
                 Arc::new(lightcraft_pipeline::CameraColor { tags, developed_for: xy, kelvin_tags: scale.kelvin_tags().map(|t| Box::new(t.clone())) })
             });
-        let camera_tone = camera_tone_of(
-            *has_dcp,
-            camera_look.as_ref().map(|p| p.tone),
-            raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve),
-            kept_tone,
-        );
+        let profile_curve = raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve);
+        // an imported profile's own curve is applied per channel, as Adobe applies it (issue #5147); (LightCraft
+        // Classic) Camera Raw's base keeps its measured tone chain, the curve on luminance as it was fitted
+        let camera_tone_rgb = *has_dcp && adobe.is_none() && profile_curve.is_some();
+        let camera_tone = camera_tone_of(*has_dcp, camera_look.as_ref().map(|p| p.tone), profile_curve, kept_tone);
         // Apple ProRAW's own profile curve renders in Lightroom's chain from process V17, whose
-        // Contrast adapts to the image as decoded (at its own exposure, before any edit)
+        // Contrast adapts to the image as decoded (at its own exposure, before any edit).
+        // An eligible DNG with a skipped tone fit has no such curve.
         let proraw = match adobe {
             Some(a) => camera_raw_tone(t.baseline_exposure as f32, &img.data, a.look.as_deref().map(|l| l.curve.as_slice())).map(Arc::new),
-            None => (!*has_dcp && camera_look.is_none()).then(|| proraw_tone(raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new),
+            None => (!*has_dcp && camera_look.is_none() && !*edited_dng_preview)
+                .then(|| proraw_tone(raw, t.baseline_exposure as f32, &img.data))
+                .flatten()
+                .map(Arc::new),
         };
         let local_tone = local_tone(raw);
+        // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
+        // fit uses the default curve, shifted by the camera's measured exposure offset. (LightCraft Classic: not on
+        // Camera Raw's base, whose tone is Camera Raw's own)
+        let default_tone = (adobe.is_none() && dcp_has_curve.map_or(*edited_dng_preview, |curve| !curve)).then(|| {
+            let m = &raw.metadata;
+            lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
+        });
         // LightCraft Classic: on Camera Raw's base path the Calibration primaries go ahead of these tables, as in
         // Camera Raw (`lightcraft_pipeline::calib_pre`)
         let decode_tables = adobe
             .and(tables.clone())
             .map(|t| lightcraft_pipeline::calib_pre::DecodeTables::shared(t, colour.gain));
-        let (temp, tint) = scale.as_shot(xy);
+        let (temp, tint) = scale.as_shot(balanced_white(&raw.color, xy));
         Ok((
             img,
             twin,
@@ -405,12 +440,18 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
                 legacy_relative_wb: scale.legacy_relative,
                 camera_color,
                 camera_tone,
+                camera_tone_rgb,
+                default_tone,
                 mattes,
                 local_tone,
                 proraw,
                 decode_tables,
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
+                native_size: None,
+                // (the render job's snapshot: `MediaCache::with_profiles`)
+                profiles: Default::default(),
+                alpha: None,
                 // (and the photo's source: `media::source_info`)
                 gen_source: None,
             },
@@ -986,13 +1027,13 @@ pub(crate) fn camera_raw_vignette(v: &mut lightcraft_develop::EmbeddedVignette, 
 /// `v` refitted to its gain raised to `power` (its correction in stops scaled by `power`), over the frame (`aspect`:
 /// short edge / long edge). A refit that strays from its target leaves `v` as it was.
 pub(crate) fn vignette_to_power(v: &mut lightcraft_develop::EmbeddedVignette, aspect: f64, power: f64) {
-    if v.radius.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || v.k.iter().all(|k| *k == 0.0) || !power.is_finite() || power == 1.0 {
+    if v.radius.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || v.k.coefficients().iter().all(|k| *k == 0.0) || !power.is_finite() || power == 1.0 {
         return;
     }
     let corner = 0.5 * (1.0 + aspect * aspect).sqrt() / v.radius;
-    let own = v.k;
-    if let Some(k) = fit_radial_gain(corner, |r2| Some(radial_gain(&own, r2)).filter(|g| *g > 0.0).map(|g| g.powf(power))) {
-        v.k = k;
+    let own = *v;
+    if let Some(k) = fit_radial_gain(corner, |r2| Some(own.gain_at_radius_squared(r2)).filter(|g| *g > 0.0).map(|g| g.powf(power))) {
+        v.k = k.into();
     }
 }
 
@@ -1096,7 +1137,7 @@ fn shading_vignette(t: &[i16; 16], share: f64, w: f64, h: f64) -> Option<lightcr
         let i = (x.floor() as usize).min(14);
         Some(2f64.powf(ev[i] + (ev[i + 1] - ev[i]) * (x - i as f64)))
     })?;
-    Some(lightcraft_develop::EmbeddedVignette { k, center: lightcraft_geom::Point::new(0.5, 0.5), radius })
+    Some(lightcraft_develop::EmbeddedVignette { k: k.into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius })
 }
 
 /// The Adobe Color look of the Camera Raw installed on this Mac, read once.
@@ -1255,13 +1296,15 @@ impl WbScaleOf {
         let base = camera.is_none() && !presets && model.is_some_and(|model| camera_raw_base_covers(meta.make.as_deref(), model));
         // (LightCraft Classic) Lightroom's own Kelvin scale when its Adobe Standard profile of this camera is
         // installed: the as-shot white through Adobe's matrices, so a Temperature means what it means there
-        let adobe =
-            model.filter(|_| camera.is_some() || presets || base).and_then(|model| adobe_standard_white(meta.make.as_deref(), model, color, wb_multipliers));
+        // For Sony M / S ARWs the converter folds the recorded balance into AnalogBalance.
+        // The unit multipliers then give the shot white through the adjusted matrices (#4078).
+        let as_shot = usable_balance(color).or(wb_multipliers);
+        let adobe = model.filter(|_| camera.is_some() || presets || base).and_then(|model| adobe_standard_white(meta.make.as_deref(), model, color, as_shot));
         let camera = if adobe.is_some() { None } else { camera };
         let scale_white = match camera {
             _ if adobe.is_some() => adobe,
-            Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, wb_multipliers),
-            None if presets => lightcraft_raw::kelvin_presets::as_shot_white(color, wb_multipliers),
+            Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, as_shot),
+            None if presets => lightcraft_raw::kelvin_presets::as_shot_white(color, as_shot),
             None => None,
         };
         let covered = camera.is_some() || presets || adobe.is_some();
@@ -1325,6 +1368,25 @@ impl WbScaleOf {
         let (t, tint) = lightcraft_color::dng_temp::xy_to_temp_tint(self.scale_white.unwrap_or(own));
         (lightcraft_color::dng_temp::camera_raw_temperature(t), tint.round())
     }
+}
+
+/// The as-shot white `xy` (read from the file's tags or its multipliers) unless the samples were balanced before
+/// they reached us ([`lightcraft_raw::ColorData::balanced_with`], Sony M / S ARWs): then the white they were balanced
+/// to, through `color`'s matrices, explicit as-shot tags first. [`WbScaleOf`] does this through the camera's measured
+/// matrices; this covers an imported camera profile's, where the scale has no white of its own (issue #4078).
+/// It sets As Shot only: under a camera profile the picture is still developed for `xy`
+/// ([`lightcraft_pipeline::CameraColor::developed_for`]), so the converter must not set `balanced_with` before
+/// that follows.
+pub(super) fn balanced_white(color: &lightcraft_raw::ColorData, xy: lightcraft_color::Xy) -> lightcraft_color::Xy {
+    match usable_balance(color) {
+        Some(m) => lightcraft_raw::color::as_shot_white_of(color, Some(m)),
+        None => xy,
+    }
+}
+
+/// The multipliers a pre-balanced raw's samples were balanced with, when every gain is positive and finite.
+fn usable_balance(color: &lightcraft_raw::ColorData) -> Option<[f32; 3]> {
+    color.balanced_with.filter(|m| m.iter().all(|v| *v > 0.0 && v.is_finite()))
 }
 
 /// The raw's gain table map with where its developed picture (the default crop, oriented) sits in
@@ -1616,7 +1678,7 @@ mod camera_raw_tests {
         assert!((v.radius - 0.5 * 4608f64.hypot(3072.0) / 4608.0).abs() < 1e-12);
         for (j, want) in t.iter().enumerate() {
             let r2 = (j as f64 / 15.0).powi(2);
-            let ev = radial_gain(&v.k, r2).log2();
+            let ev = radial_gain(&v.k.coefficients(), r2).log2();
             assert!((ev - 0.5 * f64::from(*want) / SONY_SHADING_PER_EV).abs() < 0.02, "sample {j}: {ev}");
         }
         // not a correction: falling, or no table at all
@@ -1628,19 +1690,19 @@ mod camera_raw_tests {
 
     #[test]
     fn camera_raw_vignette_is_the_gain_to_the_fitted_power() {
-        let mut v = lightcraft_develop::EmbeddedVignette { k: [0.9, -0.4, 0.6, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+        let mut v = lightcraft_develop::EmbeddedVignette { k: [0.9, -0.4, 0.6, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
         let before = v;
         camera_raw_vignette(&mut v, 2.0 / 3.0);
         assert_ne!(v.k, before.k);
         let gain = |k: &[f64; 5], r: f64| 1.0 + (0..5).map(|i| k[i] * r.powi(2 * i as i32 + 2)).sum::<f64>();
         for r in [0.2, 0.5, 0.8, 1.0] {
-            let want = gain(&before.k, r).powf(CAMERA_RAW_VIGNETTE);
-            assert!((gain(&v.k, r) - want).abs() < 0.01, "at {r}: {} against {want}", gain(&v.k, r));
+            let want = gain(&before.k.coefficients(), r).powf(CAMERA_RAW_VIGNETTE);
+            assert!((gain(&v.k.coefficients(), r) - want).abs() < 0.01, "at {r}: {} against {want}", gain(&v.k.coefficients(), r));
         }
         // no correction stays none
-        let mut none = lightcraft_develop::EmbeddedVignette { k: [0.0; 5], ..before };
+        let mut none = lightcraft_develop::EmbeddedVignette { k: [0.0; 5].into(), ..before };
         camera_raw_vignette(&mut none, 1.0);
-        assert_eq!(none.k, [0.0; 5]);
+        assert_eq!(none.k, [0.0; 5].into());
     }
 
     #[test]

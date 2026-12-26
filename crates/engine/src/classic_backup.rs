@@ -305,7 +305,7 @@ pub fn now_secs() -> i64 {
 
 /// Unix seconds `secs` as local time in the strftime pattern `fmt` ("%H:%M").
 pub fn local_time(secs: i64, fmt: &str) -> String {
-    jiff::Timestamp::from_second(secs).map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime(fmt).to_string()).unwrap_or_default()
+    jiff::Timestamp::from_second(secs).map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime(fmt).to_string()).unwrap_or_default()
 }
 
 /// Whether unix seconds `secs` fall on today's local date.
@@ -350,7 +350,7 @@ pub struct Job {
     pub verify: bool,
     /// About how many bytes the catalog takes (its files on disk), for progress.
     pub estimate: u64,
-    pub when: jiff::Zoned,
+    pub when: jiff::ZonedDateTime,
 }
 
 /// What a finished backup did.
@@ -414,7 +414,7 @@ pub fn prepare(s: &mut Session, settings: &Settings, folder: Option<PathBuf>) ->
     let catalog = s.catalog.clone();
     let photos = catalog.photos().count() as u64;
     let folder = folder.unwrap_or_else(|| settings.folder_for(&library));
-    Ok(Job { library, catalog, seq, photos, folder, keep: settings.keep, verify: settings.verify, estimate, when: jiff::Zoned::now() })
+    Ok(Job { library, catalog, seq, photos, folder, keep: settings.keep, verify: settings.verify, estimate, when: jiff::ZonedDateTime::now() })
 }
 
 /// Counts what goes through it, and stops when asked.
@@ -443,7 +443,7 @@ impl Write for Counting<'_> {
 
 /// The dated folder for a backup made at `when` in `folder`: "2026-12-13 1402", or "2026-12-13 1402 (2)" when that is
 /// taken.
-fn dated_folder(folder: &Path, when: &jiff::Zoned) -> PathBuf {
+fn dated_folder(folder: &Path, when: &jiff::ZonedDateTime) -> PathBuf {
     let base = when.strftime("%Y-%m-%d %H%M").to_string();
     let mut dir = folder.join(&base);
     let mut k = 2;
@@ -960,7 +960,7 @@ fn settings_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     match str_param(p, "skip") {
         // "Skip until tomorrow": the next local midnight
         Some("tomorrow") => {
-            let tomorrow = jiff::Zoned::now().tomorrow().and_then(|d| d.start_of_day());
+            let tomorrow = jiff::ZonedDateTime::now().tomorrow().and_then(|d| d.start_of_day());
             set.skipped_until = tomorrow.ok().map(|t| t.timestamp().as_second());
         }
         Some("none") => set.skipped_until = None,
@@ -1011,7 +1011,7 @@ fn restore_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => {
             let library = library_dir(s, C)?;
             let name = library.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Library".into());
-            let day = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+            let day = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
             library.parent().unwrap_or(&library).join(format!("{name} (restored {day})"))
         }
     };

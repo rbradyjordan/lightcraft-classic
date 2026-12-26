@@ -95,7 +95,7 @@ impl Session {
         let n = (n | 1).clamp(1, 15);
         let p = self.catalog.photo(id)?.clone();
         // the view render the loupe shows, kept in memory (or on disk) for these settings
-        let key = self.view_key(&p, true);
+        let key = self.view_keys(&p, true).0;
         let cache = self.media.rendered.clone();
         let rendered = cache.get_at(cache.generation(), key).or_else(|| {
             // its rendered thumbnail, at the largest size kept

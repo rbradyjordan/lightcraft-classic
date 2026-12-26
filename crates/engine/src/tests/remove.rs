@@ -433,6 +433,7 @@ fn a_fill_carried_to_another_photo_starts_over_there() {
             file_name: "renamed.png".into(),
             source: lightcraft_catalog::Source::File { path: moved.to_string_lossy().to_string() },
             format: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -518,13 +519,13 @@ fn a_fill_read_from_another_photos_sidecar_starts_over() {
 
     // this photo's own sidecar read back: the fill stays
     let mut own = (**s.catalog.photo(a).unwrap()).clone();
-    crate::sidecar::merge_into(&mut own, &sc, "now");
+    crate::sidecar::merge_into(&mut own, &sc, &s.lut_profiles, "now");
     assert_eq!(own.develop.spots[0].generated.as_ref().unwrap(), &made);
 
     // the same sidecar on a photo that never had this fill: it starts over
     let mut other = (**s.catalog.photo(a).unwrap()).clone();
     other.develop = std::sync::Arc::new(lightcraft_develop::DevelopSettings::default());
-    assert!(crate::sidecar::merge_into(&mut other, &sc, "now"));
+    assert!(crate::sidecar::merge_into(&mut other, &sc, &s.lut_profiles, "now").develop);
     let g = other.develop.spots[0].generated.as_ref().unwrap();
     assert!(g.uid != made.uid && g.uid != 0 && g.variations.is_empty());
     assert_eq!(g.state, GenState::Pending);

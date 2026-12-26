@@ -3,12 +3,14 @@
 //! A Lightroom preset doesn't carry its profile's look: it names it (`crs:Look`: name, group,
 //! UUID, amount), and many presets get most of their look from that profile. On import the
 //! reference is kept in the preset's settings as `profile.look`, and resolved against the
-//! profiles the user has imported (by name, the group breaking ties), so the preset applies the
+//! profiles the user has imported (`.cube` LUTs and profiles read from XMP, see
+//! [`crate::look_profiles`]: by UUID when both have one, else by name with the group breaking
+//! ties), so the preset applies the
 //! profile like the other app does. The six basic profiles of the other app map to our own basic
 //! profiles; its other built-in profiles can't be used here and the import says so.
 //!
-//! References are resolved again whenever profiles are imported or deleted, so a pack works in
-//! either order. Only the user's own files are read; no profile content ships with LightCraft.
+//! References are resolved again whenever profiles are imported, deleted, renamed or moved (to
+//! another group, or with their group renamed), so a pack works in either order. Only the user's own files are read; no profile content ships with LightCraft.
 
 use serde_json::{Value, json};
 
@@ -33,6 +35,22 @@ pub fn look_ref(props: &Props) -> Option<Value> {
     Some(look)
 }
 
+/// The reference a photo's sidecar writes for its profile (`crs:Look`), when the profile is one read
+/// from an XMP file the user imported: `{name, group, uuid?, amount}` (amount in percent), the same
+/// fields [`look_ref`] reads from presets, so the other app and LightCraft's own import (in another
+/// library, where the profile may have another id) find the profile again. `None` for any other
+/// profile: ours, and `.cube` profiles, which the other app can't use.
+pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]) -> Option<Value> {
+    let p = luts.iter().find(|p| p.id == d.profile.id)?;
+    let look = p.look.as_ref()?;
+    let amount = if look.supports_amount { d.profile.amount.clamp(0.0, 200.0) } else { 100.0 };
+    let mut v = json!({"name": p.name, "group": p.group, "amount": if amount.is_finite() { amount } else { 100.0 }});
+    if !look.uuid.is_empty() {
+        v["uuid"] = json!(look.uuid);
+    }
+    Some(v)
+}
+
 /// What a preset's profile reference resolved to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Resolved {
@@ -46,7 +64,7 @@ pub enum Resolved {
     NotImported,
 }
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
@@ -72,22 +90,34 @@ fn other_app_builtin(name: &str) -> bool {
         .any(|p| n.strip_prefix(p).is_some_and(|rest| !rest.is_empty() && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit())))
 }
 
-/// Resolve `look` (a `profile.look` value) against the imported profiles.
+/// Resolve `look` (a `profile.look` value) against the imported profiles: the profile with its
+/// UUID first (a same-named profile of another pack doesn't take its place, and a renamed one is
+/// still found), then by name, the group breaking ties, among the profiles that don't have
+/// another UUID than the reference names (by name only where one of the two has none).
 pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
     let name = norm(look.get("name").and_then(Value::as_str).unwrap_or_default());
     let group = look.get("group").and_then(Value::as_str).map(norm);
+    let uuid = look.get("uuid").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty());
+    if let Some(uuid) = uuid
+        && let Some(p) = luts.iter().find(|p| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && l.uuid.eq_ignore_ascii_case(uuid)))
+    {
+        return Resolved::Imported(p.id.clone());
+    }
     if !name.is_empty() {
-        let same_name: Vec<&LutProfile> = luts.iter().filter(|p| norm(&p.name) == name).collect();
+        // by name only where one side has no UUID: a profile with another UUID is another profile, whatever its name
+        let other_uuid =
+            |p: &LutProfile| uuid.is_some_and(|u| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && !l.uuid.eq_ignore_ascii_case(u)));
+        let same_name: Vec<&LutProfile> = luts.iter().filter(|p| norm(&p.name) == name && !other_uuid(p)).collect();
         let pick = same_name.iter().find(|p| group.as_deref() == Some(norm(&p.group).as_str())).or(same_name.first());
         if let Some(p) = pick {
             return Resolved::Imported(p.id.clone());
         }
     }
     // LightCraft Classic: a look that came in with a photo's or a preset's own settings ([`adopt_embedded_look`]) is
-    // registered before the library lists it
+    // a profile before the library lists it ([`persist_adopted`] gives it its place there)
     if !name.is_empty() {
         let id = adopted_id(look.get("name").and_then(Value::as_str).unwrap_or_default(), look.get("group").and_then(Value::as_str));
-        if lightcraft_pipeline::lut::get(&id).is_some() {
+        if with_adopted(|waiting| waiting.iter().any(|a| a.id == id)).unwrap_or(false) {
             return Resolved::Imported(id);
         }
     }
@@ -107,8 +137,11 @@ pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, boo
     let before = (profile.get("id").cloned(), profile.get("amount").cloned());
     match &r {
         Resolved::Imported(id) | Resolved::BuiltIn(id) => {
+            // a profile without an Amount applies fully, whatever the preset says
+            let fixed = luts.iter().find(|p| &p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
+            let amount = if fixed { json!(100.0) } else { look.get("amount").cloned().unwrap_or(json!(100.0)) };
             profile.insert("id".into(), json!(id));
-            profile.insert("amount".into(), look.get("amount").cloned().unwrap_or(json!(100.0)));
+            profile.insert("amount".into(), amount);
         }
         // the photo keeps its own profile
         Resolved::OtherAppBuiltIn | Resolved::NotImported => {
@@ -120,17 +153,22 @@ pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, boo
     Some((r, changed))
 }
 
-/// How the import reports a reference it couldn't resolve (one of the preset's `unmapped` names).
-pub fn report(look: &Value, r: &Resolved) -> Option<String> {
+/// How the import reports a reference it couldn't resolve, or a profile it resolved to that can't
+/// give all of its look (one of the preset's `unmapped` names).
+pub fn report(look: &Value, r: &Resolved, luts: &[LutProfile]) -> Option<String> {
     let name = look.get("name").and_then(Value::as_str).unwrap_or_default();
     match r {
-        Resolved::Imported(_) | Resolved::BuiltIn(_) => None,
+        Resolved::Imported(id) => {
+            let note = luts.iter().find(|p| &p.id == id).and_then(LutProfile::table_note)?;
+            Some(format!("Profile “{name}” ({note})"))
+        }
+        Resolved::BuiltIn(_) => None,
         Resolved::OtherAppBuiltIn => Some(format!("Profile “{name}” (Lightroom's own)")),
         Resolved::NotImported => Some(format!("Profile “{name}” (not imported yet)")),
     }
 }
 
-/// Resolve every user preset's profile reference again (after profiles were imported or deleted).
+/// Resolve every user preset's profile reference again (after profiles were imported, deleted, renamed or moved).
 /// Only the presets that change are touched, so an unchanged list isn't saved again.
 pub fn refresh(s: &mut Session) {
     let luts = s.lut_profiles.clone();
@@ -161,7 +199,67 @@ mod tests {
     use super::*;
 
     fn lut(id: &str, name: &str, group: &str) -> LutProfile {
-        LutProfile { id: id.into(), name: name.into(), group: group.into(), file: String::new() }
+        LutProfile { id: id.into(), name: name.into(), group: group.into(), file: String::new(), look: None, imported_as: None }
+    }
+
+    fn look_profile(id: &str, name: &str, group: &str, uuid: &str) -> LutProfile {
+        let look = crate::cmd::lut_profiles::LookInfo { uuid: uuid.into(), supports_amount: true, ..Default::default() };
+        LutProfile { look: Some(look), ..lut(id, name, group) }
+    }
+
+    #[test]
+    fn the_uuid_beats_a_same_named_profile_of_the_named_group() {
+        // the same name in the group the preset names, and the profile with its UUID in another
+        let luts = [lut("lut:a", "mb1 profile", "Pack A"), look_profile("lut:b", "mb1 profile", "Pack B", "0a1b2c")];
+        let look = json!({"name": "mb1 profile", "group": "Pack A", "uuid": "0a1b2c", "amount": 100.0});
+        assert_eq!(resolve(&look, &luts), Resolved::Imported("lut:b".into()));
+        // no profile with that UUID: by name and group as before
+        let look = json!({"name": "mb1 profile", "group": "Pack A", "uuid": "ffff", "amount": 100.0});
+        assert_eq!(resolve(&look, &luts), Resolved::Imported("lut:a".into()));
+        // a profile without an Amount applies fully; one whose colour table can't be used says so
+        let mut fixed = look_profile("lut:c", "Fixed", "Pack C", "cc");
+        if let Some(l) = fixed.look.as_mut() {
+            l.supports_amount = false;
+            l.color_table = crate::cmd::lut_profiles::ColorTable::NotSupported;
+            l.table_error = "its colour space (9) is one LightCraft doesn't know".into();
+        }
+        let mut s = json!({"profile": {"look": {"name": "Fixed", "uuid": "cc", "amount": 40.0}}});
+        let (r, _) = apply(&mut s, std::slice::from_ref(&fixed)).unwrap();
+        assert_eq!(s["profile"]["amount"], json!(100.0));
+        assert_eq!(
+            report(&s["profile"]["look"], &r, std::slice::from_ref(&fixed)).as_deref(),
+            Some("Profile “Fixed” (its colour table can't be used: its colour space (9) is one LightCraft doesn't know)")
+        );
+        // one whose colour table is read and applied has nothing to say
+        if let Some(l) = fixed.look.as_mut() {
+            l.color_table = crate::cmd::lut_profiles::ColorTable::Supported;
+            l.table_error.clear();
+        }
+        assert_eq!(report(&s["profile"]["look"], &r, &[fixed]), None);
+        assert_eq!(report(&s["profile"]["look"], &Resolved::Imported("lut:a".into()), &luts), None, "a .cube profile has nothing to say");
+    }
+
+    /// A reference naming UUID A never binds by name and group to a profile with another UUID B (another profile that
+    /// happens to share its name): it isn't imported. The UUID still wins over a rename, and name and group still
+    /// decide where one side has no UUID. Before, the name fallback took B and applying the preset selected it.
+    #[test]
+    fn a_reference_never_binds_by_name_to_a_profile_with_another_uuid() {
+        let luts = [look_profile("lut:b", "mb1 profile", "Pack A", "bbbb")];
+        let other = json!({"name": "mb1 profile", "group": "Pack A", "uuid": "AAAA", "amount": 100.0});
+        assert_eq!(resolve(&other, &luts), Resolved::NotImported);
+        let mut s = json!({"profile": {"look": other}});
+        assert_eq!(apply(&mut s, &luts).map(|r| r.0), Some(Resolved::NotImported));
+        assert!(s["profile"].get("id").is_none(), "{s}");
+        // its own UUID, after a rename
+        let renamed = json!({"name": "an old name", "group": "Old Pack", "uuid": "BBBB"});
+        assert_eq!(resolve(&renamed, &luts), Resolved::Imported("lut:b".into()));
+        // no UUID on one side: by name and group
+        assert_eq!(resolve(&json!({"name": "mb1 profile", "group": "Pack A"}), &luts), Resolved::Imported("lut:b".into()));
+        let plain = [look_profile("lut:p", "mb1 profile", "Pack A", "")];
+        assert_eq!(resolve(&other, &plain), Resolved::Imported("lut:p".into()));
+        // among namesakes, the one with another UUID is passed over for one without
+        let both = [look_profile("lut:b", "mb1 profile", "Pack A", "bbbb"), look_profile("lut:p", "mb1 profile", "Pack B", "")];
+        assert_eq!(resolve(&other, &both), Resolved::Imported("lut:p".into()));
     }
 
     #[test]
@@ -295,9 +393,9 @@ pub fn adopt_catalog_look(settings: &crate::preset_import::Lua, partial: &mut Va
 fn adopt_look(look: crate::adobe_table::EmbeddedLook, partial: &mut Value, target: crate::crs::Target) -> Option<String> {
     let group = adopted_group(look.group.as_deref());
     let id = adopted_id(&look.name, look.group.as_deref());
-    if lightcraft_pipeline::lut::get(&id).is_none() {
-        lightcraft_pipeline::lut::register(&id, lightcraft_pipeline::lut::Lut3d::parse_cube(&look.cube).ok()?);
-    }
+    // (a table that can't be read is no profile; the session's catalogue gets it with its place in the library,
+    // [`persist_adopted`]: renders resolve imported profiles only through it)
+    lightcraft_pipeline::lut::Lut3d::parse_cube(&look.cube).ok()?;
     with_adopted(|waiting| {
         if !waiting.iter().any(|a| a.id == id) {
             waiting.push(Adopted { id: id.clone(), name: look.name.clone(), group: group.clone(), cube: look.cube.clone() });
@@ -433,7 +531,11 @@ pub fn persist_adopted(s: &mut Session) {
             }
             None => String::new(),
         };
-        s.lut_profiles.push(LutProfile { id: a.id, name: a.name, group: a.group, file });
+        let profile = LutProfile { id: a.id, name: a.name, group: a.group, file, look: None, imported_as: None };
+        // what it renders with goes into the session's catalogue now (there is no process-wide registry); an entry
+        // without a library copy is registered only here
+        profile.publish(&mut s.media.imported_profiles, lightcraft_pipeline::lut::Lut3d::parse_cube(&a.cube).ok(), None);
+        s.lut_profiles.push(profile);
         added = true;
     }
     if added {
@@ -471,7 +573,7 @@ mod adopt_tests {
         assert_eq!(partial["profile"]["look"]["name"], json!("Film & Co"));
         // the look's own sliders at its 50% (Highlights −40, Shadows +30), as Camera Raw applies them
         assert_eq!((partial["light"]["highlights"].as_f64(), partial["light"]["shadows"].as_f64()), (Some(-90.0), Some(15.0)));
-        assert!(lightcraft_pipeline::lut::get(id).is_some(), "usable at once");
+        assert!(with_adopted(|w| w.iter().any(|a| a.id == id)).unwrap_or(false), "usable at once");
         // a preset naming it resolves before the library lists it
         assert_eq!(resolve(&json!({"name": "Film & Co", "group": "Pack"}), &[]), Resolved::Imported(id.into()));
         // the next command gives it its place in the profile list, once
@@ -481,11 +583,11 @@ mod adopt_tests {
         let listed: Vec<&LutProfile> = s.lut_profiles.iter().filter(|p| p.id == id).collect();
         assert_eq!(listed.len(), 1);
         assert_eq!((listed[0].name.as_str(), listed[0].group.as_str()), ("Film & Co", "Pack"));
+        assert!(s.media.imported_profiles.lut(id).is_some(), "the session renders with its table");
         // settings without a look are left alone
         let mut plain = json!({"light": {"exposure": 1.0}});
         assert!(adopt_embedded_look("<x:xmpmeta/>", &mut plain, crate::crs::Target::Any).is_none());
         assert_eq!(plain, json!({"light": {"exposure": 1.0}}));
-        lightcraft_pipeline::lut::unregister(id);
     }
 }
 

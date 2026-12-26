@@ -717,7 +717,7 @@ mod tests {
         let o = r.expect("it worked");
         assert!(o.verified, "tested");
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| tick(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| tick(&mut app, ui.ctx())).textures_delta.clear();
         assert!(app.ui.quit, "the sheet closed the window once the backup was made");
         assert!(app.classic_backup.ran);
         assert!(plate_line(&app).is_some_and(|l| l.starts_with("Library backed up")));
@@ -735,7 +735,7 @@ mod tests {
             if typing {
                 input.events.push(egui::Event::Text("a".into()));
             }
-            let _ = ctx.run_ui(input, |ui| tick(app, ui.ctx()));
+            ctx.run_ui(input, |ui| tick(app, ui.ctx())).textures_delta.clear();
         };
         // Given a never-backed-up library (due: daily in the background, the default)
         frame(&mut app, 0.0, true);

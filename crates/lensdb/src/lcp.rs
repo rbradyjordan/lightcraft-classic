@@ -265,7 +265,7 @@ impl LcpProfile {
             if let Some((k, err)) = crate::model::fit_gain5(gain)
                 && err <= 0.01
             {
-                lens.vignette = Some(EmbeddedVignette { k, center: Point::new(c[0] / w, c[1] / h), radius: m / long });
+                lens.vignette = Some(EmbeddedVignette { k: k.into(), center: Point::new(c[0] / w, c[1] / h), radius: m / long });
             }
         }
         (lens.warp.is_some() || lens.vignette.is_some()).then_some(lens)
@@ -357,9 +357,10 @@ mod tests {
     fn vignetting_brightens_the_corners_by_the_inverse_of_the_model() {
         let shot = LcpShot { focal: 75.0, aperture: Some(2.8), distance: None, width: 3600.0, height: 2400.0 };
         let v = parse(ATTRS).unwrap().correction(&shot).unwrap().vignette.unwrap();
+        let k = v.k.coefficients();
         let gain = |r: f64| {
             let r2 = r * r;
-            1.0 + r2 * (v.k[0] + r2 * (v.k[1] + r2 * (v.k[2] + r2 * (v.k[3] + r2 * v.k[4]))))
+            1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))))
         };
         // the corner: R = (half diagonal) / (75 / 36 · long edge · VIGNETTE_UNIT)
         let r2 = ((1800.0f64).hypot(1200.0) / (75.0 / 36.0 * 3600.0 * VIGNETTE_UNIT)).powi(2);

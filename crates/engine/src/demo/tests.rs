@@ -371,7 +371,7 @@ fn removing_the_demo_takes_its_photos_and_albums_and_spares_the_users_album() {
     let mine = s.catalog.alloc_album_id();
     s.catalog
         .apply(Op::AddAlbum {
-            album: Album { id: mine, name: "Garden".into(), parent: None, folder: false, photos: vec![first], cover: None, smart: None, quick: false, order: None },
+            album: Album { id: mine, name: "Garden".into(), parent: None, folder: false, photos: vec![first], cover: None, smart: None, quick: false, order: None, photo_order: vec![] },
         })
         .unwrap();
     // an album with a demo album's name and only demo photos can't be told from the demo's own: it goes;
@@ -379,14 +379,14 @@ fn removing_the_demo_takes_its_photos_and_albums_and_spares_the_users_album() {
     let own = s.catalog.alloc_album_id();
     s.catalog
         .apply(Op::AddAlbum {
-            album: Album { id: own, name: "Picks".into(), parent: None, folder: false, photos: vec![first], cover: None, smart: None, quick: false, order: None },
+            album: Album { id: own, name: "Picks".into(), parent: None, folder: false, photos: vec![first], cover: None, smart: None, quick: false, order: None, photo_order: vec![] },
         })
         .unwrap();
     // an empty album with a demo name may be the user's: it stays
     let waiting = s.catalog.alloc_album_id();
     s.catalog
         .apply(Op::AddAlbum {
-            album: Album { id: waiting, name: "Night Sky".into(), parent: None, folder: false, photos: vec![], cover: None, smart: None, quick: false, order: None },
+            album: Album { id: waiting, name: "Night Sky".into(), parent: None, folder: false, photos: vec![], cover: None, smart: None, quick: false, order: None, photo_order: vec![] },
         })
         .unwrap();
     assert_eq!(remove(&mut s).unwrap(), demo);

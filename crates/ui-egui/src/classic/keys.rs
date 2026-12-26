@@ -272,7 +272,7 @@ const BASIC: [&str; 13] = [
 ];
 
 /// Whether the Basic panel's keys act: Develop with its edit panel showing.
-fn basic_live(app: &LightcraftApp) -> bool {
+pub(crate) fn basic_live(app: &LightcraftApp) -> bool {
     layout::on(app) && layout::current(app) == Module::Develop && app.ui.right == RightPanel::Edit && !app.ui.fullscreen
 }
 

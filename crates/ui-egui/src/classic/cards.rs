@@ -432,7 +432,7 @@ mod tests {
         let ctx = egui::Context::default();
         let run = |ctx: &egui::Context, focused: bool| {
             let input = egui::RawInput { focused, ..Default::default() };
-            let _ = ctx.run_ui(input, |_| {});
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
         };
         run(&ctx, true);
         assert!(may_open(&app, &ctx));
@@ -444,15 +444,15 @@ mod tests {
         app.ui.dialog = None;
         // a text field with the focus
         let field = egui::Id::unique("typing");
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             let mut s = String::new();
             let r = ui.add(egui::TextEdit::singleline(&mut s).id(field));
             r.request_focus();
-        });
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             let mut s = String::new();
             ui.add(egui::TextEdit::singleline(&mut s).id(field));
-        });
+        }).textures_delta.clear();
         assert!(!may_open(&app, &ctx), "text is being typed");
     }
 }

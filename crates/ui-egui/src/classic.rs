@@ -277,8 +277,6 @@ pub(crate) fn shape(theme: &mut craft::theme::ThemeDef) {
         edge: None,
         knob: None,
         wells: None,
-        grip: None,
-        locator: None,
     });
     shape.knob = Some(craft::theme::KnobShape::Tab);
     shape.button_radius = Some(3.0);
@@ -416,7 +414,10 @@ pub const KEYS: &[(&str, &str)] = &[
     // Photo ▸ Delete Rejected Photos…
     ("classic.deleteRejected", "Cmd+Delete"),
     ("dialog.export", "Cmd+Shift+E"),
-    // Classic has no key for these; their LightCraft keys now belong to the rows above
+    // Classic has no key for these; their LightCraft keys now belong to the rows above (and ⇧= / ⇧- to [`ALIASES`],
+    // which move the chosen setting Lightroom's larger amount)
+    ("develop.increaseFocusedLarge", ""),
+    ("develop.decreaseFocusedLarge", ""),
     ("panel.info", ""),
     ("panel.keywords", ""),
     ("photo.editInPhotoCraft", ""),

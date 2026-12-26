@@ -133,14 +133,14 @@ fn a_classic_thumb_never_glides_from_another_rows_thumb_at_the_same_place() {
     let row = |thumb_x: f32| crate::classic::RowGeometry { slider, thumb: thumb_at(thumb_x), value: None, typing: false };
     let pass = |id: Id, thumb_x: f32, at: Option<Rect>| {
         let mut glided = None;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let g = match at {
                 Some(moved) => crate::classic::RowGeometry { slider: moved, thumb: thumb_at(thumb_x + moved.left() - slider.left()).translate(vec2(0.0, moved.top() - slider.top())), value: None, typing: false },
                 None => row(thumb_x),
             };
             crate::classic::paint_row(ui, g, id, &lightcraft_develop::Track::Plain, true, "0");
             glided = ui.data(|d| d.get_temp::<f32>(id.with("classic-thumb-glide")));
-        });
+        }).textures_delta.clear();
         glided.expect("the row keeps its thumb")
     };
     // row A's thumb near the left end, drawn at this spot

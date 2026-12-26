@@ -329,7 +329,8 @@ mod tests {
             for t in [0.0, 0.45, 2.7, 1.0e6] {
                 for g in ALL {
                     let r = Rect::from_min_size(pos2(100.0, 100.0), vec2(size, size));
-                    let out = ctx.run_ui(Default::default(), |ui| glyph(ui.painter(), g, r, Color32::WHITE, t));
+                    let mut out = ctx.run_ui(Default::default(), |ui| glyph(ui.painter(), g, r, Color32::WHITE, t));
+                    out.textures_delta.clear();
                     let mut bounds = Rect::NOTHING;
                     let mut n = 0;
                     for c in &out.shapes {

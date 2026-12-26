@@ -1013,7 +1013,7 @@ impl Session {
     /// its subject's range in it. In background mode it is made on its own thread and stored by
     /// [`Session::segment_poll`]; otherwise here. Saved as one step. Returns whether anything changed.
     pub fn depth_settle(&mut self, id: PhotoId) -> bool {
-        let wants = self.develop_of(id).is_some_and(|d| d.lens_blur.depth.is_none() && lightcraft_pipeline::lens_blur::renders(&d));
+        let wants = self.develop_of(id).is_some_and(|d| d.lens_blur.depth.is_none() && lightcraft_pipeline::lens_blur::renders(&d, usize::MAX));
         if !wants || !crate::classic_scene::depth_installed() {
             return false;
         }
@@ -1070,7 +1070,7 @@ impl Session {
             }
         };
         // (Lens Blur switched off, or a map stored meanwhile: nothing to do)
-        let Some(d) = self.develop_of(id).filter(|d| d.lens_blur.depth.is_none() && lightcraft_pipeline::lens_blur::renders(d)) else { return false };
+        let Some(d) = self.develop_of(id).filter(|d| d.lens_blur.depth.is_none() && lightcraft_pipeline::lens_blur::renders(d, usize::MAX)) else { return false };
         let mut d = (*d).clone();
         d.lens_blur.depth = Some(found.depth);
         d.lens_blur.subject_range = found.subject_range;

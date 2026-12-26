@@ -490,6 +490,9 @@ fn sort_name(key: SortKey) -> &'static str {
         SortKey::Rating => "Rating",
         SortKey::FileSize => "File Size",
         SortKey::Random => "Random",
+        // (Lightroom Classic's names: Pick, and User Order for the order set by hand in a collection)
+        SortKey::Flag => "Pick",
+        SortKey::Custom => "User Order",
     }
 }
 

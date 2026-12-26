@@ -369,7 +369,7 @@ mod tests {
         use lightcraft_catalog::{Catalog, Op, Photo, Source};
         let mut c = Catalog::new();
         let mut ids = Vec::new();
-        let mut add = |c: &mut Catalog, name: String, secs: usize, shutter: &str| {
+        let add = |c: &mut Catalog, name: String, secs: usize, shutter: &str| {
             let id = c.alloc_photo_id();
             let mut p = Photo::new(id, Source::Demo { scene: 1 }, &name, "CR3", 60, 40, "2026-01-01T00:00:00");
             p.captured = Some(format!("2026-12-10T10:{:02}:{:02}", secs / 60, secs % 60));
