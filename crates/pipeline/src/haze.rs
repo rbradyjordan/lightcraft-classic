@@ -312,9 +312,10 @@ impl<'a> Render<'a> {
     }
 }
 
-/// Whether the settings select the whole-frame Dehaze model.
+/// Whether the settings select the whole-frame Dehaze model. (LightCraft Classic: never while Classic's Camera Raw
+/// Dehaze owns the slider, [`crate::colorops::classic_dehaze_owns_slider`]; upstream selects it from V30.)
 pub(crate) fn active(s: &DevelopSettings) -> bool {
-    s.process.process() >= Process::V30
+    s.process.process() >= Process::V30 && !crate::colorops::classic_dehaze_owns_slider(s)
 }
 
 /// Whether active global or local Dehaze needs a proxy.

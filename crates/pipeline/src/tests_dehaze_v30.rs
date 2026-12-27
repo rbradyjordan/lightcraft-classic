@@ -87,7 +87,10 @@ fn negative_dehaze_lifts_low_key_shadows_with_or_without_a_veil() {
         let [base, half, full] = [0.0, -50.0, -100.0].map(shadow);
         let legacy = render(&src, &SourceInfo::default(), &settings(Process::V28, -100.0), &req);
         let [old] = luminance_percentiles(&legacy.image, [5]);
-        assert!(full < old, "input veil {veil}: shadows lifted to {full:.5} vs {old:.5} in V28");
+        // LightCraft Classic: Camera Raw's Dehaze fit owns the slider at every process
+        // (`colorops::classic_dehaze_owns_slider`), so V30 lifts the shadows exactly as V28; upstream's whole-frame
+        // model asserted `full < old` here
+        assert_eq!(full, old, "input veil {veil}: V30 is Classic's V28 Dehaze");
         assert!(base < half && half < full, "input veil {veil}: shadows {base:.5} → {half:.5} → {full:.5}");
     }
 }
@@ -159,7 +162,10 @@ fn switching_from_v28_and_back_preserves_saved_dehaze() {
     let updated = settings(Process::V30, saved.effects.dehaze);
     let new = render_cached(&src, &info, &updated, &req, &cache).image;
     assert_eq!(new, fresh(Process::V30, saved.effects.dehaze));
-    assert_ne!(new, before, "upgrading an active Dehaze should change the rendering");
+    // LightCraft Classic: Camera Raw's Dehaze fit owns the slider at every process
+    // (`colorops::classic_dehaze_owns_slider`), so upgrading to V30 keeps the photo's Dehaze as it was; upstream
+    // asserted that the upgrade changes the rendering
+    assert_eq!(new, before, "Classic's Dehaze is the same at V28 and V30");
     assert_eq!(render_cached(&src, &info, &saved, &req, &cache).image, before);
 }
 
@@ -246,5 +252,27 @@ fn a_few_dark_pixels_do_not_set_the_airlight_of_a_flat_image() {
         let src = Rgb32f::from_fn(100, 100, |x, y| if y * 100 + x < dark { [0.01; 3] } else { [0.36; 3] });
         let air = airlight_of(&src);
         assert!(air.iter().all(|c| (*c - 0.6).abs() < 1e-3), "{dark} dark pixels: airlight {air:?}");
+    }
+}
+
+/// LightCraft Classic: Dehaze renders at V30 and V31 (upstream's whole-frame model) exactly as at V28 (Camera Raw's
+/// fit, as in Classic 0.22.15), globally and in a mask, both ways, and no haze map is built for it.
+#[test]
+fn classic_dehaze_is_the_v28_fit_at_every_process() {
+    let src = hazy_valley(240, 160);
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(src.width, src.height);
+    for (global, local) in [(-25.0, 0.0), (-100.0, 0.0), (40.0, 0.0), (0.0, 70.0), (-30.0, -50.0)] {
+        let at = |process: Process| {
+            let mut s = settings(process, global);
+            if local != 0.0 {
+                s.masks.push(gradient(0.55, 0.8, local));
+            }
+            assert!(!crate::haze::wanted(&s), "{process:?}: no haze map");
+            render(&src, &info, &s, &req).image
+        };
+        let v28 = at(Process::V28);
+        assert_eq!(at(Process::V30), v28, "Dehaze {global}, mask {local}: V30");
+        assert_eq!(at(Process::V31), v28, "Dehaze {global}, mask {local}: V31");
     }
 }

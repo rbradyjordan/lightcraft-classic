@@ -212,6 +212,15 @@ pub fn classic_mixer_owns_sliders(_s: &DevelopSettings) -> bool {
     true
 }
 
+/// Whether LightCraft Classic's Camera Raw Dehaze (`finish::DEHAZE_NEG_FIT` and the dark-channel veil it scales,
+/// with the frame airlight) takes the Dehaze slider and the masks' Dehaze for `s`. In this build it does at every
+/// process, so upstream's whole-frame Dehaze model of V30 and later ([`crate::haze`]) never renders: a photo at V30
+/// or V31 dehazes exactly as at V28 and as in Classic 0.22.15, the CPU and GPU alike (both decide from
+/// `haze::active`, which reads this). The model's code is kept for upstream's merges and its own tests.
+pub fn classic_dehaze_owns_slider(_s: &DevelopSettings) -> bool {
+    true
+}
+
 /// How much of V6's tint the global colour-grading wheel keeps under V13.
 pub const GLOBAL_WHEEL_V13: f32 = 0.45;
 
