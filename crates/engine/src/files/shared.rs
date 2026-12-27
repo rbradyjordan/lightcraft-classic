@@ -42,6 +42,8 @@ struct Key {
     len: u64,
     modified: Option<SystemTime>,
     outliers: bool,
+    /// Decoded for a measured look (`RawDecode::for_look`: the starting colour's table left out).
+    for_look: bool,
     /// [`super::hot_pixel_limit`] when `outliers`.
     limit: u64,
     /// [`data_generation`]: the data a preparation reads besides the file (Camera Raw's tables, the exposure estimates,
@@ -245,6 +247,7 @@ pub(super) fn load(path: &str, max_edge: usize, with: RawDecode<'_>, want: Want<
         len: m.len(),
         modified: m.modified().ok(),
         outliers: with.outliers,
+        for_look: with.for_look,
         limit: if with.outliers { super::hot_pixel_limit().to_bits() } else { 0 },
         data: data_generation(),
     });
@@ -470,7 +473,7 @@ mod tests {
     }
 
     fn key(name: &str) -> Key {
-        Key { path: format!("/nowhere/{name}"), len: 1, modified: None, outliers: true, limit: 0, data: 0 }
+        Key { path: format!("/nowhere/{name}"), len: 1, modified: None, outliers: true, for_look: false, limit: 0, data: 0 }
     }
 
     /// A lens database change (or a change in Camera Raw's data) is a decode of its own: the preparation made before

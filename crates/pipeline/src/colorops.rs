@@ -218,7 +218,30 @@ pub fn classic_mixer_owns_sliders(_s: &DevelopSettings) -> bool {
 /// or V31 dehazes exactly as at V28 and as in Classic 0.22.15, the CPU and GPU alike (both decide from
 /// `haze::active`, which reads this). The model's code is kept for upstream's merges and its own tests.
 pub fn classic_dehaze_owns_slider(_s: &DevelopSettings) -> bool {
+    #[cfg(test)]
+    if UPSTREAM_DEHAZE.with(std::cell::Cell::get) {
+        return false;
+    }
     true
+}
+
+#[cfg(test)]
+thread_local! {
+    static UPSTREAM_DEHAZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with upstream's V30 Dehaze model in place of Classic's fit on this thread, so upstream's own tests of the
+/// model ([`crate::haze`]) still check it: the code is kept for upstream's merges and must keep working.
+#[cfg(test)]
+pub(crate) fn with_upstream_dehaze<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UPSTREAM_DEHAZE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(UPSTREAM_DEHAZE.with(|c| c.replace(true)));
+    f()
 }
 
 /// How much of V6's tint the global colour-grading wheel keeps under V13.

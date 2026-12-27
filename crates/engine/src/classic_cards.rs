@@ -264,7 +264,7 @@ pub fn photo_drives(known: &[crate::devices::Device]) -> Vec<(crate::devices::De
             let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.clone());
             let s = summary(&name, &root, 3);
             if s.photos > 0 {
-                out.push((crate::devices::Device { name, path: r.clone(), root: r }, s));
+                out.push((crate::devices::Device { name, path: r.clone(), root: r, camera: None }, s));
             }
         }
     }

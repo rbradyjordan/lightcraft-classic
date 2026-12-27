@@ -232,10 +232,12 @@ pub fn sync(d: &mut ImportDialog) {
     d.backup = if d.classic.second_copy { d.classic.second_copy_to.trim().to_string() } else { String::new() };
     if d.classic.add_to_collection {
         d.album = d.classic.collection;
-        d.new_album = if d.album.is_none() { d.classic.new_collection.trim().to_string() } else { String::new() };
+        // (an empty name is no new collection here, as before upstream made the new album an `Option`)
+        let name = d.classic.new_collection.trim();
+        d.new_album = (d.album.is_none() && !name.is_empty()).then(|| name.to_string());
     } else {
         d.album = None;
-        d.new_album.clear();
+        d.new_album = None;
     }
     // (a card is copied: Move and Add are not offered for one)
     if !d.classic.device_root.is_empty() && (!d.copy || d.move_files) {
@@ -354,7 +356,7 @@ pub(crate) fn remember_into(app: &mut LightcraftApp, d: &mut ImportDialog, devic
     d.classic.device_root = device_of(&d.sources).or_else(|| device.then(|| d.sources.first().cloned()).flatten()).unwrap_or_default();
     // an album the review was opened for (photos dropped on a collection, an import from one) is kept: the window's
     // Add to Collection takes it, whatever the last import did
-    let opened_for = (d.album, d.new_album.trim().to_string());
+    let opened_for = (d.album, d.new_album.as_deref().map(str::trim).unwrap_or_default().to_string());
     let last = app.ui.settings.classic_import.last.clone();
     if let Some(last) = &last {
         apply(app, d, last);
@@ -451,7 +453,7 @@ pub(crate) fn open(app: &mut LightcraftApp, paths: Vec<String>, device_root: Opt
 fn pick_source(app: &mut LightcraftApp, d: &mut ImportDialog, paths: Vec<String>, device_root: Option<String>) -> Result<Value, String> {
     let device = device_root.is_some();
     d.sources = paths.clone();
-    d.candidates.clear();
+    d.candidates = Default::default();
     d.checked.clear();
     d.trashed.clear();
     (d.scan_limited, d.unreadable, d.unsupported) = (false, 0, 0);
@@ -1689,11 +1691,11 @@ mod tests {
         assert_eq!(d.organize_param().unwrap().as_deref(), Some("{date:%Y}/{date:%Y-%m-%d}"));
         assert_eq!((d.rename.as_str(), d.rename_start()), ("{name}-{seq}", 7));
         assert_eq!(d.backup, "/Volumes/Backup");
-        assert_eq!((d.album, d.new_album.as_str()), (None, "Shoot"));
+        assert_eq!((d.album, d.new_album.as_deref()), (None, Some("Shoot")));
         d.classic.second_copy = false;
         d.classic.add_to_collection = false;
         sync(&mut d);
-        assert!(d.backup.is_empty() && d.new_album.is_empty(), "unticked: no second copy, no collection");
+        assert!(d.backup.is_empty() && d.new_album.is_none(), "unticked: no second copy, no collection");
         // a card is copied, never added in place or moved
         d.classic.device_root = "/Volumes/EOS_DIGITAL".into();
         d.set_transfer(true, true);

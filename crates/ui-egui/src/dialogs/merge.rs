@@ -125,8 +125,15 @@ pub struct MergeState {
     pub last_result: Option<Value>,
     /// Photos the dialog merges (the selection when it opened, a photo and its virtual copies as one).
     pub ids: Vec<PhotoId>,
-    /// HDR for Each Bracket Set: the sets still to merge after the running one.
-    pub batch: std::collections::VecDeque<Vec<PhotoId>>,
+    /// The photos the merge was asked for, before a photo and its virtual copies were made one (`ids` without that
+    /// reduction): the merge is checked against all of these, as the settings of each of them count, the copy's too.
+    pub named: Vec<PhotoId>,
+    /// HDR for Each Bracket Set: the sets still to merge after the running one, each as its photos (one per file,
+    /// `ids`) and the photos asked for of those files (`named`, [`MergeState::named`]).
+    pub batch: std::collections::VecDeque<(Vec<PhotoId>, Vec<PhotoId>)>,
+    /// HDR for Each Bracket Set: the sets of the running batch refused so far, each as `{photos, error}`. A toast shows
+    /// one message at a time, so the message after each later merge of the batch tells them again.
+    pub refused: Vec<Value>,
     /// The options a batch was started with (`merge.hdrBatch` with options of its own, as an agent gives them);
     /// `None`: the options last used for HDR.
     pub batch_opts: Option<MergeDialog>,
@@ -161,9 +168,11 @@ impl MergeState {
 }
 
 impl MergeTask {
-    fn prepare(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], preview: bool) -> Result<Self, String> {
+    /// Plan the merge of `ids`, the photos it merges. The settings of the photos of `named` (see
+    /// [`MergeState::named`]) count as well as theirs.
+    fn prepare(app: &LightcraftApp, options: &MergeDialog, ids: &[PhotoId], named: &[PhotoId], preview: bool) -> Result<Self, String> {
         let (kind, finish) = lightcraft_engine::merge::parse(&options.command, &options.params()).map_err(|e| e.to_string())?;
-        let job = app.session.plan_merge(kind, finish, ids, preview).map_err(|e| e.to_string())?;
+        let job = app.session.plan_merge_asked(kind, finish, ids, named, preview).map_err(|e| e.to_string())?;
         let stage = if !preview && app.merge.retiring.is_some() { "Waiting for preview" } else { "Starting" };
         let progress = Arc::new(Mutex::new((0.0, stage.to_owned())));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -226,10 +235,17 @@ pub fn last_options(app: &LightcraftApp, command: &str) -> MergeDialog {
     MergeDialog { command: command.into(), ..saved.unwrap_or_default() }
 }
 
-/// Set the photos the dialog merges. A preview of other photos is dropped and its task cancelled: the dialog compares
-/// a preview's options only, so it would go on describing the photos it was made from.
-fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
+/// Set the photos the dialog merges (`named`: the photos asked for, [`MergeState::named`]). A preview of other photos
+/// is dropped and its task cancelled: the dialog compares a preview's options only, so it would go on describing the
+/// photos it was made from. A failed preview is forgotten with them (its error too) when the photos asked for change,
+/// even if the photos merged don't: a virtual copy gone from the selection may have been what it was refused for.
+fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>, named: Vec<PhotoId>) {
+    if app.merge.ids != ids || app.merge.named != named {
+        app.merge.failed_options = None;
+        app.merge.error = None;
+    }
     app.merge.ids = ids;
+    app.merge.named = named;
     app.merge.preview = None;
     app.merge.preview_pixels = None;
     app.merge.zoom = None;
@@ -240,7 +256,7 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
 
 /// A successful library switch ends the old library's merge dialog and retires its preview.
 pub(crate) fn library_switched(app: &mut LightcraftApp) {
-    set_ids(app, Vec::new());
+    set_ids(app, Vec::new(), Vec::new());
     app.merge.error = None;
     app.merge.failed_options = None;
     app.merge.last_result = None;
@@ -250,18 +266,19 @@ pub(crate) fn library_switched(app: &mut LightcraftApp) {
     }
 }
 
-/// The selected photos, one per file. Fewer than two are refused, and the refusal is toasted where it is made: the
-/// menu items stay enabled for a photo and its virtual copy (two photos selected), and no menu, shortcut or context
-/// menu shows the error of a merge command by itself.
-fn selected_files(app: &mut LightcraftApp) -> Result<Vec<PhotoId>, String> {
+/// The selected photos, one per file, and the selection as it is ([`MergeState::named`]). Fewer than two files are
+/// refused, and the refusal is toasted where it is made: the menu items stay enabled for a photo and its virtual copy
+/// (two photos selected), and no menu, shortcut or context menu shows the error of a merge command by itself.
+fn selected_files(app: &mut LightcraftApp) -> Result<(Vec<PhotoId>, Vec<PhotoId>), String> {
     // a photo and its virtual copy are one file: counted, shown and merged as one photo
-    let ids = app.session.catalog.one_per_file(&app.session.selected());
+    let selected = app.session.selected();
+    let ids = app.session.catalog.one_per_file(&selected);
     if ids.len() < 2 {
         let e = "select at least 2 photos to merge";
         app.toast_error_now(e);
         return Err(e.into());
     }
-    Ok(ids)
+    Ok((ids, selected))
 }
 
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
@@ -270,8 +287,8 @@ pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
     if let Some(r) = crate::classic::stacking::merge_hdr(app, command, false) {
         return r;
     }
-    let ids = selected_files(app)?;
-    set_ids(app, ids);
+    let (ids, named) = selected_files(app)?;
+    set_ids(app, ids, named);
     app.merge.error = None;
     // a preview that failed before is tried again, or the dialog would show neither a preview nor its error (#2708)
     app.merge.failed_options = None;
@@ -288,8 +305,8 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
         app.merge.retire(t);
     }
     app.merge.reap_preview();
-    let ids = app.merge.ids.clone();
-    let mut task = MergeTask::prepare(app, opts, &ids, false)?;
+    let (ids, named) = (app.merge.ids.clone(), app.merge.named.clone());
+    let mut task = MergeTask::prepare(app, opts, &ids, &named, false)?;
     if app.merge.retiring.is_none() {
         task.launch()?;
     }
@@ -298,6 +315,8 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
     guard.progress(0, 1000);
     task.guard = Some(guard);
     app.merge.final_task = Some(task);
+    // sets refused in a batch belong to its merges ([`next_in_batch`] keeps them): no other merge tells them
+    app.merge.refused.clear();
     app.session.last_merge.insert(opts.command.clone(), opts.params());
     if let Err(e) = app.session.save_prefs() {
         log::warn!("merge: {e}");
@@ -306,15 +325,15 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
 }
 
 /// Merge the selection without the dialog, with the options last used for `command` (the
-/// defaults the first time).
+/// defaults the first time). A refusal is toasted, as in [`selected_files`].
 pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
     if let Some(r) = crate::classic::stacking::merge_hdr(app, command, true) {
         return r;
     }
-    let ids = selected_files(app)?;
-    set_ids(app, ids);
+    let (ids, named) = selected_files(app)?;
+    set_ids(app, ids, named);
     let opts = last_options(app, command);
-    start_final(app, &opts)
+    start_final(app, &opts).inspect_err(|e| app.toast_error_now(e.clone()))
 }
 
 /// The merge of `ids` in place of the selection (LightCraft Classic: the photos of a collapsed stack): its dialog, or
@@ -323,7 +342,7 @@ pub(crate) fn open_on(app: &mut LightcraftApp, command: &str, ids: Vec<PhotoId>,
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
     }
-    set_ids(app, ids);
+    set_ids(app, ids.clone(), ids);
     // (the HDR of a stack goes on top of that stack unless the dialog's Create Stack is switched off)
     let mut opts = last_options(app, command);
     opts.stack = true;
@@ -343,15 +362,19 @@ pub(crate) fn start_sets(app: &mut LightcraftApp, sets: Vec<Vec<PhotoId>>) -> Re
         return Err("a merge is already running".into());
     }
     let n = sets.len();
-    app.merge.batch = sets.into();
+    app.merge.batch = sets.into_iter().map(|set| (set.clone(), set)).collect();
+    app.merge.refused.clear();
     app.merge.batch_opts = None;
     app.merge.batch_stacks = Some(crate::classic::stacking::StackBatch { total: n, ..Default::default() });
-    if let Err(e) = next_in_batch(app) {
-        app.merge.batch.clear();
+    let failed = next_in_batch(app);
+    if failed.len() == n {
         app.merge.batch_stacks = None;
-        return Err(e);
+        return Err(refusal_message(&failed, None, false));
     }
-    Ok(json!({"started": true, "sets": n, "stacks": true}))
+    if !failed.is_empty() {
+        app.toast_error_now(refusal_message(&failed, None, true));
+    }
+    Ok(json!({"started": true, "sets": n - failed.len(), "failed": failed, "stacks": true}))
 }
 
 /// HDR for Each Bracket Set (`merge.hdrBatch`): merge each bracket set among the photos in the background, one after
@@ -376,7 +399,15 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         return Err(lightcraft_engine::merge::NO_BRACKET_SETS.into());
     }
     let n = sets.len();
-    app.merge.batch = sets.into();
+    // a set keeps one photo per file; a virtual copy asked for in its photo's place still counts for the infrared check
+    app.merge.batch = sets
+        .into_iter()
+        .map(|set| {
+            let named = [set.clone(), app.session.catalog.asked_as_frames(&set, &ids)].concat();
+            (set, named)
+        })
+        .collect();
+    app.merge.refused.clear();
     // options given with the command are this batch's own: the ones last used in the dialog stay as they are
     let given: serde_json::Map<String, Value> =
         ["align", "deghost", "autoSettings", "stack"].iter().filter_map(|k| p.get(*k).map(|v| ((*k).to_string(), v.clone()))).collect();
@@ -390,32 +421,70 @@ fn batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     // LightCraft Classic: `stack: true` puts each HDR on top of its set's stack and says so once, at the end
     let stacks = crate::classic::layout::on(app) && app.merge.batch_opts.as_ref().is_some_and(|o| o.stack);
     app.merge.batch_stacks = stacks.then(|| crate::classic::stacking::StackBatch { total: n, ..Default::default() });
-    if let Err(e) = next_in_batch(app) {
-        app.merge.batch.clear();
+    let failed = next_in_batch(app);
+    if failed.len() == n {
         app.merge.batch_opts = None;
         app.merge.batch_stacks = None;
-        return Err(e);
+        // every set was refused: the one message for all of them, as the error of the command (its caller toasts it)
+        return Err(refusal_message(&failed, None, false));
     }
-    Ok(json!({"started": true, "sets": n}))
+    if !failed.is_empty() {
+        app.toast_error_now(refusal_message(&failed, None, true));
+    }
+    Ok(json!({"started": true, "sets": n - failed.len(), "failed": failed}))
 }
 
-/// Start the next bracket set of a batch, if any.
-fn next_in_batch(app: &mut LightcraftApp) -> Result<(), String> {
-    let Some(ids) = app.merge.batch.pop_front() else { return Ok(()) };
-    set_ids(app, ids);
-    let last = last_options(app, "merge.hdr");
-    let mut opts = app.merge.batch_opts.clone().unwrap_or_else(|| last.clone());
-    opts.stack |= app.merge.batch_stacks.is_some();
-    let started = start_final(app, &opts).map(|_| ());
-    if opts != last {
-        // (the dialog's options stay as it last left them: a batch of stacks stacks its results whatever they say, and
-        // a batch started with options of its own uses those)
-        app.session.last_merge.insert(last.command.clone(), last.params());
-        if let Err(e) = app.session.save_prefs() {
-            log::warn!("merge: {e}");
+/// Start the next bracket set of a batch, if any. One that can't be merged doesn't stop the others. Returns every set
+/// of the batch refused so far ([`MergeState::refused`]), and the caller tells the user of them all in one message
+/// ([`refusal_message`]). They are forgotten when no merge is left running, as the batch is over then.
+fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
+    // held here while the next set starts, as [`start_final`] forgets them
+    let mut refused = std::mem::take(&mut app.merge.refused);
+    while let Some((ids, named)) = app.merge.batch.pop_front() {
+        let photos: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        set_ids(app, ids, named);
+        let last = last_options(app, "merge.hdr");
+        // (LightCraft Classic: a batch started with options of its own uses those, and a batch of stacks stacks its
+        // results whatever they say)
+        let mut opts = app.merge.batch_opts.clone().unwrap_or_else(|| last.clone());
+        opts.stack |= app.merge.batch_stacks.is_some();
+        let started = start_final(app, &opts);
+        if opts != last {
+            // (the dialog's options stay as it last left them)
+            app.session.last_merge.insert(last.command.clone(), last.params());
+            if let Err(e) = app.session.save_prefs() {
+                log::warn!("merge: {e}");
+            }
         }
+        let Err(e) = started else { break };
+        if let Some(batch) = &mut app.merge.batch_stacks {
+            batch.failed += 1;
+        }
+        refused.push(json!({"photos": photos, "error": e}));
     }
-    started
+    if app.merge.final_task.is_some() {
+        app.merge.refused.clone_from(&refused);
+    }
+    refused
+}
+
+/// The one message for the bracket sets [`next_in_batch`] returned as refused (`failed`, not empty): the first error
+/// when one set was refused, its count and the first error when several were. `prefixed` puts "HDR merge failed:"
+/// before a single error. `earlier` is the message the user is reading already (the merge that just ended), which stays
+/// in front of it.
+pub(crate) fn refusal_message(failed: &[Value], earlier: Option<&str>, prefixed: bool) -> String {
+    let first = failed.first().and_then(|f| f["error"].as_str()).unwrap_or_default();
+    let message = if failed.len() > 1 {
+        crate::i18n::tr_format!("{n} bracket sets were not merged: {e}", n = failed.len(), e = first)
+    } else if prefixed {
+        crate::i18n::tr_format!("{what} merge failed: {e}", e = first, what = crate::i18n::tr("HDR"))
+    } else {
+        first.to_string()
+    };
+    match earlier {
+        Some(earlier) if !earlier.is_empty() => format!("{earlier}. {message}"),
+        _ => message,
+    }
 }
 
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
@@ -439,8 +508,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 }
                 // the new preview waits for the old one to end, then uses the options the dialog has by then
                 if app.merge.retiring.is_none() {
-                    let ids = app.merge.ids.clone();
-                    let preview = MergeTask::prepare(app, opts, &ids, true).and_then(|mut task| {
+                    let (ids, named) = (app.merge.ids.clone(), app.merge.named.clone());
+                    let preview = MergeTask::prepare(app, opts, &ids, &named, true).and_then(|mut task| {
                         task.launch()?;
                         Ok(task)
                     });
@@ -527,17 +596,13 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
                     }
                 }
-                // a failed set doesn't stop the others
-                while !app.merge.batch.is_empty() {
-                    match next_in_batch(app) {
-                        Ok(()) => break,
-                        Err(e) => {
-                            if let Some(batch) = &mut app.merge.batch_stacks {
-                                batch.failed += 1;
-                            }
-                            app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what))
-                        }
-                    }
+                // a failed set doesn't stop the others; the sets refused so far in the batch are told in one message,
+                // after the one of the merge that just ended (every arm above toasted one), which they would replace
+                let failed = next_in_batch(app);
+                if !failed.is_empty() {
+                    let earlier = app.ui.toast.as_ref().map(|t| t.0.clone());
+                    app.toast_error_now(refusal_message(&failed, earlier.as_deref(), true));
+                    ctx.request_repaint();
                 }
                 // LightCraft Classic: a batch of stacks says what it made once its last stack is done
                 if app.merge.final_task.is_none() {
@@ -1105,6 +1170,7 @@ mod tests {
             })
             .collect();
         let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
+        app.merge.named = ids.clone();
         app.merge.ids = ids;
         let opts = MergeDialog::for_command("merge.hdr");
         app.ui.dialog = Some(crate::state::Dialog::Merge { opts: opts.clone() });
@@ -1115,7 +1181,7 @@ mod tests {
     fn switching_libraries_closes_the_merge_dialog_and_retires_its_preview() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, opts) = app_with_merge_dialog();
-        let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, true).unwrap();
+        let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, &app.merge.named, true).unwrap();
         let cancelled = preview.cancel.clone();
         let (_hold_preview, rx) = channel();
         preview.rx = Some(rx);
@@ -1134,7 +1200,7 @@ mod tests {
     #[test]
     fn the_final_merge_waits_for_a_paused_preview_to_retire() {
         let (mut app, opts) = app_with_merge_dialog();
-        let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, true).unwrap();
+        let mut preview = MergeTask::prepare(&app, &opts, &app.merge.ids, &app.merge.named, true).unwrap();
         let preview_cancel = preview.cancel.clone();
         let (finish_preview, rx) = channel();
         preview.rx = Some(rx);
@@ -1173,7 +1239,7 @@ mod tests {
         use crate::headless::Headless;
 
         let (mut app, opts) = app_with_merge_dialog();
-        let mut final_task = MergeTask::prepare(&app, &opts, &app.merge.ids, false).unwrap();
+        let mut final_task = MergeTask::prepare(&app, &opts, &app.merge.ids, &app.merge.named, false).unwrap();
         let (_hold_final, rx) = channel();
         final_task.rx = Some(rx);
         app.merge.final_task = Some(final_task);

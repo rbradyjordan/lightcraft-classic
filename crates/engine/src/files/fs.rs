@@ -93,6 +93,14 @@ pub fn fs_reduced_loader() -> ReducedLoader {
     Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, with, Want::Reduced).map(|(img, _, info, reduced)| (img, info, reduced)))
 }
 
+/// The filesystem loader for a photo whose profile is a measured look (upstream's `files::load_vec_for_look`): a camera
+/// with looks is developed with its starting colour's matrix alone. Gated like [`fs_hooks`]' loader.
+pub fn fs_look_loader() -> FileLoader {
+    Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| {
+        fs_load(path, max_edge, RawDecode { for_look: true, ..with }, Want::Plain).map(|(img, _, info, _)| (img, info))
+    })
+}
+
 /// Read `path` and load it as `want` says, waiting on [`crate::memory::work_gate`] as [`fs_hooks`] explains. A raw's
 /// decode is shared by every size of the photo made meanwhile ([`super::shared`]).
 fn fs_load(path: &str, max_edge: usize, with: RawDecode<'_>, want: Want<'_>) -> Result<super::load::Loaded, String> {
@@ -116,6 +124,7 @@ impl crate::Session {
         let (l, p) = fs_hooks();
         self.media.file_loader = Some(l);
         self.media.reduced_loader = Some(fs_reduced_loader());
+        self.media.look_loader = Some(fs_look_loader());
         self.media.file_probe = Some(p);
         self.media.preview_loader = Some(fs_preview_loader());
         self.media.denoise.loader = Some(fs_pair_loader());

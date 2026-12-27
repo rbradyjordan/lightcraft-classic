@@ -259,6 +259,9 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     {
         crate::classic::paint_row(ui, geo, id, &spec.track, row.enabled && ui.is_enabled(), &super::shown_value(spec, row.value));
     }
+    if row.enabled {
+        super::slider_wheel::consume_claim(ui, track.into_iter().chain(value_id));
+    }
     if real(ui)
         && let Some(value_id) = value_id
     {

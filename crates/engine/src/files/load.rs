@@ -47,6 +47,13 @@ pub fn load_vec_reduced(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) ->
     })
 }
 
+/// [`load_vec`] for a photo whose profile is a measured look (`lightcraft_pipeline::looks`): a camera with looks
+/// is developed with its starting colour's matrix alone, and the finishing stage applies the rest. Other files
+/// decode as [`load_vec`] does.
+pub fn load_vec_for_look(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo), String> {
+    load_vec(bytes, max_edge, RawDecode { for_look: true, ..with })
+}
+
 /// [`load_vec`] that also develops the photo's cached denoised picture (`spec`) from the same decode: the plain
 /// picture, the denoised one (`None` when it cannot be read or does not fit this raw: the plain one is then all
 /// there is) and the source facts. Both pictures are the same size.
@@ -88,6 +95,46 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
 /// was developed from a smaller copy of the raw image the file keeps.
 pub(super) type Loaded = (Rgb32f, Option<Rgb32f>, SourceInfo, bool);
 
+/// How a raw of a camera with measured looks relates to its camera colour ([`lightcraft_pipeline::looks::CameraRgb`]):
+/// the decode multiplies the developed camera RGB (black 0, the file's white level 1) by `t.wb`, the starting
+/// colour's matrix and the baseline exposure. The looks were measured on camera RGB white-balanced with the file's
+/// own multipliers (green 1) and scaled so 1 is the sensor's full range (the white level is the top of the data when
+/// the frame is clipped, a little below full range), so the matrix recorded here takes that camera RGB to the decoded
+/// pixels. `for_look`: the decode leaves the starting colour's hue/saturation table out.
+/// `None` without the file's multipliers.
+fn look_camera_rgb(
+    raw: &lightcraft_raw::RawImage,
+    t: &lightcraft_raw::color::CameraTransform,
+    look: Option<&crate::camera_preview::CameraLook>,
+    model: String,
+    dynamic_range: Option<u32>,
+    for_look: bool,
+) -> Option<lightcraft_pipeline::looks::CameraRgb> {
+    let own = raw.wb_multipliers.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0))?;
+    let full = ((1u32 << raw.bits.clamp(1, 16)) - 1) as f32;
+    let black = raw.black.mean();
+    let (white, top) = (raw.white_at(0) - black, full - black);
+    if !(white > 0.0 && top > 0.0) {
+        return None;
+    }
+    // camera RGB as the looks take it = own ⊙ developed · white / top; decoded = gain · M · (t.wb ⊙ developed)
+    let k = 2f64.powf(t.baseline_exposure) * f64::from(top / white);
+    let wb = std::array::from_fn::<f64, 3, _>(|i| f64::from(t.wb[i] / own[i]));
+    let m = look.map_or(t.matrix, |l| l.matrix.mul(&t.matrix)).mul(&lightcraft_color::Mat3::diag(wb[0], wb[1], wb[2]));
+    let matrix = lightcraft_color::Mat3(m.0.map(|r| r.map(|v| v * k))).to_f32();
+    let hue_sat = look.and_then(|l| l.hue_sat.clone()).map(std::sync::Arc::new);
+    Some(lightcraft_pipeline::looks::CameraRgb {
+        model,
+        matrix,
+        deferred: for_look,
+        hue_sat,
+        exposure: dynamic_range.map_or(1.0, |dr| dr as f32 / 100.0),
+    })
+}
+
+/// Decode `bytes` into the picture the pipeline takes, with its denoised twin when `denoise` asks for one;
+/// `with.for_look`: a camera with measured looks leaves its starting colour's hue/saturation table to the finishing
+/// stage ([`lightcraft_pipeline::looks::CameraRgb::deferred`]).
 fn load_bytes_now(
     bytes: std::borrow::Cow<'_, [u8]>,
     max_edge: usize,
@@ -109,6 +156,12 @@ fn load_bytes_now(
 /// serves every size of the photo ([`super::shared`]); none of it changes while it is developed.
 pub(super) struct PreparedRaw {
     raw: lightcraft_raw::RawImage,
+    /// A camera with measured looks (upstream's `camera_looks`): its model, and the dynamic range the shot was
+    /// developed at ([`look_camera_rgb`]).
+    look_model: Option<String>,
+    dynamic_range: Option<u32>,
+    /// Decoded for a measured look (`RawDecode::for_look`).
+    for_look: bool,
     adobe: Option<CameraRawBase>,
     /// An imported camera profile, or Camera Raw's, develops the file.
     has_dcp: bool,
@@ -160,7 +213,7 @@ pub(super) fn prepare(
     with: RawDecode<'_>,
     forced_exposure: Option<f64>,
 ) -> Result<Prepared, String> {
-    let dcp = with.dcp;
+    let (dcp, for_look) = (with.dcp, with.for_look);
     if lightcraft_raw::probe(&bytes).is_some() {
         // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
         // (Lightroom's merges) develops the smallest that covers it
@@ -268,8 +321,16 @@ pub(super) fn prepare(
         );
         // (read before `adobe` moves: Camera Raw's profile is borrowed from it)
         let dcp_has_curve = dcp.map(|p| p.color.profile.tone_curve.is_some());
+        // a camera with measured looks: the dynamic range the camera developed the shot at (its looks start a stop
+        // brighter at DR200)
+        let look_model =
+            raw.metadata.model.clone().filter(|m| raw.format != lightcraft_raw::RawFormat::Dng && !crate::camera_looks::for_model(m).is_empty());
+        let dynamic_range = look_model.as_ref().and_then(|_| lightcraft_meta::fujifilm_dynamic_range(&bytes));
         return Ok(Prepared::Raw(Box::new(PreparedRaw {
             raw,
+            look_model,
+            dynamic_range,
+            for_look,
             has_dcp: dcp.is_some(),
             adobe,
             lens,
@@ -334,15 +395,38 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
     if let Some(own) = Arc::get_mut(&mut prepared) {
         own.raw.data = lightcraft_raw::RawData::U16(Vec::new());
     }
-    let PreparedRaw { raw, adobe, has_dcp, lens, kept_tone, scale, xy, t, camera_look, mattes, edited_dng_preview, dcp_has_curve, reduced: used_reduced } =
-        &*prepared;
+    let PreparedRaw {
+        raw,
+        adobe,
+        has_dcp,
+        lens,
+        kept_tone,
+        scale,
+        xy,
+        t,
+        camera_look,
+        mattes,
+        edited_dng_preview,
+        dcp_has_curve,
+        look_model,
+        dynamic_range,
+        for_look,
+        reduced: used_reduced,
+    } = &*prepared;
     let (adobe, lens, kept_tone, xy, t, mattes) = (adobe.as_ref(), *lens, *kept_tone, *xy, t, mattes.clone());
     {
         // the same development from the denoised mosaic, when the photo has been denoised
         let twin = denoise.and_then(|spec| denoised_camera_rgb(raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
-        let hue_sat = camera_look.as_ref().and_then(|p| p.hue_sat.as_ref()).and_then(crate::camera_preview::HueSat::new);
         // A DNG's own profile look (hue/saturation map, look table), DNG spec chapter 6.
         let tables = lightcraft_raw::profile::ProfileTables::new(&raw.color.profile, lightcraft_raw::color::illuminant_weight(&raw.color, xy));
+        // (upstream's measured looks: a raw of a camera with looks, on its own colour; never on Camera Raw's base,
+        // whose tables are Adobe's)
+        let camera_rgb = look_model
+            .clone()
+            .filter(|_| tables.is_none() && adobe.is_none())
+            .and_then(|model| look_camera_rgb(raw, t, camera_look.as_ref(), model, *dynamic_range, *for_look).map(std::sync::Arc::new));
+        let deferred = camera_rgb.as_ref().is_some_and(|c| c.deferred);
+        let hue_sat = camera_look.as_ref().and_then(|p| p.hue_sat.as_ref()).filter(|_| !deferred).and_then(crate::camera_preview::HueSat::new);
         let tables = match (adobe.and_then(|a| a.look.as_ref()), tables) {
             (Some(look), Some(t)) => Some(t.with_extra_look(look.table.clone())),
             (_, t) => t,
@@ -440,6 +524,7 @@ pub(super) fn develop_prepared(mut prepared: Arc<PreparedRaw>, max_edge: usize, 
                 legacy_relative_wb: scale.legacy_relative,
                 camera_color,
                 camera_tone,
+                camera_rgb,
                 camera_tone_rgb,
                 default_tone,
                 mattes,

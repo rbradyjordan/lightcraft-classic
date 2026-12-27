@@ -35,6 +35,12 @@ fn levels(img: &Rgba8, x: usize, width: usize) -> [f32; 2] {
 
 #[test]
 fn textured_shadows_next_to_bright_sky_keep_their_detail() {
+    // (upstream's test of its V30 Dehaze model, which LightCraft Classic gates off for Camera Raw's fit
+    // (`colorops::classic_dehaze_owns_slider`): run with the model on, so the kept code stays checked)
+    crate::colorops::with_upstream_dehaze(textured_shadows_next_to_bright_sky_keep_their_detail_upstream);
+}
+
+fn textured_shadows_next_to_bright_sky_keep_their_detail_upstream() {
     // #2550 already covers a uniform dark field. Keep the same edge with both shade and texture.
     let src = Rgb32f::from_fn(W, H, |x, y| {
         let v = if x < W / 2 {

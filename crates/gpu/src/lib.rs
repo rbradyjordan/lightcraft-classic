@@ -966,8 +966,9 @@ fn run(
         }
         let s = &*lightcraft_pipeline::settings_for(s, req);
         // LightCraft Classic: generative spots (`genfill`, a fill of the source) have no GPU kernel: the CPU renders
-        // the photo (content-aware Fill spots run inside the GPU render, `render::spots`)
-        if s.spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Generative) {
+        // the photo (content-aware Fill spots run inside the GPU render, `render::spots`); measured looks, and sources
+        // decoded for one, have no GPU stage either (`lightcraft_pipeline::looks`)
+        if s.spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Generative) || lightcraft_pipeline::looks::needs_cpu(s, info) {
             return Err(Fallback::NotTried);
         }
         // in flight until this returns; not tried once the process is ending (issue #620)

@@ -42,6 +42,12 @@ fn diff(a: &Rgba8, b: &Rgba8) -> (u8, f64) {
 
 #[test]
 fn valley_dehaze_limits_exposure_loss_clipping_and_halos() {
+    // (upstream's test of its V30 Dehaze model, which LightCraft Classic gates off for Camera Raw's fit
+    // (`colorops::classic_dehaze_owns_slider`): run with the model on, so the kept code stays checked)
+    crate::colorops::with_upstream_dehaze(valley_dehaze_limits_exposure_loss_clipping_and_halos_upstream);
+}
+
+fn valley_dehaze_limits_exposure_loss_clipping_and_halos_upstream() {
     let src = hazy_valley(600, 400);
     let req = RenderRequest::fit(src.width, src.height);
     let base = shot(&src, 0.0, &req);
@@ -97,6 +103,12 @@ fn negative_dehaze_lifts_low_key_shadows_with_or_without_a_veil() {
 
 #[test]
 fn flat_grey_has_no_haze_to_remove() {
+    // (upstream's test of its V30 Dehaze model, which LightCraft Classic gates off for Camera Raw's fit
+    // (`colorops::classic_dehaze_owns_slider`): run with the model on, so the kept code stays checked)
+    crate::colorops::with_upstream_dehaze(flat_grey_has_no_haze_to_remove_upstream);
+}
+
+fn flat_grey_has_no_haze_to_remove_upstream() {
     let req = RenderRequest::fit(80, 60);
     for level in [0.03, 0.18, 0.6] {
         let src = Rgb32f::filled(80, 60, [level; 3]);
@@ -171,6 +183,12 @@ fn switching_from_v28_and_back_preserves_saved_dehaze() {
 
 #[test]
 fn window_matches_the_whole_render_with_global_and_masked_dehaze() {
+    // (upstream's test of its V30 Dehaze model, which LightCraft Classic gates off for Camera Raw's fit
+    // (`colorops::classic_dehaze_owns_slider`): run with the model on, so the kept code stays checked)
+    crate::colorops::with_upstream_dehaze(window_matches_the_whole_render_with_global_and_masked_dehaze_upstream);
+}
+
+fn window_matches_the_whole_render_with_global_and_masked_dehaze_upstream() {
     let src = hazy_valley(240, 160);
     let info = SourceInfo::default();
     let full = RenderRequest::fit(480, 320);
